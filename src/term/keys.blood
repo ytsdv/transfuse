@@ -184,6 +184,7 @@ fn machines_key(mut s: App, code: u32) {
     }
     if code == 'X' && s.rows.len() > 0 {
         let r = s.conn.view.machines[s.rows[s.index]].clone()
+        if r.id == s.conn.view.session.machine_id { s.message = "Cannot revoke this machine here."; return }
         if r.revoked_at is .None { confirm(mut s,"revoke",r.id,r.name) }
     }
 }

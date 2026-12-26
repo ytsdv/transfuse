@@ -97,6 +97,8 @@ test "filter, optimistic switch, failure and approval confirmation" {
     let _ = s.conn.receive(r#"{"jsonrpc":"2.0","method":"operation.finished","params":{"op_id":"test-2","status":"failed","error":"no"}}"#)?
     assert s.conn.enabled(s.conn.view.skills[0])
     keypress(mut s,.{ code: '3' })
+    keypress(mut s,.{ code: 'X' })
+    assert s.modal == "" && s.message.contains("Cannot revoke this machine")
     keypress(mut s,.{ code: 'A' })
     let count = s.conn.pending.len()
     keypress(mut s,.{ code: 'A' })
