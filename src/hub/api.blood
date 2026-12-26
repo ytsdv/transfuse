@@ -168,7 +168,7 @@ fn dispatch(root: str, r: Call) -> Reply
 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let path = r.path.split("?")[0].clone()
-    let public = r.method == "POST" && (path == "/pair/start" || path == "/pair/poll" || path == "/pair/redeem")
+    let public = r.method == "POST" && (path == "/pair/start" || path == "/pair/poll" || path == "/pair/cancel" || path == "/pair/redeem")
     if public {
         let j = decode<std.json.Value>(std.bytes.to_str(r.body) ?? "")?
         // A retry must never return a second copy of a bearer token.

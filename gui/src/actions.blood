@@ -13,7 +13,7 @@ fn login(mut s: App, step: str) {
     cancel_login(mut s)
     s.message = ""
     s.step = step.clone()
-    if step == "hub" || step == "code" { return }
+    if step == "hub" || step == "method" || step == "code" { return }
     let code = if step == "redeem" { s.code.value.trim() } else { "" }
     if step == "redeem" {
         s.step = "code"

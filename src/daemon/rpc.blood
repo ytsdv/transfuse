@@ -139,13 +139,21 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     ""
 }
 
+fn cancel_attempt(mut p: Peer) needs { SyncBackend } {
+    if p.attempt == "" { return }
+    let cancel = request("POST", "/pair/cancel", "", body: p.poll.clone())
+    p.attempt = ""
+    p.poll = ""
+    // If the hub is offline, the request expires there.
+    try { let _ = SyncBackend.send(cancel)? } catch { Problem { .. } => return }
+}
+
 fn login_rpc(mut d: Daemon, mut p: Peer, method: str, j: std.json.Value) -> str
 needs { Vault, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if method == "login.cancel" {
         if p.attempt == "" || p.attempt != required(j,"attempt_id")? { fail stale() }
-        p.attempt = ""
-        p.poll = ""
+        provide { HubHttp(p.hub.clone()) } { cancel_attempt(mut p) }
         return ""
     }
     if method != "login.start" && method != "login.redeem" { fail bad("Unknown login method") }
@@ -157,6 +165,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let path = if method == "login.start" { "/pair/start" } else { "/pair/redeem" }
     let data = enrollment_data(required(j,"name")?,field(j,"code"))
     let result = provide { HubHttp(hub) } { checked(SyncBackend.send(request("POST",path,"",body: data))?)? }
+    provide { HubHttp(p.hub.clone()) } { cancel_attempt(mut p) }
     if method == "login.start" {
         p.attempt = secret()?
         p.next_poll = 0

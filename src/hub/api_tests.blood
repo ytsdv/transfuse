@@ -11,6 +11,35 @@ fails { sql.Error, std.os.Errno, Problem } {
     decode<Credentials>(response.text())?
 }
 
+test "only the requester can cancel a pending pair" {
+    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+        let a = first()?
+        let pair = SyncBackend.send(request("POST", "/pair/start"))?.text()
+        let code = field(decode<std.json.Value>(pair)?, "code")
+        let wrong = "{\"code\":\"$code\",\"poll_secret\":\"wrong\"}"
+        assert SyncBackend.send(request("POST", "/pair/cancel", "", body: wrong))?.status == 401
+        let before = snapshot("/hub", auth(a.token)?)?
+        assert before.pending_pairs.len() == 1
+        assert SyncBackend.send(request("POST", "/pair/cancel", "", body: pair.clone()))?.status == 200
+        assert snapshot("/hub", auth(a.token)?)?.pending_pairs.len() == 0
+        let events = changes(auth(a.token)?, before.seq)?
+        assert events.len() == 1 && events[0].entity_kind == "pair"
+        assert events[0].entity_id == code && events[0].op == "denied"
+        assert SyncBackend.send(request("POST", "/pair/poll", "", body: pair))?.status == 403
+    }
+}
+
+test "bootstrap clears all requests made before the first machine joined" {
+    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+        hub_schema()?
+        let boot = bootstrap()? ?? ""
+        for _i in 0..2 { assert SyncBackend.send(request("POST", "/pair/start"))?.status == 200 }
+        let result = SyncBackend.send(request("POST", "/pair/redeem", "", body: "{\"code\":\"$boot\"}"))?
+        let a = decode<Credentials>(result.text())?
+        assert snapshot("/hub", auth(a.token)?)?.pending_pairs.len() == 0
+    }
+}
+
 test "device approval delivers once and revocation prevents replay" {
     provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
         let a = first()?
@@ -24,6 +53,7 @@ test "device approval delivers once and revocation prevents replay" {
         assert pending.len() == 1 && pending[0].code == code
         assert pending[0].expires_at > pending[0].created_at
         assert SyncBackend.send(request("POST", "/pair/$code/approve", a.token))?.status == 200
+        assert SyncBackend.send(request("POST", "/pair/cancel", "", body: start.text()))?.status == 400
         let b = decode<Credentials>(SyncBackend.send(poll)?.text())?
         assert b.role == "node"
         assert snapshot("/hub", auth(a.token)?)?.pending_pairs.len() == 0

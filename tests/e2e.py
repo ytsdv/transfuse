@@ -74,6 +74,13 @@ def rejected(home, *args, editor="false"):
 
 
 def catalog_and_pairing(a, b, full, node):
+    cancelled = post("pair/start", "", {"name": "cancelled"})
+    post("pair/cancel", "", dict(cancelled, poll_secret="wrong"), status=401)
+    remaining, = json.load(get("snapshot", full))["pending_pairs"]
+    assert remaining["code"] == cancelled["code"]
+    post("pair/cancel", "", cancelled)
+    assert json.load(get("snapshot", full))["pending_pairs"] == []
+    post("pair/poll", "", cancelled, status=403)
     before = json.load(get("snapshot", full))["seq"]
     pair = post("pair/start", "", {"name": "denied", "os": "linux", "arch": "arm64"})
     with get("events", full, **{"Last-Event-ID": str(before)}) as stream:
@@ -684,6 +691,8 @@ class SlowPairing(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == "/api/v1/pair/cancel":
+            self.send_error(503)
         else:
             assert self.path == "/api/v1/pair/poll"
             self.server.polling.set()
@@ -720,8 +729,12 @@ def login_daemon(root, a, full):
                 peer.close()
                 slow.shutdown()
         init = rpc.call("login.start", hub=url, name="cancelled", op_id="first")
+        rpc.call("login.cancel", attempt_id="stale", expect=-32004)
+        pending, = json.load(get("snapshot", full))["pending_pairs"]
+        assert pending["code"] == init["code"]
         rpc.call("login.cancel", attempt_id=init["attempt_id"], op_id="second")
-        cli(a, "machines", "deny", init["code"])
+        assert json.load(get("snapshot", full))["pending_pairs"] == []
+        assert "No pending request" in rejected(a, "machines", "deny", init["code"])
         with subprocess.Popen([exe, "login", url, "--name", "denied"], env=environment(home),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as login:
             try:
@@ -741,6 +754,13 @@ def login_daemon(root, a, full):
         assert rpc.call("view.subscribe", version=1)["session"]["role"] == "node"
         rpc.call("machines.invite", expect=-32002, role="full", ttl_seconds=300, op_id="deny")
         rpc.call("agents.saveBase", expect=-32002, base_rev=0, text="forbidden", op_id="bad")
+        other = post("pair/start", "", {"name": "other"})
+        rpc.call("login.start", hub=url, name="switch")
+        invite = post("invites", full, dict(role="full", ttl=60))
+        rpc.call("login.redeem", hub=url, name="switch", code=invite["code"])
+        pending, = json.load(get("snapshot", full))["pending_pairs"]
+        assert pending["code"] == other["code"]
+        post("pair/cancel", "", other)
         rpc.close()
         invite = post("invites", full, dict(role="full", ttl=60))
         cli(home, "login", url, "--name", "redeemed", "--code", invite["code"])
@@ -760,15 +780,18 @@ def login_daemon(root, a, full):
 
 def exercise(root, code):
     a, b = root / "a", root / "b"
+    abandoned = post("pair/start", "", {"name": "a"})
     cli(a, "login", url, "--name", "a", "--code", code)
+    first = json.loads((a / ".config/transfuse/credentials").read_text())
+    full = first["auth"]["token"]
+    assert json.load(get("snapshot", full))["pending_pairs"] == []
+    post("pair/poll", "", abandoned, status=403)
     for ttl in ("30s", "10m", "1h", "60"):
         invite = json.loads(cli(a, "machines", "invite", "--role", "node", "--ttl", ttl))["code"]
     assert "TTL" in rejected(a, "machines", "invite", "--ttl", "25h")
     cli(b, "login", url, "--name", "b", "--code", invite)
-    first = json.loads((a / ".config/transfuse/credentials").read_text())
     cli(a, "sync")
     cursor = json.loads(cli(a, "status", "--json"))["last_seq"]
-    full = first["auth"]["token"]
     token = json.loads((b / ".config/transfuse/credentials").read_text())["auth"]["token"]
     approvals = get(f"events?since={cursor}", full)
     pairing = subprocess.Popen([exe, "login", url, "--name", "third"], env=environment(root / "third"),

@@ -1,5 +1,21 @@
 namespace transfuse
 
+test "cancelling a login removes the peer request and stops polling even offline" {
+    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+        let a = first()?
+        let p = peer(9)
+        p.attempt = "first"
+        p.poll = SyncBackend.send(request("POST", "/pair/start"))?.text()
+        cancel_attempt(mut p)
+        assert snapshot("/hub", auth(a.token)?)?.pending_pairs.len() == 0
+        assert p.attempt == "" && p.poll == ""
+        p.attempt = "second"
+        p.poll = SyncBackend.send(request("POST", "/pair/start"))?.text()
+        provide { Offline } { cancel_attempt(mut p) }
+        assert p.attempt == "" && p.poll == ""
+    }
+}
+
 test "view refresh needs both a subscriber and a change" {
     let peers: Vec<Peer> = []
     assert !needs_view(peers,true)

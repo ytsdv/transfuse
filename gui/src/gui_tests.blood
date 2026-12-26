@@ -133,6 +133,38 @@ test "keyboard navigation and replacement snapshots keep search focus" {
     assert s.panel == "palette" && !s.conn.enabled(s.conn.view.skills[0])
 }
 
+test "continue lets the user choose an invite without starting pairing" {
+    let s = sample()
+    s.conn.view.session.state = "signed_out"
+    s.hub.set("https://hub.example.org")
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    w.input_with(mut s,.Key { key: .Tab, mods: .{} },scene_draw,scene_update)
+    w.input_with(mut s,.Key { key: .Enter, mods: .{} },scene_draw,scene_update)
+    assert s.step == "method" && s.conn.pending.len() == 0
+    login(mut s,"code")
+    s.code.set("BOOT-first")
+    login(mut s,"redeem")
+    assert pending(s,"login.redeem") && !pending(s,"login.start")
+}
+
+test "leaving pairing cancels the request even if the code arrives late" {
+    for step in ["code","hub"] {
+        let s = sample()
+        s.hub.set("https://hub.example.org")
+        login(mut s,"pair")
+        assert pending(s,"login.start")
+        if step == "hub" { login(mut s,step) }
+        let start = s.conn.receive(r#"{"jsonrpc":"2.0","id":1,"result":{"attempt_id":"one","code":"ABCD-1234"}}"#)?
+        reply(mut s,start)
+        if step == "code" { login(mut s,step) }
+        assert pending(s,"login.cancel") && s.step == step
+        assert s.attempt == "" && s.pair == ""
+    }
+}
+
 test "reject insecure enrollment, stale previews and self removal" {
     assert !command_arg("https://hub/path;echo") && !command_arg("code\nanything")
     assert !valid_hub("http://example.org")

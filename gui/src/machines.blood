@@ -159,9 +159,12 @@ fn sign_in(s: App, mut v: ui.View<Msg>, k: Skin) {
     if s.step == "" || s.step == "hub" {
         ink(mut v,"label","Hub address",.Heading,k.base.muted)
         field(mut v,"hub","https://sync.example.com",s.hub,k)
-        v.on_key(.Enter,.{},.Login("pair"))
-        commit_button(mut v,"continue","Continue",k,.Login("pair"))
+        v.on_key(.Enter,.{},.Login("method"))
+        commit_button(mut v,"continue","Continue",k,.Login("method"))
         return
+    }
+    if s.step == "method" {
+        ink(mut v,"label","Choose how to connect to ${fit(host(s.hub.value.trim()),32)}.",.Body,k.base.muted)
     }
     v.row("methods",row()) { mut v =>
         btn(mut v,"pair","Approve on another machine",k,.Login("pair"),pending(s,"login.start"))
@@ -169,6 +172,7 @@ fn sign_in(s: App, mut v: ui.View<Msg>, k: Skin) {
         space(mut v)
         btn(mut v,"change","Change hub",k,.Login("hub"))
     }
+    if s.step == "method" { return }
     if s.step == "code" {
         field(mut v,"code","BOOT-… or INV-…",s.code,k)
         v.on_key(.Enter,.{},.Login("redeem"))

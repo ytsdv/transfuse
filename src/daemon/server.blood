@@ -297,8 +297,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             for p in mut peers {
                 if p.subscribed { notify_peer(mut p,"view.reset","{}")? }
                 p.subscribed = false
-                p.attempt = ""
-                p.poll = ""
+                provide { HubHttp(p.hub.clone()) } { cancel_attempt(mut p) }
             }
             return
         }
