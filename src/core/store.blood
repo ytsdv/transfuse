@@ -1,0 +1,83 @@
+namespace transfuse
+
+fn local_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(r#"
+CREATE TABLE IF NOT EXISTS account (
+  machine_id TEXT PRIMARY KEY, hub TEXT NOT NULL, role TEXT NOT NULL,
+  last_seq INTEGER DEFAULT 0, client_seq INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS catalog (
+  skill_id TEXT PRIMARY KEY, slug TEXT UNIQUE, kind TEXT, rev INTEGER, manifest TEXT
+);
+CREATE TABLE IF NOT EXISTS cached_revs (
+  skill_id TEXT, rev INTEGER, manifest TEXT NOT NULL, PRIMARY KEY (skill_id, rev)
+);
+CREATE TABLE IF NOT EXISTS docs (rev INTEGER PRIMARY KEY, body TEXT);
+CREATE TABLE IF NOT EXISTS toggles (
+  skill_id TEXT PRIMARY KEY, enabled INTEGER, client_seq INTEGER
+);
+CREATE TABLE IF NOT EXISTS outbox (
+  position INTEGER PRIMARY KEY AUTOINCREMENT, idem TEXT UNIQUE, method TEXT,
+  path TEXT, body TEXT, error TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS applied (
+  path TEXT PRIMARY KEY, hash TEXT, content TEXT, backup TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS installed (path TEXT PRIMARY KEY, hash TEXT, target TEXT);
+"#)?
+}
+
+@derive(Show)
+struct Problem { status: u16 = 400, message: str }
+
+fn bad(message: str) -> Problem { Problem { message: message.clone() } }
+
+fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+fn sha(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+fn secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad)
+}
+
+fn valid_hash(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_durable(path, data, .Stable)?
+}
+
+fn put_blob(root: str, hash: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if hash != sha(data) { fail bad("Wrong SHA-256") }
+    write_file("$root/blobs/$hash", data)?
+}
+
+fn blob(root: str, hash: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !valid_hash(hash) { fail bad("Invalid blob name") }
+    let path = "$root/blobs/$hash"
+    if !std.sys.Fs.exists(path)? { fail Problem { status: 404, message: "Missing blob" } }
+    let bytes = std.sys.Fs.read(path)?
+    if sha(bytes) != hash { fail Problem { status: 500, message: "Corrupt blob" } }
+    bytes
+}
+
+fn decode<T: std.Json>(text: str) -> T fails { Problem } {
+    try { std.json.decode<T>(text)? } catch { _ => fail bad("Invalid JSON") }
+}
+
+test "hub and client schemas can reopen" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        hub_schema()?
+        local_schema()?
+        hub_schema()?
+        assert sql"SELECT count(*) FROM machines".scalar<i64>()? == 0
+        assert valid_hash(sha("abc"))
+    }
+}

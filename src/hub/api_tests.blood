@@ -1,0 +1,147 @@
+namespace transfuse
+
+fn first() -> Credentials
+needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
+fails { sql.Error, std.os.Errno, Problem } {
+    hub_schema()?
+    let code = bootstrap()? ?? ""
+    let r = request("POST", "/pair/redeem", "", body: "{\"code\":\"$code\"}")
+    let response = handle("/hub", r)
+    if response.status != 200 { fail bad(response.text()) }
+    decode<Credentials>(response.text())?
+}
+
+test "device approval delivers once and revocation prevents replay" {
+    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+        let a = first()?
+        assert a.role == "full"
+        assert bootstrap()? is .None
+        let start = SyncBackend.send(request("POST", "/pair/start"))?
+        let code = field(decode<std.json.Value>(start.text())?, "code")
+        let poll = request("POST", "/pair/poll", "", body: start.text())
+        assert SyncBackend.send(poll)?.status == 202
+        assert SyncBackend.send(request("POST", "/pair/$code/approve", a.token))?.status == 200
+        let b = decode<Credentials>(SyncBackend.send(poll)?.text())?
+        assert b.role == "node"
+        assert SyncBackend.send(poll)?.status == 403
+        assert SyncBackend.send(request("POST", "/skills", b.token))?.status == 403
+        assert SyncBackend.send(request("POST", "/invites", b.token))?.status == 403
+        assert SyncBackend.send(request("GET", "/snapshot", b.token))?.status == 200
+        assert SyncBackend.send(request("POST", "/machines/${b.machine_id}/revoke", a.token))?.status == 200
+        assert SyncBackend.send(request("GET", "/snapshot", b.token))?.status == 401
+    }
+}
+
+fn doc(token: str, rev: i64, text: str, key: str = "") -> Reply needs { SyncBackend } fails { Problem } {
+    SyncBackend.send(request("POST", "/docs/agents-base/revs", token, body: "{\"base_rev\":$rev,\"text\":${std.json.encode(text)}}", key: key.clone()))?
+}
+
+test "idempotency, three way merge and explicit resolution" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        provide { std.sys.MemFs(), Loopback("/hub") } {
+            let t = first()?.token
+            assert doc(t, 0, "a\nb\nc\n", "one")?.status == 200
+            assert doc(t, 0, "a\nb\nc\n", "one")?.status == 200
+            assert head_rev("doc", "agents-base")? == 1
+            assert doc(t, 1, "x\nb\nc\n")?.status == 200
+            assert doc(t, 1, "a\nb\ny\n")?.status == 200
+            let s = decode<Snapshot>(SyncBackend.send(request("GET", "/snapshot", t))?.text())?
+            assert s.text == "x\nb\ny\n"
+            let c = doc(t, 1, "z\nb\nc\n")?
+            assert c.status == 409
+            let id = field(decode<std.json.Value>(c.text())?, "conflict_id")
+            assert SyncBackend.send(request("POST", "/conflicts/$id/resolve", t, body: "{\"choice\":\"ours\"}"))?.status == 200
+            assert head_rev("doc", "agents-base")? == 4
+        }
+    }
+}
+
+test "wire routes authenticate and verify binary uploads" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let a = first()?
+        let subs = std.sync.Shared.new_mutex<Vec<Subscription>>([])
+        defer subs.release_mutex()
+        provide { Api(tmp.path(), subs) } {
+            let bytes: Vec<u8> = [0, 255, 42]
+            let path = "/api/v1/blobs/${sha(bytes)}"
+            assert http.call_stream(http.TestReq.get(path), .{}).status == 401
+            assert http.call_stream(http.TestReq.put(path).bearer(a.token).body_text("wrong"), .{}).status == 400
+            for _i in 0..2 {
+                assert http.call_stream(http.TestReq.put(path).bearer(a.token).body_bytes(bytes), .{}).status == 200
+            }
+            assert http.call_stream(http.TestReq.get(path).bearer(a.token), .{}).body == bytes
+            assert http.call_stream(http.TestReq.get("/api/v1/sync/changes?since=0&wait=26").bearer(a.token), .{}).status == 400
+        }
+    }
+}
+
+test "expiry, denial, role boundaries and stale toggles" {
+    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+        let a = first()?
+        let denied = SyncBackend.send(request("POST", "/pair/start"))?
+        let code = field(decode<std.json.Value>(denied.text())?, "code")
+        let path = "/pair/$code/deny"
+        assert SyncBackend.send(request("POST", path, a.token))?.status == 200
+        assert SyncBackend.send(request("POST", "/pair/poll", "", body: denied.text()))?.status == 403
+        let expired = SyncBackend.send(request("POST", "/pair/start"))?
+        let _ = sql"UPDATE pair_requests SET expires_at=0".exec()?
+        assert SyncBackend.send(request("POST", "/pair/poll", "", body: expired.text()))?.status == 401
+        let invite = request("POST", "/invites", a.token, body: "{\"ttl\":300}", key: "once")
+        let old = SyncBackend.send(invite)?
+        assert SyncBackend.send(invite)?.text() == old.text()
+        let _ = sql"UPDATE invite_codes SET expires_at=0".exec()?
+        assert SyncBackend.send(request("POST", "/pair/redeem", "", body: old.text()))?.status == 401
+        let fresh = SyncBackend.send(request("POST", "/invites", a.token))?
+        let redeem = request("POST", "/pair/redeem", "", body: fresh.text())
+        let b = decode<Credentials>(SyncBackend.send(redeem)?.text())?
+        assert SyncBackend.send(redeem)?.status == 401
+        assert doc(b.token, 0, "no")?.status == 403
+        assert SyncBackend.send(request("POST", "/machines/${a.machine_id}/revoke", b.token))?.status == 403
+        assert SyncBackend.send(request("POST", "/skills", a.token, body: "{\"slug\":\"sample\",\"kind\":\"upstream\"}"))?.status == 200
+        let source = "{\"source_url\":\"https://example.org/x\"}"
+        let put = "/skills/sample/upstream"
+        assert SyncBackend.send(request("PUT", put, b.token, body: source.clone()))?.status == 403
+        assert SyncBackend.send(request("PUT", put, a.token, body: source))?.status == 202
+        assert SyncBackend.send(request("PUT", put, b.token))?.status == 202
+        let on = "{\"client_seq\":2,\"enabled\":true}"
+        let own = "/machines/${b.machine_id}/skills/sample"
+        assert SyncBackend.send(request("PUT", own, a.token, body: on.clone()))?.status == 403
+        assert SyncBackend.send(request("PUT", own, b.token, body: on))?.status == 200
+        assert SyncBackend.send(request("PUT", own, b.token, body: "{\"client_seq\":1,\"enabled\":false}"))?.status == 200
+        assert sql"SELECT enabled FROM machine_skill_state".scalar<i64>()? == 1
+        for event in changes(auth(b.token)?, 0)? { assert event.entity_kind != "pair" }
+    }
+}
+
+fn skill_edit(token: str, rev: i64, data: str) -> Reply needs { SyncBackend } fails { Problem } {
+    let hash = sha(data)
+    let _ = checked(SyncBackend.send(request("PUT", "/blobs/$hash", token, body: data.clone()))?)?
+    let text = manifest([Entry { path: "SKILL.md", hash }])?
+    SyncBackend.send(request("POST", "/skills/demo/revs", token, body: "{\"base_rev\":$rev,\"manifest\":$text}"))?
+}
+
+test "custom skill merge, conflict abandonment and bundle integrity" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        provide { std.sys.MemFs(), Loopback("/hub") } {
+            let t = first()?.token
+            assert SyncBackend.send(request("POST", "/skills", t, body: "{\"slug\":\"demo\"}"))?.status == 200
+            assert skill_edit(t, 0, "a\nb\nc\n")?.status == 200
+            assert skill_edit(t, 1, "x\nb\nc\n")?.status == 200
+            assert skill_edit(t, 1, "a\nb\ny\n")?.status == 200
+            let files = decode<Vec<Entry>>(revision("/hub", "skill", "demo", 3)?)?
+            assert files[0].hash == sha("x\nb\ny\n")
+            let r = skill_edit(t, 1, "other\nb\nc\n")?
+            assert r.status == 409
+            let cid = field(decode<std.json.Value>(r.text())?, "conflict_id")
+            assert SyncBackend.send(request("POST", "/conflicts/$cid/abandon", t))?.status == 200
+            assert sql"SELECT status FROM conflicts".scalar<str>()? == "abandoned"
+            assert head_rev("skill", "demo")? == 3
+            write_file("/hub/blobs/${files[0].hash}", "corrupt")?
+            assert SyncBackend.send(request("GET", "/blobs/${files[0].hash}", t))?.status == 500
+            let unsafe = Entry { path: "../outside", hash: sha("a") }
+            assert (try manifest([files[0].clone(), unsafe])) is .Err(_)
+        }
+    }
+}

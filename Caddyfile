@@ -1,0 +1,5 @@
+{$DOMAIN} {
+    reverse_proxy hub:8787 {
+        flush_interval -1
+    }
+}

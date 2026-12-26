@@ -1,0 +1,124 @@
+namespace transfuse
+
+test "atomic credentials, target warnings and drift isolation" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        local_schema()?
+        let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", role: "node", token: "secret" } }
+        save_session(root, session)?
+        assert std.sys.Fs.stat("$root/credentials")?.mode & 511 == 384
+        let specs = registry(root, "$root/custom", "$root/code")
+        assert specs.len() == 7
+        assert specs[0].skill_root == "$root/custom/skills"
+        let codex = specs[1].clone()
+        assert codex.max_instruction_bytes == 32768
+        codex.max_instruction_bytes = 12
+        write_file("$root/code/AGENTS.override.md", "shadow")?
+        assert apply_doc(root, codex, "base", "local")?.len() == 2
+        let path = codex.instruction_path
+        let text = read_text(path)?
+        assert text.starts_with("<!-- transfuse:managed v1 recipe=sha256:")
+        assert text.ends_with("\nbase\nlocal")
+        write_file(path, "$text\nexternal\n")?
+        assert apply_doc(root, codex, "new", "local")?.len() == 3
+        let row = sql"SELECT * FROM applied WHERE path=$path".query_one<Applied>()?
+        assert read_text(row.backup)? == "$text\nexternal\n"
+        assert read_text(path)? == read_text(row.backup)?
+        let _ = apply_doc(root, specs[3], "new", "local")?
+        let cursor = read_text(specs[3].instruction_path)?
+        assert cursor.starts_with("---\nalwaysApply: true\n---\n<!--")
+        assert cursor.ends_with("new\nlocal")
+        import_diff(root, row)?
+        assert read_text("$root/AGENTS.local.md")?.contains("external")
+        let _ = apply_doc(root, codex, "new", "local", true)?
+        assert read_text(path)?.ends_with("new\nlocal")
+    }
+}
+
+layer Offline: SyncBackend {
+    fn send(_r: Call) -> Reply fails { Problem } { fail Problem { status: 503, message: "offline" } }
+}
+
+test "offline publish and toggle replay materializes real skills and preserves other entries" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let root = "$home/config"
+        let auth = first()?
+        let agents = registry(home, "", "")
+        agents[2].skill_placement = .CopyFromCanonical
+        agents[2].skill_root = "$home/copy"
+        let c = Client { home: home.clone(), root, session: Session { url: "loop", auth }, agents }
+        write_file("$home/source/SKILL.md", "# Test")?
+        write_file("$home/source/sub/a.txt", "data")?
+        write_file("$home/.claude/skills/synced/SKILL.md", "reserved")?
+        write_file("$home/.agents/skills/other/SKILL.md", "mine")?
+        provide { Loopback(home.clone()) } {
+            provide { sql.sqlite.Memory } {
+                local_schema()?
+                let _ = sql"INSERT INTO account(machine_id,hub,role) VALUES(${c.session.auth.machine_id},'loop','full')".exec()?
+                provide { Offline } {
+                    publish_dir(c, "$home/source", "sample")?
+                    send_pending(c)?
+                    assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 3
+                }
+                sync(c)?
+                assert load_skill("sample")?.rev == 1
+                provide { Offline } {
+                    set_enabled(c, "sample", true)?
+                    send_pending(c)?
+                    assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 1
+                }
+                sync(c)?
+                assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
+                let dir = "$home/.agents/skills/sample"
+                assert std.sys.Fs.list(dir)?.len() == 2
+                assert read_text("$home/copy/sample/sub/a.txt")? == "data"
+                assert read_text("$home/.claude/skills/sample/SKILL.md")? == "# Test"
+                assert !std.sys.Fs.read_link("$home/.claude/skills/sample")?.starts_with("/")
+                publish_dir(c, "$home/source", "synced")?
+                sync(c)?
+                set_enabled(c, "synced", true)?
+                set_enabled(c, "sample", false)?
+                sync(c)?
+                assert !std.sys.Fs.exists(dir)?
+                assert !std.sys.Fs.exists("$home/copy/sample")?
+                assert read_text("$home/.agents/skills/other/SKILL.md")? == "mine"
+                assert read_text("$home/.claude/skills/synced/SKILL.md")? == "reserved"
+            }
+        }
+    }
+}
+
+test "regeneration replaces a link without changing its destination" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        local_schema()?
+        let home = tmp.path()
+        let agent = registry(home, "", "")[0].clone()
+        let path = agent.instruction_path
+        write_file("$home/original", "keep")?
+        std.sys.Fs.make_dir_all("$home/.claude")?
+        std.sys.Fs.symlink("../original", path)?
+        assert apply_doc(home, agent, "base", "")?.len() == 1
+        assert file_kind(path)? is .Some(.Symlink)
+        let _ = apply_doc(home, agent, "base", "", true)?
+        assert file_kind(path)? is .Some(.File)
+        assert read_text("$home/original")? == "keep"
+    }
+}
+
+test "manifest order is stable and unsafe paths are rejected" {
+    let a = Entry { path: "SKILL.md", hash: sha("a") }
+    let b = Entry { path: "refs/notes 1.md", hash: sha("b") }
+    assert manifest([a.clone(), b.clone()])? == manifest([b, a.clone()])?
+    let names: Vec<str> = ["/tmp/x", "..", "a/../x", "a\\b", "C:/data", "a//b", "skill.md", "aux.txt"]
+    for name in names {
+        let entry = Entry { path: name.clone(), hash: sha("bad") }
+        assert (try manifest([a.clone(), entry])) is .Err(_)
+    }
+}

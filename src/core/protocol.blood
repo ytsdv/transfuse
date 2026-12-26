@@ -1,0 +1,20 @@
+namespace transfuse
+
+struct Call {
+    method: str, path: str, token: str = "", key: str = "", body: Vec<u8> = []
+}
+
+@derive(std.Json)
+struct Reply { status: u16, body: Vec<u8> }
+
+fn Reply.text(r: Reply) -> str { std.bytes.to_str(r.body) ?? "Invalid UTF-8" }
+
+fn reply(status: u16, text: str) -> Reply { Reply { status, body: std.bytes.of_str(text) } }
+
+fn json<T: std.Json>(value: T) -> Reply { reply(200, std.json.encode(value)) }
+
+struct Payload { body: str = "{}", key: str = "" }
+
+fn request(method: str, path: str, token: str = "", payload: Payload = Payload {}) -> Call {
+    Call { method: method.clone(), path: path.clone(), token: token.clone(), body: std.bytes.of_str(payload.body), key: payload.key.clone() }
+}

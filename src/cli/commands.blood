@@ -1,0 +1,167 @@
+namespace transfuse
+
+fn edit(root: str, initial: str) -> str
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random }
+fails { std.sys.IoError, std.os.Errno, Problem } {
+    let path = "$root/edit-${secret()?}.md"
+    write_file(path, initial)?
+    defer std.sys.Fs.remove(path)?
+    let cmd = std.sys.command(std.sys.Env.var("EDITOR") ?? "vi")
+    std.sys.arg(mut cmd, path)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) { fail bad("Editor failed") }
+    read_text(path)?
+}
+
+fn send_pending(c: Client)
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    try { sync(c)? } catch {
+        Problem { status: 503, .. } => std.sys.Stdio.eprintln("Hub unavailable. Run sync to retry pending changes."),
+        _ => ?,
+    }
+}
+
+@derive(sql.Row, std.Json)
+struct Drift { path: str, backup: str }
+
+fn agents_command(c: Client, args: Vec<str>)
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let base = base_text()?
+    let path = "${c.root}/AGENTS.local.md"
+    let local = read_text(path)?
+    match arg(args, 1) {
+        "show" => {
+            let text = if args.contains("--base") { base } else if args.contains("--local") { local } else { "$base\n$local" }
+            std.sys.Stdio.write_out(text)?
+        },
+        "edit-local" => {
+            write_file(path, edit(c.root, local)?)?
+            apply_docs(c)?
+        },
+        "edit-base" => {
+            if c.session.auth.role != "full" { fail forbidden() }
+            let rev = sql"SELECT max(rev) FROM docs".scalar_opt<i64>()? ?? 0
+            let text = edit(c.root, base)?
+            if text != base {
+                queue("POST", "/docs/agents-base/revs", "{\"base_rev\":$rev,\"text\":${std.json.encode(text)}}")?
+                send_pending(c)?
+            }
+        },
+        "drift" => {
+            let id = arg(args, 2)
+            apply_docs(c)?
+            if id == "" {
+                print_line(std.json.encode_pretty(sql"SELECT path,backup FROM applied WHERE backup!=''".query_as<Drift>()?))?
+                return
+            }
+            for a in c.agents {
+                if a.id != id { continue }
+                let row = sql"SELECT * FROM applied WHERE path=${a.instruction_path} AND backup!=''".query_one<Applied>()?
+                if args.contains("--import") { import_diff(c.root, row)? }
+                else if !args.contains("--regenerate") { fail bad("Select --import or --regenerate") }
+                apply_docs(c, id)?
+                return
+            }
+            fail bad("Unknown agent")
+        },
+        _ => fail bad("Use agents show, edit-local, edit-base or drift"),
+    }
+}
+
+fn machines(c: Client, args: Vec<str>)
+needs { SyncBackend, std.sys.Stdio }
+fails { std.sys.IoError, Problem } {
+    let id = arg(args, 2)
+    let role = flag(args, "--role", "node")
+    role_check(role)?
+    let result = match arg(args, 1) {
+        "list" => api(c, "GET", "/machines")?,
+        "invite" => {
+            let ttl = flag(args, "--ttl", "10m")
+            let n = if ttl.ends_with("m") { (std.num.parse_i64(ttl.strip_suffix("m") ?? "") ?? 0) } else { 0 }
+            let seconds = if n > 0 && n <= 1440 { n*60 } else { std.num.parse_i64(ttl) ?? 0 }
+            api(c, "POST", "/invites", "{\"role\":\"$role\",\"ttl\":$seconds}")?
+        },
+        "approve" | "deny" => api(c, "POST", "/pair/$id/${args[1]}", "{\"role\":\"$role\"}")?,
+        "revoke" => {
+            let active = decode<Vec<Machine>>(api(c, "GET", "/machines")?.text())?
+            let target = ""
+            for m in active {
+                if m.machine_id == id { target = id.clone(); break }
+                if m.display_name == id {
+                    if target != "" { fail bad("Multiple machines have this name. Use the machine ID") }
+                    target = m.machine_id.clone()
+                }
+            }
+            if target == "" { fail bad("Unknown machine") }
+            api(c, "POST", "/machines/$target/revoke")?
+        },
+        _ => fail bad("Use machines list, invite, approve, deny or revoke"),
+    }
+    print_line(result.text())?
+}
+
+@derive(std.Json)
+struct Listing { name: str, enabled: bool, rev: i64 }
+
+fn commands(c: Client, args: Vec<str>)
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let cmd = arg(args, 0)
+    let id = arg(args, 1)
+    match cmd {
+        "login" | "sync" => {
+            sync(c)?
+            if args.contains("--watch") { watch(c)? }
+        },
+        "status" => {
+            let pending = sql"SELECT count(*) FROM outbox".scalar<i64>()?
+            let seq = sql"SELECT last_seq FROM account".scalar<i64>()?
+            let drift = sql"SELECT count(*) FROM applied WHERE backup!=''".scalar<i64>()?
+            let a = c.session.auth
+            if args.contains("--json") {
+                print_line("{\"machine_id\":${std.json.encode(a.machine_id)},\"role\":${std.json.encode(a.role)},\"last_seq\":$seq,\"pending\":$pending,\"drift\":$drift}")?
+            } else { print_line("${c.session.url}  ${a.machine_id} (${a.role})  seq $seq  pending $pending  drift $drift")? }
+        },
+        "list" => {
+            let list: Vec<Listing> = []
+            for skill in sql"SELECT * FROM catalog ORDER BY slug".query_as<Skill>()? {
+                let on = (sql"SELECT enabled FROM toggles WHERE skill_id=${skill.skill_id}".scalar_opt<i64>()? ?? 0) == 1
+                if on && args.contains("--disabled") || !on && args.contains("--enabled") { continue }
+                list.push(Listing { name: skill.slug.clone(), enabled: on, rev: skill.rev })
+                if !args.contains("--json") { print_line("${skill.slug}  rev ${skill.rev}  enabled $on")? }
+            }
+            if args.contains("--json") { print_line(std.json.encode(list))? }
+        },
+        "enable" | "disable" => {
+            if id == "" { fail bad("Specify a skill") }
+            for i in 1..args.len() { set_enabled(c, args[i], cmd == "enable")? }
+            send_pending(c)?
+        },
+        "publish" | "import" => {
+            publish_dir(c, id, flag(args, "--name", std.path.file_name(id) ?? ""))?
+            send_pending(c)?
+        },
+        "agents" => agents_command(c, args)?,
+        "machines" => machines(c, args)?,
+        "conflicts" => print_line(std.json.encode_pretty(decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?.conflicts))?,
+        "resolve" => {
+            let choice = arg(args, 2).strip_prefix("--") ?? ""
+            let action = if choice == "abandon" { "abandon" } else { "resolve" }
+            let content = ""
+            if choice == "edit" {
+                let s = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?
+                for conflict in s.conflicts {
+                    if conflict.conflict_id == id { content = edit(c.root, decode<str>(conflict.incoming_json)?)? }
+                }
+            }
+            let _ = api(c, "POST", "/conflicts/$id/$action", "{\"choice\":${std.json.encode(choice)},\"content\":${std.json.encode(content)}}")?
+            sync(c)?
+        },
+        _ => fail bad("Unknown command"),
+    }
+}

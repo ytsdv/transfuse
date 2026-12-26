@@ -1,0 +1,58 @@
+namespace transfuse
+
+@derive(sql.Row)
+struct Installed { path: str, hash: str, target: str }
+
+fn place(root: str, path: str, skill: Skill, link: str, enabled: bool)
+needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let text = skill.manifest
+    let old = sql"SELECT * FROM installed WHERE path=$path".query_opt<Installed>()?
+    let kind = file_kind(path)?
+    let hash = sha(text)
+    if kind is .Some(k) {
+        let .Some(prev) = old else {
+            if !enabled { return }
+            fail bad("Unmanaged skill at $path")
+        }
+        if prev.target != "" {
+            if !(k is .Symlink) || std.sys.Fs.read_link(path)? != prev.target { fail bad("Changed link at $path") }
+        } else if !(k is .Dir) || sha(pack("", path)?) != prev.hash { fail bad("Changed skill at $path") }
+        if enabled && prev.target == link && (link != "" || hash == prev.hash) { return }
+    }
+    if !enabled && old is .None { return }
+    let stage = "$path.tmp-${secret()?}"
+    let saved = "$path.old-${secret()?}"
+    if enabled {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        if link == "" { unpack(root, stage, text)? } else { std.sys.Fs.symlink(link, stage)? }
+    }
+    if kind is .Some(_) { std.sys.Fs.rename(path, saved)? }
+    if enabled {
+        try { std.sys.Fs.rename(stage, path)? } catch { e => {
+            if kind is .Some(_) { std.sys.Fs.rename(saved, path)? }
+            fail e
+        } }
+        let _ = sql"INSERT OR REPLACE INTO installed VALUES($path,$hash,$link)".exec()?
+    } else {
+        let _ = sql"DELETE FROM installed WHERE path=$path".exec()?
+    }
+    if kind is .Some(.Symlink) { std.sys.Fs.remove(saved)? }
+    if kind is .Some(.Dir) { std.sys.Fs.remove_tree(saved)? }
+}
+
+fn materialize(home: str, root: str, specs: Vec<AgentSpec>, skill: Skill, enabled: bool)
+needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let name = skill.slug
+    if !safe_name(name) { fail bad("Invalid skill name") }
+    if skill.kind == "claude_plugin" { return }
+    let canonical = "$home/.agents/skills/$name"
+    if enabled { place(root, canonical, skill, "", true)? }
+    for a in specs {
+        if a.skill_placement is .ReadsCanonical || a.reserved_entries.contains(name) { continue }
+        let link = if a.skill_placement is .SymlinkToCanonical && !(std.os.target() is .Windows) {
+            std.path.relative(a.skill_root, canonical)
+        } else { "" }
+        place(root, "${a.skill_root}/$name", skill, link, enabled)?
+    }
+    if !enabled { place(root, canonical, skill, "", false)? }
+}

@@ -1,0 +1,160 @@
+namespace transfuse
+
+fn save_blob(root: str, hash: str, data: [u8])
+needs { sql.Db, std.sys.Fs, std.sys.Clock }
+fails { sql.Error, std.sys.IoError, Problem } {
+    put_blob(root, hash, data)?
+    let _ = sql"INSERT OR IGNORE INTO blobs VALUES($hash,${data.len()},${now()})".exec()?
+}
+
+struct Versions { base: str, ours: str, theirs: str }
+
+fn merge_file(root: str, v: Versions) -> Option<str>
+needs { sql.Db, std.sys.Fs, std.sys.Clock }
+fails { sql.Error, std.sys.IoError, Problem } {
+    let base = v.base
+    let ours = v.ours
+    let theirs = v.theirs
+    if ours == theirs || theirs == base { return .Some(ours.clone()) }
+    if ours == base { return .Some(theirs.clone()) }
+    if ours == "" || theirs == "" || base == "" { return .None }
+    let a = blob(root, base)?
+    let b = blob(root, ours)?
+    let c = blob(root, theirs)?
+    if a.contains(0u8) || b.contains(0u8) || c.contains(0u8) { return .None }
+    let merged = diff.merge_lines_3way(a, b, c, .{})
+    if merged.conflicts != 0 { return .None }
+    let hash = sha(merged.bytes)
+    save_blob(root, hash, merged.bytes)?
+    .Some(hash)
+}
+
+fn lookup(files: Vec<Entry>, path: str) -> str {
+    for f in files { if f.path == path { return f.hash.clone() } }
+    ""
+}
+
+fn merge_bundle(root: str, v: Versions) -> Option<str>
+needs { sql.Db, std.sys.Fs, std.sys.Clock }
+fails { sql.Error, std.sys.IoError, Problem } {
+    let base = v.base
+    let ours = v.ours
+    let theirs = v.theirs
+    let a = decode<Vec<Entry>>(base)?
+    let b = decode<Vec<Entry>>(ours)?
+    let c = decode<Vec<Entry>>(theirs)?
+    let files: Vec<Entry> = []
+    let paths: Vec<str> = []
+    for f in b { paths.push(f.path.clone()) }
+    for f in c { if !paths.contains(f.path) { paths.push(f.path.clone()) } }
+    for p in paths {
+        let .Some(hash) = merge_file(root, Versions { base: lookup(a, p), ours: lookup(b, p), theirs: lookup(c, p) })? else { return .None }
+        if hash != "" { files.push(Entry { path: p.clone(), hash }) }
+    }
+    try { .Some(manifest(files)?) } catch { Problem { .. } => .None }
+}
+
+@derive(sql.Row, std.Json)
+struct Conflict {
+    conflict_id: str, entity_kind: str, entity_id: str, base_rev: i64,
+    head_rev_at_detect: i64, incoming_json: str, detail_json: str
+}
+
+fn head_rev(kind: str, id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if kind == "doc" { return sql"SELECT head_rev FROM doc_heads WHERE doc_id=$id".scalar_opt<i64>()? ?? 0 }
+    sql"SELECT head_rev FROM skill_heads WHERE skill_id=$id".scalar_opt<i64>()? ?? 0
+}
+
+fn revision(root: str, kind: str, id: str, rev: i64) -> str
+needs { sql.Db, std.sys.Fs, std.sys.Clock }
+fails { sql.Error, std.sys.IoError, Problem } {
+    if kind == "doc" {
+        if rev == 0 {
+            let hash = sha("")
+            save_blob(root, hash, "")?
+            return hash
+        }
+        return sql"SELECT text_hash FROM doc_revs WHERE doc_id=$id AND rev=$rev".scalar<str>()?
+    }
+    if rev == 0 { return "[]" }
+    sql"SELECT manifest_json FROM bundles JOIN skill_revs ON hash=bundle_hash WHERE skill_id=$id AND rev=$rev".scalar<str>()?
+}
+
+fn publish(root: str, m: Machine, kind: str, id: str, base: i64, incoming: str) -> Reply
+needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let actor = m.machine_id
+    let head = head_rev(kind, id)?
+    if base < 0 || base > head { fail bad("Invalid base_rev") }
+    let content = incoming.clone()
+    let parents = "[$head]"
+    let origin = "publish"
+    if kind == "doc" {
+        content = sha(incoming)
+        save_blob(root, content, incoming)?
+    } else {
+        let files = decode<Vec<Entry>>(incoming)?
+        content = manifest(files)?
+        for f in files { let _ = blob(root, f.hash)? }
+    }
+    if base < head {
+        let ancestor = revision(root, kind, id, base)?
+        let current = revision(root, kind, id, head)?
+        let versions = Versions { base: ancestor, ours: content, theirs: current.clone() }
+        let merged = if kind == "doc" { merge_file(root, versions)? }
+                     else { merge_bundle(root, versions)? }
+        let .Some(result) = merged else {
+            let cid = secret()?
+            let seq = change(Event { kind: "conflict", id: cid.clone(), op: "open", actor: actor.clone() })?
+            let detail = std.json.encode(current)
+            let data = std.json.encode(incoming)
+            let _ = sql"INSERT INTO conflicts(conflict_id,entity_kind,entity_id,base_rev,head_rev_at_detect,incoming_json,detail_json,author_machine,status,created_seq) VALUES($cid,$kind,$id,$base,$head,$data,$detail,$actor,'open',$seq)".exec()?
+            return reply(409, "{\"conflict_id\":\"$cid\"}")
+        }
+        content = result
+        origin = "merge"
+        parents = "[$head,$base]"
+    }
+    let seq = change(Event { kind: kind.clone(), id: id.clone(), op: origin.clone(), actor: actor.clone() })?
+    let rev = head + 1
+    if kind == "doc" {
+        let _ = sql"INSERT INTO doc_revs VALUES($id,$rev,$parents,$content,$actor,$seq,${now()})".exec()?
+        let _ = sql"INSERT OR REPLACE INTO doc_heads VALUES($id,$rev,$seq)".exec()?
+    } else {
+        let hash = sha(content)
+        let _ = sql"INSERT OR IGNORE INTO bundles VALUES($hash,$content,${now()})".exec()?
+        let _ = sql"INSERT INTO skill_revs VALUES($id,$rev,$hash,$parents,$origin,$actor,$seq,${now()})".exec()?
+        let _ = sql"INSERT OR REPLACE INTO skill_heads VALUES($id,$rev,$seq)".exec()?
+        let _ = sql"UPDATE skills SET updated_seq=$seq WHERE skill_id=$id".exec()?
+    }
+    reply(200, "{\"rev\":$rev,\"seq\":$seq}")
+}
+
+fn settle(root: str, m: Machine, cid: str, action: str, j: std.json.Value) -> Reply
+needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let actor = m.machine_id
+    let c = sql"SELECT * FROM conflicts WHERE conflict_id=$cid AND status='open'".query_one<Conflict>()?
+    let status = "abandoned"
+    if action == "resolve" {
+        let choice = field(j, "choice")
+        if choice != "theirs" {
+            if head_rev(c.entity_kind, c.entity_id)? != c.head_rev_at_detect { fail Problem { status: 409, message: "Head changed during resolution" } }
+            let value = match choice {
+                "ours" => decode<str>(c.incoming_json)?,
+                "edit" => required(j, "content")?,
+                _ => fail bad("Invalid resolution"),
+            }
+            let _ = publish(root, m, c.entity_kind, c.entity_id, c.head_rev_at_detect, value)?
+        }
+        status = "resolved"
+    }
+    let seq = change(Event { kind: "conflict", id: cid.clone(), op: status.clone(), actor: actor.clone() })?
+    let _ = sql"UPDATE conflicts SET status=$status,resolved_seq=$seq,resolved_by=$actor WHERE conflict_id=$cid".exec()?
+    reply(200, "{}")
+}
+
+fn required(j: std.json.Value, key: str) -> str fails { Problem } {
+    if j.get_view(key) is .Some(v) { if v.as_str() is .Some(s) { return s } }
+    fail bad("Expected string $key")
+}

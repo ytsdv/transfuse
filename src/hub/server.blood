@@ -1,0 +1,153 @@
+namespace transfuse
+
+struct Subscription {
+    id: http.ConnId, digest: str, since: i64, deadline: u64,
+    poll: Option<Call> = .None, sent: bool = false
+}
+
+fn wire_call(req: http.Request) -> Call {
+    let path = (std.bytes.to_str(req.path()) ?? "").strip_prefix("/api/v1") ?? ""
+    let query = std.bytes.to_str(req.query()) ?? ""
+    if query != "" { path.push("?$query") }
+    let method = match req.method() { .Get => "GET", .Post => "POST", .Put => "PUT", _ => "" }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(req.body_bytes())
+    Call { method, path, body: body.into_vec(), token: req.bearer() ?? "", key: req.header("Idempotency-Key") ?? "" }
+}
+
+layer Api(root: str, subs: std.sync.Shared<std.sync.Mutex<Vec<Subscription>>>): http.StreamApp
+needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_stream(.Get, "/api/v1/events", 1)?
+        b.add_stream(.Get, "/api/v1/sync/changes", 2)?
+        b.add(.Get, "/api/v1/snapshot", 3)?
+        b.add(.Get, "/api/v1/machines", 4)?
+        b.add(.Get, "/api/v1/blobs/{hash}", 5)?
+        b.add(.Put, "/api/v1/blobs/{hash}", 6)?
+        b.add(.Put, "/api/v1/machines/{id}/skills/{skill}", 7)?
+        b.add(.Put, "/api/v1/skills/{id}/upstream", 8)?
+        b.add(.Post, "/api/v1/pair/start", 9)?
+        b.add(.Post, "/api/v1/pair/redeem", 17)?
+        b.add_stream(.Post, "/api/v1/pair/poll", 18)?
+        b.add(.Post, "/api/v1/pair/{code}/{op}", 10)?
+        b.add(.Post, "/api/v1/invites", 11)?
+        b.add(.Post, "/api/v1/machines/{id}/revoke", 12)?
+        b.add(.Post, "/api/v1/skills", 13)?
+        b.add(.Post, "/api/v1/skills/{id}/revs", 14)?
+        b.add(.Post, "/api/v1/docs/agents-base/revs", 15)?
+        b.add(.Post, "/api/v1/conflicts/{id}/{op}", 16)?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
+
+    fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let call = wire_call(req)
+        let res = transfuse.handle(root, call)
+        let wait = param(call.path, "wait")
+        let sse = req.route_id() == 1
+        let pending = req.route_id() == 18 && res.status == 202 && wait > 0 && wait <= 25
+        let waiting = req.route_id() == 2 && wait > 0 && res.text() == "[]"
+        if pending || (res.status == 200 && (sse || waiting)) {
+            let deadline = if sse { 0u64 } else { std.sys.Clock.now()/1000000 + wait.to_u64()*1000 }
+            std.sync.Shared.with_mutex(subs, |mut list: Vec<Subscription>| {
+                list.push(Subscription {
+                    id, digest: sha(call.token), since: param(call.path, "since"), deadline,
+                    poll: if pending { .Some(call.clone()) } else { .None },
+                })
+            })
+            // Start the status line so the reactor leaves the long-poll response open.
+            if !sse { tx.push_str("HTTP/1.1 ") }
+            return .StartSse { config: http.SseConfig { heartbeat_ms: if sse { 15000 } else { 0 } } }
+        }
+        let ct = if req.route_id() == 5 && res.status == 200 { "application/octet-stream" } else { "application/json" }
+        http.write_bytes_response(mut tx, res.status, ct, res.body, date, close)
+        .Respond
+    }
+
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+    fn on_upgrade_detach(move d: http.DetachedConn) { d.close() }
+}
+
+fn finish_poll(mut reactor: http.Reactor, sockets: http.SocketTransport, mut sub: Subscription, ms: u64, r: Reply)
+needs { std.sys.Net, std.sys.Poll } {
+    let line = "${r.status} ${http.reason(r.status)}\r\nConnection: close\r\nContent-Type: application/json\r\n"
+    let data = "${line}Content-Length: ${r.body.len()}\r\n\r\n${r.text()}"
+    let _ = reactor.push_sse_raw_sockets(sockets, sub.id, data, ms)
+    sub.sent = true
+}
+
+fn deliver(root: str, mut reactor: http.Reactor, sockets: http.SocketTransport, mut sub: Subscription, ms: u64) -> bool
+needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    if !reactor.is_stream_alive(sub.id) { return false }
+    if sub.sent {
+        if reactor.stream_queued(sub.id) == .Some(0) {
+            let _ = reactor.close_stream_sockets(sockets, sub.id)
+            return false
+        }
+        return true
+    }
+    if sub.poll is .Some(call) {
+        let response = handle(root, call)
+        if response.status != 202 || ms >= sub.deadline {
+            finish_poll(mut reactor, sockets, mut sub, ms, response)
+        }
+        return true
+    }
+    let machine = try { authenticate_digest(sub.digest)? } catch {
+        Problem { .. } => {
+            if sub.deadline > 0 {
+                finish_poll(mut reactor, sockets, mut sub, ms, reply(401, "{}"))
+                return true
+            }
+            let _ = reactor.close_stream_sockets(sockets, sub.id)
+            return false
+        },
+        _ => ?,
+    }
+    let events = changes(machine, sub.since)?
+    if sub.deadline > 0 {
+        if events.len() > 0 || ms >= sub.deadline {
+            finish_poll(mut reactor, sockets, mut sub, ms, json(events))
+        }
+    } else {
+        for event in events {
+            let _ = reactor.push_sse_sockets(sockets, sub.id, event.entity_kind, "${event.seq}", std.json.encode(event), ms)
+            sub.since = event.seq
+        }
+    }
+    true
+}
+
+fn listen(root: str, bind: str)
+needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll }
+fails { std.sys.IoError, http.RouteConflict, Problem } {
+    let addr = bind.split(":")
+    if addr.len() != 2 { fail bad("Expected IPv4:port") }
+    let ip = try { std.sys.Ipv4Addr.parse(addr[0])? } catch { _ => fail bad("Invalid IPv4 address") }
+    let port = std.num.parse_i64(addr[1]) ?? 0
+    if port < 1 || port > 65535 { fail bad("Invalid port") }
+    let listener = http.listen_on(ip.bits(), port.to_u16())?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let fd = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: fd }
+    let reactor = http.Reactor.open(http.Config { max_body: 16777216 }, fd, 256)?
+    defer reactor.close_sockets(sockets)
+    let subs = std.sync.Shared.new_mutex<Vec<Subscription>>([])
+    defer subs.release_mutex()
+    provide { Api(root, subs) } {
+        let router = http.compile_stream_app()?
+        let date = http.DateCache.new()
+        while true {
+            reactor.wait_capped(date.now().ms, 200)?
+            let tick = date.now()
+            reactor.dispatch_stream_service_sockets(sockets, router, tick)?
+            std.sync.Shared.with_mutex(subs, |mut list: Vec<Subscription>| {
+                for sub in mut list {
+                    if !(deliver(root, mut reactor, sockets, mut sub, tick.ms) ?? true) { sub.digest = "" }
+                }
+                list.retain { sub => sub.digest != "" }
+            })
+        }
+    }
+}

@@ -1,0 +1,125 @@
+namespace transfuse
+
+fn arg(args: Vec<str>, i: u64) -> str { args.get(i) ?? "" }
+
+fn flag(args: Vec<str>, key: str, fallback: str = "") -> str {
+    for i in 0..args.len() { if args[i] == key { return arg(args, i+1) } }
+    fallback.clone()
+}
+
+fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+fn save_session(root: str, s: Session)
+needs { std.sys.Fs, std.sys.Random }
+fails { std.sys.IoError, std.os.Errno } {
+    let path = "$root/credentials"
+    let tmp = "$path.${secret()?}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.json.encode(s))?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+fn login(args: Vec<str>, root: str, url: str) -> Session
+needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, SyncBackend }
+fails { std.sys.IoError, std.os.Errno, Problem } {
+    let name = flag(args, "--name", std.sys.Env.var("HOSTNAME") ?? "machine")
+    let code = flag(args, "--code")
+    let os = match std.os.target() { .MacOs => "macos", .Linux => "linux", .Windows => "windows", _ => "other" }
+    let arch = match std.os.host_arch() { .Some(.Aarch64) => "arm64", .Some(.X86_64) => "x86_64", _ => "unknown" }
+    let data = "{\"code\":${std.json.encode(code)},\"name\":${std.json.encode(name)},\"os\":\"$os\",\"arch\":\"$arch\"}"
+    let path = if code == "" { "/pair/start" } else { "/pair/redeem" }
+    let result = checked(SyncBackend.send(request("POST", path, "", body: data))?)?
+    if code == "" {
+        let start = result.text()
+        print_line("Pairing code ${field(decode<std.json.Value>(start)?,"code")}")?
+        let poll = request("POST", "/pair/poll?wait=25", "", body: start)
+        loop {
+            result = checked(SyncBackend.send(poll)?)?
+            if result.status != 202 { break }
+        }
+    }
+    let session = Session { url: url.clone(), auth: decode<Credentials>(result.text())? }
+    save_session(root, session)?
+    session
+}
+
+fn serve(args: Vec<str>)
+needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Stdio }
+fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } {
+    let dir = flag(args, "--data", "/data")
+    std.sys.Fs.make_dir_all("$dir/blobs")?
+    provide { sql.sqlite.Open("$dir/sync.db", .{}) } {
+        hub_schema()?
+        if arg(args, 1) == "invite" {
+            print_line(mint("INV", flag(args, "--role", "node"), "console", 900)?)?
+        } else {
+            if bootstrap()? is .Some(code) { print_line("Bootstrap invite (15 minutes) $code")? }
+            listen(dir, flag(args, "--bind", "0.0.0.0:8787"))?
+        }
+    }
+}
+
+fn run_cli(args: Vec<str>)
+needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Tls, http.HostLookup }
+fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } {
+    let cmd = arg(args, 0)
+    if cmd == "serve" { serve(args)?; return }
+    if cmd == "" || cmd == "--help" || cmd == "help" {
+        print_line("transfuse serve | login | status | list | publish | import | enable | disable | agents | sync [--watch] | conflicts | resolve | machines")?
+        return
+    }
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    if home == "" { fail bad("Missing home directory") }
+    let root = "$home/.config/transfuse"
+    std.sys.Fs.make_dir_all("$home/.config")?
+    if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 448)? }
+    let credentials = "$root/credentials"
+    let session = if cmd == "login" {
+        let raw = arg(args, 1)
+        let url = raw.strip_suffix("/") ?? raw.clone()
+        let parsed = try { http.parse_url(url)? } catch { _ => fail bad("Invalid hub URL") }
+        if url.contains("@") || (parsed.scheme is .Http && parsed.host != "127.0.0.1" && parsed.host != "localhost") {
+            fail bad("Use HTTPS or a loopback URL")
+        }
+        if std.sys.Fs.exists("$root/client.db")? {
+            provide { sql.sqlite.Open("$root/client.db", .{}) } {
+                local_schema()?
+                if sql"SELECT count(*) FROM outbox".scalar<i64>()? > 0 { fail bad("Sync pending edits before login") }
+            }
+        }
+        provide { HubHttp(url) } { login(args, root, url)? }
+    } else {
+        if !std.sys.Fs.exists(credentials)? { fail bad("Run transfuse login first") }
+        decode<Session>(read_text(credentials)?)?
+    }
+    let c = Client { home: home.clone(), agents: detected(home)?, root: root.clone(), session }
+    let a = c.session.auth
+    provide { sql.sqlite.Open("$root/client.db", .{}), HubHttp(c.session.url) } {
+        local_schema()?
+        if sql"SELECT count(*) FROM account WHERE machine_id=${a.machine_id}".scalar<i64>()? == 0 {
+            if sql"SELECT count(*) FROM outbox".scalar<i64>()? != 0 { fail bad("Pending edits belong to another machine") }
+            sql.exec_script("DELETE FROM account; DELETE FROM catalog; DELETE FROM cached_revs; DELETE FROM docs; DELETE FROM toggles;")?
+            let _ = sql"INSERT INTO account(machine_id,hub,role) VALUES(${a.machine_id},${c.session.url},${a.role})".exec()?
+        }
+        commands(c, args)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+        std.sys.Process.ignore_sigpipe()
+        try {
+            run_cli(std.os.args())?
+            0
+        } catch {
+            Problem { status, message } => { std.sys.Stdio.eprintln("transfuse ($status) $message"); 1 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("I/O error at $path"); 1 },
+            sql.Error.NotFound => { std.sys.Stdio.eprintln("Record not found"); 1 },
+            _ => { std.sys.Stdio.eprintln("Cannot complete operation. Check database and system access."); 1 },
+        }
+    }
+}

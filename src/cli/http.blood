@@ -1,0 +1,36 @@
+namespace transfuse
+
+fn transfer(url: str, call: Call) -> Reply
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { http.ClientError, http.InvalidHeader, Problem } {
+    let method: http.Method = match call.method { "GET" => .Get, "POST" => .Post, "PUT" => .Put, _ => fail bad("Invalid method") }
+    let req = http.ClientRequest.new(method, "$url/api/v1${call.path}")
+    if call.token != "" { req = req.with_bearer(call.token)? }
+    if call.key != "" { req = req.with_header("Idempotency-Key", call.key)? }
+    if !(method is .Get) {
+        req.body = .Bytes { data: call.body.clone() }
+        let ct = if call.path.starts_with("/blobs/") { "application/octet-stream" } else { "application/json" }
+        req = req.with_header("Content-Type", ct)?
+    }
+    let events = call.path.starts_with("/events?")
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(33554432) }
+    let stream = http.HttpStream.open(req, config)?
+    defer stream.close()
+    let status = stream.status()
+    if events && status == 200 {
+        let parser = http.SseParser.new()
+        let .Some(event) = stream.next_sse(mut parser)? else { fail bad("Event stream ended") }
+        return reply(200, event.data)
+    }
+    Reply { status, body: stream.read_all_bytes()? }
+}
+
+layer HubHttp(url: str): SyncBackend needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn send(r: Call) -> Reply fails { Problem } {
+        try { transfer(url, r)? } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail Problem { status: 503, message: "Cannot reach hub at $url" },
+            Problem { status, message } => fail Problem { status, message },
+            _ => fail bad("Invalid header"),
+        }
+    }
+}
