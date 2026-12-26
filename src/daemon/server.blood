@@ -45,7 +45,7 @@ needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
 }
 
 fn poll_login(mut d: Daemon, mut p: Peer, polls: std.sync.Channel<LoginPoll>, result: Option<LoginResult>)
-needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock }
+needs { Vault, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if p.attempt == "" { return }
     let state = "expired"
@@ -71,7 +71,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn refresh(mut d: Daemon)
-needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if d.client.session.auth.token == "" || d.revoked { return }
     d.client.agents = detected(d.client.home)?
@@ -164,7 +164,7 @@ fn sync_request(method: str) -> bool {
 
 fn serve_clients(mut d: Daemon, mut peers: Vec<Peer>, mut listener: i64, mut watcher: watch.Watch,
     signals: std.sys.SignalWatcher, changes: std.sync.Channel<str>, polls: std.sync.Channel<LoginPoll>, results: std.sync.Channel<LoginResult>)
-needs { sql.Db, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, Vault, sql.Db, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let root = d.client.root.clone()
     let machine = d.client.session.auth.machine_id.clone()
@@ -270,6 +270,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                         if peers[i].fd < 0 { d.running = false; break }
                     }
                     process_rpc(mut d,mut peers[i],text)?
+                    if d.stop { drain_output(mut peers[i])?; return }
                     d.running = false
                     if writes_state(method) && cli != "status" && cli != "list" {
                         dirty = true
@@ -317,7 +318,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn daemon(home: str, root: str)
-needs { sql.Db, std.tasks.Tasks, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, Vault, sql.Db, std.tasks.Tasks, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let signals = std.sys.Signals.open([.Int,.Term])?
     defer std.sys.Signals.close(move signals)?
@@ -333,7 +334,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     }
     let peers: Vec<Peer> = []
     defer close_peers(peers)
-    let raw = read_text("$root/credentials")?
+    let raw = load_session(root)?
     let session = if raw == "" { Session { url: "", auth: Credentials { machine_id: "", token: "", role: "" } } } else { decode<Session>(raw)? }
     let c = Client { home: home.clone(), root: root.clone(), session, agents: detected(home)? }
     local_schema()?

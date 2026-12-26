@@ -1,0 +1,12 @@
+Package {
+    name: "transfuse-client"
+    ffi: Ffi {
+        symbols: ["tf_listen", "tf_connect", "tf_accept", "tf_read", "tf_write", "tf_close"]
+        common: Link { c_sources: ["src/transport.c"] }
+        windows: Link { libs: ["advapi32"] }
+    }
+    deps: [
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

@@ -1,0 +1,210 @@
+/// transfuse-gui theme. Neutrals and status inks are Blood's own (`ui.Theme`, `ui.kit`), so kit
+/// widgets sit flush beside ours. Transfuse adds one hue: orange, which always means "this machine".
+namespace transfuse.gui
+
+/// Non-text fill: switch track, local gutter, this-machine marker. The icon's #ea580c.
+pub const MACHINE_RGB: u32 = 0xea580c
+/// Fill behind white 13 pt labels. #ea580c under white is only 3.56:1; this is 5.18:1.
+pub const COMMIT_RGB: u32 = 0xc2410c
+
+pub const ROW_H: f32 = 36.0
+pub const STRIP_H: f32 = 44.0
+pub const SIDEBAR_W: f32 = 176.0
+pub const INSPECTOR_W: f32 = 336.0
+pub const CONTROL_H: f32 = 28.0
+
+/// Built once per theme change and passed by borrow; `ui.Theme` is not `Copy`.
+pub struct Skin {
+    pub mode: ui.tokens.Theme
+    pub base: ui.Theme
+    /// Orange as ink, tuned per mode for AA on every surface.
+    pub machine_ink: ui.Color
+    pub machine: ui.Color
+    pub commit: ui.Color
+    pub on_commit: ui.Color
+    pub well: ui.Color
+    pub hover: ui.Color
+    pub press: ui.Color
+    pub selected: ui.Color
+    pub hairline: ui.Color
+    pub info: ui.Color
+    pub ok: ui.Color
+    pub warn: ui.Color
+    pub danger: ui.Color
+}
+
+fn rgb(dark: bool, d: u32, l: u32) -> ui.Color { ui.Color.from_rgb(if dark { d } else { l }, 1.0) }
+
+pub fn Skin.of(mode: ui.tokens.Theme) -> Skin {
+    let dark = mode is .Dark
+    let base = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    Skin {
+        mode, base: base.clone()
+        machine_ink: rgb(dark,0xfb8a4c,0xb03c05)
+        machine: ui.Color.from_rgb(MACHINE_RGB,1.0)
+        commit: ui.Color.from_rgb(COMMIT_RGB,1.0)
+        on_commit: ui.Color.from_rgb(0xffffff,1.0)
+        well: rgb(dark,0x0c0c0e,0xfafafa)
+        hover: ui.Color.over_srgb(base.bg,base.text,0.04)
+        press: ui.Color.over_srgb(base.bg,base.text,0.10)
+        selected: ui.Color.over_srgb(base.bg,base.text,0.07)
+        hairline: base.border
+        info: rgb(dark,0x93baed,0x215da5)
+        ok: rgb(dark,0x7ccd8e,0x206b38)
+        warn: rgb(dark,0xe0ae57,0x7e4f04)
+        danger: rgb(dark,0xfb9890,0x8e3e3a)
+    }
+}
+
+pub fn Skin.ink(k: Skin, s: transfuse.client.Status) -> ui.Color {
+    match s {
+        .InSync | .Pending | .Offline => k.base.muted
+        .Update => k.info
+        .Drifted => k.warn
+        .Conflict | .Failed | .Revoked => k.danger
+    }
+}
+
+/// Type roles. Mono is for anything a person might compare or paste.
+@derive(Copy, Eq)
+pub enum Type { Title, Heading, Body, Strong, Small, Code, CodeSmall, PairCode }
+
+pub fn Type.font(t: Type) -> ui.Font {
+    match t {
+        .Title => ui.Font.sized(17.0,ui.FACE_SEMIBOLD)
+        .Heading => ui.Font.sized(13.0,ui.FACE_SEMIBOLD)
+        .Body => ui.Font.sized(13.0,ui.FACE_REGULAR)
+        .Strong => ui.Font.sized(13.0,ui.FACE_MEDIUM)
+        .Small => ui.Font { tabular_digits: true, ..ui.Font.sized(11.5,ui.FACE_REGULAR) }
+        .Code => ui.Font { line_height: 18.0, ..ui.Font.sized(12.5,ui.FACE_MONO) }
+        .CodeSmall => ui.Font.sized(11.5,ui.FACE_MONO)
+        .PairCode => ui.Font { letter_spacing: 1.0, ..ui.Font.sized(30.0,ui.FACE_MONO) }
+    }
+}
+
+/// Leading spine style for text: role plus ink.
+pub fn text_style(t: Type, ink: ui.Color) -> ui.Style {
+    ui.Style { font: t.font(), color: .Some(ink), text_trim: .Cap }
+}
+
+pub fn row_style(k: Skin, selected: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(if selected { k.selected } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { k.selected } else { k.hover })
+        pressed_bg: .Some(k.press)
+        radius: ui.tokens.RADIUS_MD
+        pad: ui.Insets.xy(ui.tokens.SPACE_SM,0.0)
+    }
+}
+
+/// The one filled button a view may have. `ui.kit.button(.Primary)` is fixed to Blood red.
+pub fn commit_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, k: Skin, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0,ui.FACE_MEDIUM,.Center)
+        color: .Some(k.on_commit)
+        bg: .Some(k.commit)
+        hover_bg: .Some(ui.Color.over_srgb(k.commit,k.on_commit,0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(k.commit,ui.Color.from_rgb(0,1.0),0.14))
+        radius: ui.tokens.RADIUS_MD
+        pad: ui.Insets.xy(ui.tokens.SPACE_MD,0.0)
+        focus_for: id
+    })
+    v.button_box(key,label,.Hug,.Fixed(CONTROL_H),st,move msg)
+}
+
+/// 30 x 18 switch in the machine hue. `ui.kit.switch` is 42 pt tall and fixed to Blood red.
+pub fn machine_switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, k: Skin, move msg: Msg) {
+    v.stack(key,ui.Box { w: .Fixed(30.0), h: .Fixed(18.0) }) { mut v =>
+        let owner = v.scope_id().child("hit")
+        let track = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(if on { k.machine } else { k.base.subtle.with_alpha(0.40) })
+            pad: ui.Insets { left: if on { 14.0 } else { 2.0 }, top: 2.0, right: if on { 2.0 } else { 14.0 }, bottom: 2.0 }
+            transition: .Curve(ui.motion.SNAP.enter)
+            focus_for: owner
+        })
+        v.row("track",ui.Box { h: .Fill, style: track }) { mut v =>
+            v.decorative()
+            let thumb = v.style(ui.Style {
+                corners: .Circle, bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), transition: .Curve(ui.motion.SNAP.enter)
+            })
+            v.rect("thumb",ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: thumb })
+        }
+        // The button carries the name for assistive tech; its own text would not fit, so it has no ink.
+        let hit = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
+        v.button_box("hit",label,.Fill,.Fill,hit,move msg)
+        v.describe_switch(on)
+    }
+}
+
+/// Mark plus word. In sync renders as nothing: a healthy row stays quiet.
+pub fn status<Msg>(mut v: ui.View<Msg>, key: str, s: transfuse.client.Status, k: Skin) {
+    if s is .InSync { return }
+    let st = v.style(text_style(.Small,k.ink(s)))
+    v.text(key,"${s.mark(false)} ${s.word()}",st)
+}
+
+/// The line: hub end neutral, this machine's end orange. Solid is SSE, dashed is polling,
+/// a gap is offline.
+pub fn line<Msg>(mut v: ui.View<Msg>, key: str, link: transfuse.client.Link, k: Skin) {
+    let hub = k.base.subtle
+    let here = k.machine
+    v.canvas_static(key,ui.Size { w: 72.0, h: 12.0 }) { mut c =>
+        let pt: fn(f32) -> ui.canvas.Pt = { x => ui.canvas.Pt.new(x,6.0) }
+        let ink = ui.canvas.StrokeStyle { width: 2.0, ink: hub, caps: ui.CAP_ROUND }
+        match link {
+            .Live => c.line(pt(7.0),pt(65.0),ink)
+            .Polling => for i in 0..5u64 { let x = 9.0+i.to_f32()*12.0; c.line(pt(x),pt(x+5.0),ink) }
+            .Broken => { c.line(pt(7.0),pt(26.0),ink); c.line(pt(46.0),pt(65.0),ink) }
+        }
+        c.line(pt(3.0),pt(3.0),ui.canvas.StrokeStyle { width: 6.0, ..ink })
+        c.line(pt(69.0),pt(69.0),ui.canvas.StrokeStyle { width: 6.0, ink: here, caps: ui.CAP_ROUND })
+    }
+    v.decorative()
+}
+
+// ---- Contrast gate ----
+
+pub const TOK_MACHINE_INK: ui.tokens.TokColor = ui.tokens.TokColor { ix: 256 }
+pub const TOK_COMMIT: ui.tokens.TokColor = ui.tokens.TokColor { ix: 257 }
+pub const TOK_ON_COMMIT: ui.tokens.TokColor = ui.tokens.TokColor { ix: 258 }
+pub const TOK_MACHINE: ui.tokens.TokColor = ui.tokens.TokColor { ix: 259 }
+
+/// Blood's neutral ramp as a `ThemeSpec`, so `ThemeDraft.bake` can check our inks against it.
+pub fn spec(mode: ui.tokens.Theme) -> ui.tokens.ThemeSpec {
+    if mode is .Dark {
+        return ui.tokens.ThemeSpec {
+            tones: [0x0c0c0e,0x111113,0x18181b,0x18181b,0x212123]
+            inks: [0xf4f4f5,0xa1a1aa,0x71717a,0xfb8a4c,0x93baed,0x7ccd8e,0xe0ae57,0xfb9890]
+            is_dark: true, border_rgb: 0x27272a, border_alpha: 1.0, focus_rgb: 0xf4f4f5
+        }
+    }
+    ui.tokens.ThemeSpec {
+        tones: [0xfafafa,0xffffff,0xf4f4f5,0xf4f4f5,0xefefef]
+        inks: [0x18181b,0x52525b,0x71717a,0xb03c05,0x215da5,0x206b38,0x7e4f04,0x8e3e3a]
+        is_dark: false, border_rgb: 0xe4e4e7, border_alpha: 1.0, focus_rgb: 0x18181b
+    }
+}
+
+pub fn bake(mode: ui.tokens.Theme) -> ui.tokens.ThemeTable fails { ui.tokens.ThemeError } {
+    let s = spec(mode)
+    let d = ui.tokens.ThemeDraft.from_spec(ui.tokens.ThemeKey.from_theme(mode),s)
+    let _ = d.set_color_rgb(TOK_MACHINE_INK,s.ink_rgb(.Accent))
+    let _ = d.set_color_rgb(TOK_COMMIT,COMMIT_RGB)
+    let _ = d.set_color_rgb(TOK_ON_COMMIT,0xffffff)
+    let _ = d.set_color_rgb(TOK_MACHINE,MACHINE_RGB)
+    let ns = [ui.tokens.TokNs { name: "transfuse", color_base: 256, color_len: 4, dim_base: 64, dim_len: 0 }]
+    let checks = [
+        ui.tokens.ContrastCheck.aa(TOK_MACHINE_INK,ui.tokens.TOK_SURFACE_BASE,.Canvas),
+        ui.tokens.ContrastCheck.aa(TOK_MACHINE_INK,ui.tokens.TOK_SURFACE_RAISED,.Canvas),
+        ui.tokens.ContrastCheck.aa(TOK_MACHINE_INK,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
+        ui.tokens.ContrastCheck.aa(TOK_ON_COMMIT,TOK_COMMIT,.Canvas),
+        ui.tokens.ContrastCheck.aa_large(TOK_MACHINE,ui.tokens.TOK_SURFACE_BASE,.Canvas),
+        ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_QUIET,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
+        ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_LINK,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
+        ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_WARN,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
+        ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_DANGER,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
+    ]
+    d.bake(ns,checks)?
+}

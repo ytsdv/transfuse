@@ -1,0 +1,150 @@
+namespace transfuse
+
+@derive(Show)
+pub struct Problem { pub status: u16 = 400, pub message: str }
+
+pub fn bad(message: str) -> Problem { Problem { message: message.clone() } }
+
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+pub fn sha(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+pub fn secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad)
+}
+
+pub fn decode<T: std.Json>(text: str) -> T fails { Problem } {
+    try { std.json.decode<T>(text)? } catch { _ => fail bad("Invalid JSON") }
+}
+
+pub fn replace_field(j: std.json.Value, key: str, value: std.json.Value) -> std.json.Value fails { Problem } {
+    let o = std.json.object()
+    if j is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != key { o.push(keys[i], values[i]) } }
+    } else { fail bad("Expected a JSON object") }
+    if !value.is_null() { o.push(key, value) }
+    o.finish()
+}
+
+pub fn field(j: std.json.Value, key: str, fallback: str = "") -> str {
+    if j.get_view(key) is .Some(v) { return v.as_str() ?? fallback.clone() }
+    fallback.clone()
+}
+
+pub fn number(j: std.json.Value, key: str, fallback: i64 = -1) -> i64 {
+    if j.get_view(key) is .Some(v) { return v.as_i64() ?? fallback }
+    fallback
+}
+
+pub fn lookup(files: Vec<Entry>, path: str) -> str {
+    for f in files { if f.path == path { return f.hash.clone() } }
+    ""
+}
+
+@derive(std.Json)
+pub struct Entry { pub path: str, pub hash: str }
+
+@derive(sql.Row, std.Json)
+pub struct Discovery { pub id: str, pub fingerprint: str, pub path: str, pub source_kind: str, pub source: str, pub plugin_id: str, pub slug: str }
+
+@derive(sql.Row, std.Json)
+pub struct Presence { pub id: str, pub name: str, pub os: str, pub arch: str, pub role: str, pub last_seen: i64, pub last_seq: i64, pub revoked_at: Option<i64>, pub online: bool }
+
+@derive(sql.Row, std.Json)
+pub struct History { pub seq: i64, pub at: i64, pub actor: str, pub kind: str, pub entity_id: str, pub op: str, pub rev: Option<i64> }
+
+@derive(std.Json)
+pub struct Part { pub base: str = "", pub ours: str = "", pub theirs: str = "", pub resolved: Option<str> = .None }
+
+@derive(std.Json)
+pub struct TargetRow {
+    pub id: str, pub name: str, pub detected: bool, pub path: str, pub format: str, pub bytes: u64, pub max_bytes: u64,
+    pub shadow: bool, pub drift: bool, pub backup: Option<str>, pub disk_hash: str
+}
+
+@derive(std.Json)
+pub struct SkillRow {
+    pub description: Option<str> = .None, pub source: Option<str> = .None,
+    pub id: str, pub slug: str, pub title: str, pub kind: str, pub source_kind: Option<str>, pub version: Option<str>,
+    pub rev: i64, pub enabled: bool, pub applied: bool, pub update: Option<str>, pub error: Option<str>
+}
+
+@derive(std.Json)
+pub struct Approval { pub id: str, pub code: str, pub name: str, pub os: str, pub arch: str, pub expires_at: i64 }
+
+@derive(std.Json)
+pub struct ConflictRow { pub id: str, pub kind: str, pub entity_id: str, pub base_rev: i64, pub head_rev_at_detect: i64, pub author: str, pub created_seq: i64 }
+
+@derive(std.Json)
+pub struct OutboxRow { pub op_id: str, pub subject: str, pub action: str, pub state: str, pub attempts: Option<i64>, pub next_retry: Option<i64>, pub error: Option<str> }
+
+@derive(std.Json)
+pub struct SessionRow { pub state: str, pub hub: str, pub machine_id: str, pub name: Option<str>, pub role: str }
+
+@derive(std.Json)
+pub struct SyncRow { pub transport: str, pub seq: i64, pub last_ok: Option<i64>, pub running: bool, pub error: Option<str> }
+
+@derive(std.Json)
+pub struct ViewState {
+    pub session: SessionRow, pub sync: SyncRow, pub skills: Vec<SkillRow> = [], pub targets: Vec<TargetRow> = [],
+    pub discoveries: Vec<Discovery> = [], pub machines: Vec<Presence> = [], pub approvals: Vec<Approval> = [],
+    pub outbox: Vec<OutboxRow> = [], pub changes: Vec<History> = [], pub conflicts: Vec<ConflictRow> = []
+}
+
+pub extern service Transport {
+    fn listen(path: [u8], first: i32) -> i64 = "tf_listen"
+    fn connect(path: [u8]) -> i64 = "tf_connect"
+    fn accept(fd: i64) -> i64 = "tf_accept"
+    fn read(fd: i64, mut bytes: [u8]) -> i64 = "tf_read"
+    fn write(fd: i64, bytes: [u8]) -> i64 = "tf_write"
+    fn close(fd: i64) = "tf_close"
+}
+
+pub const FRAME_LIMIT: u64 = 16777216
+
+pub fn endpoint(root: str) -> str {
+    if std.os.target() is .Windows { "\\\\.\\pipe\\transfuse-${sha(root)}" } else { "$root/daemon.sock" }
+}
+
+pub struct PendingOp { pub id: str, pub entity: str }
+
+pub struct Peer {
+    pub pending: Vec<PendingOp> = [], pub next_poll: u64 = 0,
+    pub fd: i64, pub rx: std.bytes.Bytes, pub tx: std.bytes.Bytes, pub subscribed: bool = false,
+    pub cursor: i64 = 0, pub last: str = "", pub attempt: str = "", pub hub: str = "", pub poll: str = "", pub expires: i64 = 0
+}
+
+pub fn peer(fd: i64) -> Peer { Peer { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }
+
+pub fn frame(mut p: Peer, text: str) fails { Problem } {
+    if text.len() > FRAME_LIMIT || p.tx.len() > FRAME_LIMIT * 2 { fail bad("IPC output limit exceeded") }
+    p.tx.push_u32_be(text.len().to_u32())
+    p.tx.push_str(text)
+}
+
+pub fn next_frame(mut rx: std.bytes.Bytes) -> Option<str> fails { Problem } {
+    if rx.len() < 4 { return .None }
+    let size = std.bytes.load_u32_be(rx.view_of(),0).to_u64()
+    if size > FRAME_LIMIT { fail bad("IPC message too large") }
+    if rx.len() < size+4 { return .None }
+    let .Ok(text) = (try std.bytes.to_str(rx.view_range(4,size+4))) else { fail bad("Invalid IPC text") }
+    rx.consume(size+4)
+    .Some(text)
+}
+
+pub fn drain_output(mut p: Peer) needs { Transport } fails { Problem } {
+    if p.tx.len() > 0 {
+        let n = Transport.write(p.fd,p.tx.view_of())
+        if n < 0 { fail bad("Disconnected") }
+        p.tx.consume(n.to_u64())
+    }
+}
+
+pub fn pump(mut p: Peer) needs { Transport } fails { Problem } {
+    drain_output(mut p)?
+    let start = p.rx.len()
+    p.rx.resize(start+65536,0)
+    let count = Transport.read(p.fd,mut p.rx.slice_mut(start,start+65536))
+    if count < 0 { fail bad("Disconnected") }
+    p.rx.truncate(start+count.to_u64())
+}

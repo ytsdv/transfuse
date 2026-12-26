@@ -19,12 +19,6 @@ struct Snapshot { machine_toggles: Option<Vec<MachineToggle>> = .None, seq: i64,
 struct UpdateRequest { skill_id: str, resolved_commit: str, upstream_folder_hash: str, version: str }
 
 @derive(sql.Row, std.Json)
-struct Presence { id: str, name: str, os: str, arch: str, role: str, last_seen: i64, last_seq: i64, revoked_at: Option<i64>, online: bool }
-
-@derive(sql.Row, std.Json)
-struct History { seq: i64, at: i64, actor: str, kind: str, entity_id: str, op: str, rev: Option<i64> }
-
-@derive(sql.Row, std.Json)
 struct Change { seq: i64, entity_kind: str, entity_id: str, op: str, machine_id: str }
 
 fn latest() -> i64

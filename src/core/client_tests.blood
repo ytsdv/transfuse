@@ -1,14 +1,15 @@
 namespace transfuse
 
 test "atomic credentials, target warnings and drift isolation" {
-    provide { std.sys.Host, sql.sqlite.Memory } {
+    provide { NativeVault, SystemVault, std.sys.Host, sql.sqlite.Memory } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let root = tmp.path()
         local_schema()?
         let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", role: "node", token: "secret" } }
-        save_session(root, session)?
+        save_session(root, session, .File)?
         assert std.sys.Fs.stat("$root/credentials")?.mode & 511 == 384
+        assert decode<Session>(load_session(root)?)?.auth.token == "secret"
         let specs = registry(root, "$root/custom", "$root/code")
         assert specs.len() == 7
         assert specs[0].skill_root == "$root/custom/skills"
@@ -42,7 +43,7 @@ layer Offline: SyncBackend {
 }
 
 test "offline publish and toggle replay materializes real skills and preserves other entries" {
-    provide { std.sys.Host, sql.sqlite.Memory } {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let home = tmp.path()
@@ -78,7 +79,9 @@ test "offline publish and toggle replay materializes real skills and preserves o
                 assert std.sys.Fs.list(dir)?.len() == 2
                 assert read_text("$home/copy/sample/sub/a.txt")? == "data"
                 assert read_text("$home/.claude/skills/sample/SKILL.md")? == "# Test"
-                assert !std.sys.Fs.read_link("$home/.claude/skills/sample")?.starts_with("/")
+                if std.os.target() is .Windows {
+                    assert Junction.run(2,"$home/.claude/skills/sample",dir) == 1
+                } else { assert !std.sys.Fs.read_link("$home/.claude/skills/sample")?.starts_with("/") }
                 publish_dir(c, "$home/source", "synced")?
                 sync(c)?
                 set_enabled(c, "synced", true)?
@@ -153,13 +156,13 @@ test "only local HTTP is allowed and invite durations are bounded" {
 }
 
 test "a failed credential rename leaves no temporary file" {
-    provide { std.sys.Host } {
+    provide { NativeVault, SystemVault, std.sys.Host } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let root = tmp.path()
         std.sys.Fs.create_dir("$root/credentials")?
         let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", role: "node", token: "secret" } }
-        let saved = try { save_session(root, session)?; true } catch {
+        let saved = try { save_session(root, session, .File)?; true } catch {
             std.sys.IoError { .. } => false,
             _ => ?,
         }
@@ -169,7 +172,7 @@ test "a failed credential rename leaves no temporary file" {
 }
 
 test "a forbidden request stays available for inspection and later edits sync" {
-    provide { std.sys.Host, sql.sqlite.Memory } {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory } {
         let auth = first()?
         let c = Client { home: "/home", root: "/home/config", session: Session { url: "loop", auth }, agents: [] }
         provide { std.sys.MemFs(), Loopback("/hub") } {
@@ -187,6 +190,73 @@ test "a forbidden request stays available for inspection and later edits sync" {
                 let failed = sql"SELECT * FROM outbox".query_as<Pending>()?
                 assert failed.len() == 1 && failed[0].error.starts_with("403")
             }
+        }
+    }
+}
+
+test "credential store honors explicit file mode and headless Linux" {
+    assert credential_store("file",false,true) is .File
+    assert credential_store("",true,false) is .File
+    assert credential_store("",true,true) is .Keychain
+    assert credential_store("",false,false) is .Keychain
+}
+
+test "placement selects relative links, absolute junctions or tracked copies" {
+    assert placement_target(.SymlinkToCanonical,false,"/home/.claude/skills","/home/.agents/skills/a") == "../../.agents/skills/a"
+    assert placement_target(.SymlinkToCanonical,true,"D:/skills","C:/skills/a") == "C:/skills/a"
+    assert placement_target(.CopyFromCanonical,true,"D:/skills","C:/skills/a") == ""
+}
+
+test "Windows junction refuses a different target and removes only the link" {
+    provide { Junction, std.sys.Host } {
+        if !(std.os.target() is .Windows) { return }
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let target = "$dir/canonical"
+        let link = "$dir/alias"
+        write_file("$target/keep","safe")?
+        assert Junction.run(1,link,target) == 1
+        assert read_text("$link/keep")? == "safe"
+        assert Junction.run(3,link,dir) == 0
+        assert Junction.run(2,link,target) == 1
+        assert Junction.run(3,link,target) == 1
+        assert !std.sys.Fs.exists(link)?
+        assert read_text("$target/keep")? == "safe"
+    }
+}
+
+layer TestVault(data: std.sync.Shared<std.sync.Mutex<str>>, available: bool): Vault {
+    fn access(op: i32, _id: [u8], mut bytes: [u8]) -> i32 {
+        if !available { return -1 }
+        std.sync.Shared.with_mutex(data, |mut value: str| {
+            if op == 1 { value = std.bytes.to_str(bytes) ?? ""; return 0i32 }
+            if op == 2 { value = ""; return 0i32 }
+            for i in 0..value.len() { bytes[i] = value.byte(i) }
+            value.len().to_i32()
+        })
+    }
+    fn private_file(_path: [u8]) -> i32 { 1 }
+}
+
+test "desktop stores a key reference and falls back on a failed write" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.new()?
+        defer home.close_quiet()
+        let root = home.path()
+        let data = std.sync.Shared.new_mutex<str>("")
+        defer data.release_mutex()
+        let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", role: "node", token: "secret" } }
+        provide { TestVault(data,true) } {
+            save_session(root,session,.Keychain)?
+            let ref = read_text("$root/credentials")?
+            assert ref.starts_with("keychain:") && !ref.contains("secret")
+            assert read_key(ref.strip_prefix("keychain:")?)? == std.json.encode(session)
+        }
+        provide { TestVault(data,false) } {
+            assert (try read_key("locked")) is .Err(_)
+            save_session(root,session,.Keychain)?
+            assert load_session(root)? == std.json.encode(session)
         }
     }
 }

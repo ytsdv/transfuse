@@ -33,7 +33,7 @@ test "skill summaries use metadata then prose" {
 }
 
 test "outbox reports retries and clears only failed changes" {
-    provide { std.sys.Host, sql.sqlite.Memory, Offline, http.tls.Live, http.DnsLookup } {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory, Offline, http.tls.Live, http.DnsLookup } {
         let home = std.test.TempDir.new()?
         defer home.close_quiet()
         local_schema()?
@@ -55,8 +55,15 @@ test "outbox reports retries and clears only failed changes" {
         let row = sql"SELECT * FROM outbox".query_one<Pending>()?
         assert row.attempts == 2 && row.error == "" && row.next_retry is .Some(_)
         let _ = sql"UPDATE outbox SET error='forbidden',next_retry=NULL".exec()?
-        queue("POST","/other","{}")?
+        queue("POST","/other","{}",false,"second")?
         let _ = operation(c,"outbox.clear",j,"clear")?
         assert sql"SELECT path FROM outbox".scalar<str>()? == "/other"
+        let all = decode<std.json.Value>(r#"{"confirmed_ids":["second"]}"#)?
+        queue("POST","/later","{}",false,"third")?
+        let changed: Option<str> = try operation(c,"outbox.clear",all,"clear")
+        assert changed is .None
+        let both = decode<std.json.Value>(r#"{"confirmed_ids":["second","third"]}"#)?
+        let _ = operation(c,"outbox.clear",both,"clear")?
+        assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
     }
 }

@@ -19,7 +19,7 @@ fails { std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn send_pending(c: Client)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env }
+needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     try { sync(c)? } catch {
         Problem { status: 503, .. } => std.sys.Stdio.eprintln("Hub unavailable. Run sync to retry pending changes."),
@@ -31,7 +31,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 struct Drift { path: str, backup: str }
 
 fn agents_command(c: Client, args: Vec<str>)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock }
+needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let base = base_text()?
     let path = "${c.root}/AGENTS.local.md"
@@ -149,7 +149,7 @@ fails { std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn commands(c: Client, args: Vec<str>)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let cmd = arg(args, 0)
     let id = arg(args, 1)

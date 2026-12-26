@@ -1,12 +1,6 @@
 namespace transfuse.term
 
 struct Draft { pane: str, text: str }
-struct File {
-    path: str = "", parts: Vec<transfuse.Part> = [], picks: Vec<str> = [],
-    hashes: Vec<str> = [], binary: bool = false, loaded: bool = false
-}
-struct Resolver { id: str = "", head: i64 = 0, files: Vec<File> = [], file: u64 = 0, part: u64 = 0 }
-
 struct App {
     conn: transfuse.client.Connection, root: str = "", name: str = "", now: i64 = 0,
     ascii: bool = false, width: u64 = 80, height: u64 = 24, reconnect: i64 = 0,
@@ -16,7 +10,7 @@ struct App {
     details: std.json.Value = .Null, inspection: std.json.Value = .Null, source: str = "",
     docs: std.json.Value = .Null, preview: std.json.Value = .Null, generation: i64 = 0,
     difference: str = "", scroll: u64 = 0, wrap: bool = false,
-    handoff: str = "", draft: Option<Draft> = .None, resolver: Resolver = Resolver {},
+    handoff: str = "", draft: Option<Draft> = .None, resolver: transfuse.client.Resolver = transfuse.client.Resolver {},
     hub: str = "", attempt: str = "", code: str = "", expires: i64 = 0, invite: str = "",
     ttl: i64 = 600, section: u64 = 0, copy: str = "", offset: u64 = 0
 }
@@ -92,7 +86,7 @@ fn load_selection(mut s: App) {
             if s.section != 0 { return }
             let id = s.conn.view.conflicts[i].id
             if s.resolver.id != id {
-                s.resolver = Resolver { id: id.clone() }
+                s.resolver = transfuse.client.Resolver { id: id.clone() }
                 send(mut s,"conflicts.get",id_arg(id))
             }
         },
@@ -145,7 +139,7 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
             s.chip = 0
             s.index = 0
             s.input.clear()
-            s.resolver = Resolver {}
+            s.resolver = transfuse.client.Resolver {}
             s.docs = .Null
             s.preview = .Null
             s.details = .Null

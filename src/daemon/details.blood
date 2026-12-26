@@ -13,7 +13,7 @@ fn hunks(a: str, b: str) -> Vec<Hunk> {
 }
 
 fn agents_rpc(c: Client, method: str, j: std.json.Value) -> str
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
+needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let path = "${c.root}/AGENTS.local.md"
     let local = read_text(path)?
@@ -129,9 +129,6 @@ fn segments(a: AgentSpec, base: str, local: str) -> Segments {
         base_lines: base.split("\n").len(),
         local_lines: local.split("\n").len() - if local == "" || local.ends_with("\n") { 1 } else { 0 } }
 }
-
-@derive(std.Json)
-struct Part { base: str = "", ours: str = "", theirs: str = "", resolved: Option<str> = .None }
 
 // Tag each source line and its terminator so no file can supply a merge delimiter.
 fn tagged(text: str) -> str {

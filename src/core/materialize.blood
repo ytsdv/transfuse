@@ -3,8 +3,20 @@ namespace transfuse
 @derive(sql.Row)
 struct Installed { path: str, hash: str, target: str }
 
-fn place(root: str, path: str, skill: Skill, link: str, enabled: bool)
-needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+extern service Junction {
+    fn run(op: i32, path: [u8], target: [u8]) -> i32 = "tf_junction"
+}
+
+fn placement_target(strategy: SkillPlacement, windows: bool, root: str, canonical: str) -> str {
+    if !(strategy is .SymlinkToCanonical) { return "" }
+    if windows { canonical.clone() } else { std.path.relative(root,canonical) }
+}
+
+fn place(root: str, path: str, skill: Skill, target: str, enabled: bool)
+needs { Junction, sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let windows = std.os.target() is .Windows
+    let link = target.clone()
+    let junction = false
     let text = skill.manifest
     let old = sql"SELECT * FROM installed WHERE path=$path".query_opt<Installed>()?
     let kind = file_kind(path)?
@@ -15,8 +27,11 @@ needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError,
             fail bad("Unmanaged skill at $path")
         }
         if prev.target != "" {
-            if !(k is .Symlink) || std.sys.Fs.read_link(path)? != prev.target { fail bad("Changed link at $path") }
-        } else if !(k is .Dir) || sha(pack("", path)?) != prev.hash { fail bad("Changed skill at $path") }
+            if windows {
+                if Junction.run(2,path,prev.target) == 0 { fail bad("Changed junction at $path") }
+                junction = true
+            } else if !(k is .Symlink) || std.sys.Fs.read_link(path)? != prev.target { fail bad("Changed link at $path") }
+        } else if !(k is .Dir) || (windows && Junction.run(0,path,"") == 0) || sha(pack("", path)?) != prev.hash { fail bad("Changed skill at $path") }
         if enabled && prev.target == link && (link != "" || hash == prev.hash) { return }
     }
     if !enabled && old is .None { return }
@@ -24,8 +39,14 @@ needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError,
     let saved = "$path.old-${secret()?}"
     if enabled {
         std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
-        if link == "" { unpack(root, stage, text)? } else { std.sys.Fs.symlink(link, stage)? }
+        if link != "" {
+            if windows {
+                if Junction.run(1,stage,link) == 0 { link = "" }
+            } else { std.sys.Fs.symlink(link, stage)? }
+        }
+        if link == "" { unpack(root, stage, text)? }
     }
+    errdefer { if windows && enabled && link != "" { let _ = Junction.run(3,stage,link) } }
     if kind is .Some(_) { std.sys.Fs.rename(path, saved)? }
     if enabled {
         try { std.sys.Fs.rename(stage, path)? } catch { e => {
@@ -36,12 +57,16 @@ needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError,
     } else {
         let _ = sql"DELETE FROM installed WHERE path=$path".exec()?
     }
+    if junction && old is .Some(prev) {
+        if Junction.run(3,saved,prev.target) == 0 { fail bad("Cannot remove junction at $saved") }
+        return
+    }
     if kind is .Some(.Symlink) { std.sys.Fs.remove(saved)? }
     if kind is .Some(.Dir) { std.sys.Fs.remove_tree(saved)? }
 }
 
 fn materialize(home: str, root: str, specs: Vec<AgentSpec>, skill: Skill, enabled: bool)
-needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env } fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+needs { Junction, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env } fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let name = skill.slug
     if !safe_name(name) { fail bad("Invalid skill name") }
     if skill.rev == 0 { return }
@@ -59,9 +84,7 @@ needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.
     }
     for a in specs {
         if a.skill_placement is .ReadsCanonical || a.reserved_entries.contains(name) { continue }
-        let link = if a.skill_placement is .SymlinkToCanonical && !(std.os.target() is .Windows) {
-            std.path.relative(a.skill_root, canonical)
-        } else { "" }
+        let link = placement_target(a.skill_placement,std.os.target() is .Windows,a.skill_root,canonical)
         place(root, "${a.skill_root}/$name", skill, link, enabled)?
     }
     if !enabled { place(root, canonical, skill, "", false)? }

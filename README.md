@@ -15,7 +15,7 @@ Cross-machine sync for AI coding agent skills and `AGENTS.md` instructions — w
 
 See [DESIGN.md](./DESIGN.md) for the full technical specification (sync hub, Docker Compose deployment, auth/pairing flows, SQLite schema, `AgentSpec` registry, skill interop, and phased build plan).
 
-## Phase 2B
+## Phase 3
 
 The headless `transfuse` package uses Blood 0.0.23. The workspace pins the
 toolchain and the lockfile pins its first-party dependencies. The modules in
@@ -23,7 +23,55 @@ toolchain and the lockfile pins its first-party dependencies. The modules in
 HTTP, SSE and the hub database. The entry point is in `src/cli`.
 
 **Use test data only.** Blood marks its cryptography and TLS libraries as
-unaudited. The native desktop app is planned for Phase 3.
+unaudited.
+
+### Build and run the desktop app
+
+Install Blood 0.0.23 and Git. On macOS, install the Xcode command line tools.
+On Ubuntu 24.04, run `sudo sh .github/linux-ui.sh` from the repository root.
+The script installs Clang 19, Wayland, XCB, xkbcommon, FreeType, HarfBuzz,
+Fontconfig, Vulkan and wgpu-native 29.0.1.1. It checks the wgpu download
+for x86-64 or ARM64 before installation.
+
+The root workspace builds the CLI, terminal app, daemon and hub in one
+executable. The desktop workspace in `gui/` builds a separate executable.
+Both use the protocol and client in `gui/client/`. The root workspace and
+Docker image need no desktop libraries.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+blood pkg fetch
+blood build --release transfuse.main -o "$HOME/.local/bin/transfuse"
+(
+  cd gui
+  if [ "$(uname -s)" = Linux ]; then export BLOOD_CC="$PWD/clang-linux"; fi
+  blood pkg fetch
+  blood check
+  blood test
+  blood lint
+  blood build --release transfuse.gui.main -o "$HOME/.local/bin/transfuse-gui"
+)
+"$HOME/.local/bin/transfuse-gui"
+```
+
+On Linux the compiler wrapper selects explicit library links for Blood UI
+0.0.23. Use it for all desktop checks and builds. Run the app in a graphical
+session. Keep the two executables together or put `transfuse` on `PATH`.
+If the daemon is offline, click **Start it**. Check
+`~/.config/transfuse/daemon.log` if startup fails.
+
+Enter the hub URL and compare the code on a full machine, or select
+**Use a code** for an invite or bootstrap code. Use ⌘K on macOS or Ctrl+K
+on Linux to search. Use ⌘1 through ⌘4 or Ctrl+1 through Ctrl+4 to switch
+views. The sidebar saves your theme choice on this machine. Set
+`TRANSFUSE_REDUCED_MOTION=1` before launch to reduce motion.
+
+In **AGENTS.md**, select **Edit** to open a private draft in `VISUAL`,
+`EDITOR` or the system editor. Save the draft in the editor to refresh the
+preview. Select **Save** in transfuse to send it to the daemon. If the
+source changed, compare the versions first. **Edit result** uses the same
+editor for conflict decisions. The app removes draft files on normal exit.
+See [the desktop design](UI_DESIGN.md#4-views).
 
 ### Use the terminal app
 
@@ -39,7 +87,7 @@ outbox and recent changes on the Conflicts tab. Orange identifies this
 machine. Use `b` and `e` to edit Base and Local in `$EDITOR`. The app sends
 changes to the daemon and keeps a rejected draft in memory.
 
-The shared client in `src/client` handles subscriptions and tracks changes.
+The shared client in `gui/client/src` handles subscriptions and tracks changes.
 The terminal app in `src/term` uses Blood's terminal packages and has no GPU
 dependency. See [the terminal design](UI_DESIGN.md#5-terminal).
 
@@ -77,8 +125,24 @@ Without `--code`, login displays a device code for five minutes. On a full
 machine, run `transfuse machines approve CODE --role node` or
 `transfuse machines deny CODE`. Approval defaults to node access.
 Use `transfuse machines revoke NAME` to disconnect a machine. You can also
-use the machine ID. The client stores credentials in
-`~/.config/transfuse/credentials` with mode 0600.
+use the machine ID.
+
+### Credential storage
+
+New logins use macOS Keychain, Windows Credential Manager or Linux Secret
+Service. On Linux, install `libsecret-tools` for `/usr/bin/secret-tool` and
+use a desktop session with D-Bus. The file
+`~/.config/transfuse/credentials` stores a reference to the keychain item.
+If the keychain is locked, unlock it to read the session.
+
+If the store is unavailable at login, transfuse saves the session in the
+same file with mode 0600 or a Windows owner-only access list. Headless Linux
+uses this file by default. Existing credential files still work. Set
+`TRANSFUSE_CREDENTIAL_STORE=file` before login and daemon startup to use only
+files. This setting cannot read a keychain reference. End-to-end tests use
+this setting and temporary homes.
+
+### Sync changes
 
 Run `transfuse sync` for one pass. Add `--watch` to keep listening. The client
 uses SSE, then long polling, then timed retries. Offline publishes, shared
@@ -101,7 +165,10 @@ transfuse disable review
 A full machine can publish or import a directory containing `SKILL.md`.
 `import` is an alias for `publish`. Use the same lowercase name for later
 revisions. The client packs regular files and rejects links. Each machine
-controls its own enabled skills. If the client detects an unmanaged directory
+controls its own enabled skills. On Windows, targets that link to the
+canonical directory use NTFS junctions. If creation fails, transfuse tracks
+a copy. When you disable a skill, transfuse verifies the junction target
+before it removes the link. If the client detects an unmanaged directory
 or a changed skill, move it to a safe location before retrying sync.
 
 ### Track an upstream skill
@@ -159,7 +226,9 @@ big-endian length and a 16 MiB limit. See [the local API](UI_DESIGN_ASTRA.md#7-l
 counts, skill summaries and machine switches. Conflict `parts` include clean
 text in `resolved` and a null value for each open decision. The outbox
 methods `outbox.retry` and `outbox.clear` accept a row's `op_id` as `id`.
-Clear removes only failed requests.
+By default, clear removes only failed requests. The desktop **Discard all**
+action sends the confirmed list of operation IDs. The daemon rejects it if
+the queue has changed.
 
 The daemon watches instruction, skill and plugin directories. Use the ID from
 `discover` to adopt a skill or dismiss that version. A changed fingerprint

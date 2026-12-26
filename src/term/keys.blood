@@ -108,7 +108,7 @@ fn modal_key(mut s: App, key: tui.KeyEvent) {
             if code != terminal.KEY_ENTER || s.resolver.files.len() == 0 { return }
             s.offset = 0
             s.resolver.file = s.option
-            s.resolver.part = first_part(s.resolver.files[s.option])
+            s.resolver.part = transfuse.client.first_part(s.resolver.files[s.option])
         },
         _ => return,
     }
@@ -208,14 +208,14 @@ fn conflicts_key(mut s: App, code: u32) {
     if code == 'x' { confirm(mut s,"abandon",s.resolver.id.clone(),origin(s)); return }
     if s.resolver.files.len() == 0 { return }
     if code == 'f' && s.resolver.files[0].path != "" { show(mut s,"files"); s.option = s.resolver.file }
-    if code == '[' || code == ']' { s.offset = 0; step_part(mut s.resolver,code == ']') }
-    if code == 'o' || code == 't' { choose(mut s.resolver,if code == 'o' { "ours" } else { "theirs" }) }
+    if code == '[' || code == ']' { s.offset = 0; transfuse.client.step_part(mut s.resolver,code == ']') }
+    if code == 'o' || code == 't' { transfuse.client.choose(mut s.resolver,if code == 'o' { "ours" } else { "theirs" }) }
     if code == 'e' {
         let f = s.resolver.files[s.resolver.file]
         if f.loaded && !f.binary && f.picks[s.resolver.part] != "clean" { s.handoff = "part" }
     }
     if code == terminal.KEY_ENTER {
-        let .Some(params) = resolution(s.resolver) else { s.message = "Decide all parts first."; return }
+        let .Some(params) = transfuse.client.resolution(s.resolver) else { s.message = "Decide all parts first."; return }
         action(mut s,"conflicts.resolve",params)
     }
 }

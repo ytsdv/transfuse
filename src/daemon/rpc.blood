@@ -29,7 +29,7 @@ fn edited_manifest(c: Client, items: std.json.Value) -> str needs { SyncBackend 
 }
 
 fn admin(c: Client, method: str, j: std.json.Value, op: str) -> str
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
+needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if c.session.auth.role != "full" { fail forbidden() }
     let id = field(j,"id")
@@ -78,7 +78,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn operation(c: Client, method: str, j: std.json.Value, op: str) -> str
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let id = field(j,"id")
     if method.starts_with("agents.") { return agents_rpc(c,method,j)? }
@@ -98,7 +98,13 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             sync(c)?
         },
         "outbox.clear" => {
-            if sql"DELETE FROM outbox WHERE error!='' AND (idem=$id OR $id='')".exec()? == 0 { fail bad("Only failed changes can be cleared") }
+            if j.get_view("confirmed_ids") is .Some(ids) {
+                let expected = decode<Vec<str>>(ids.encode())?
+                let current: Vec<str> = []
+                for item in sql"SELECT * FROM outbox ORDER BY position".query_as<Pending>()? { current.push(item.idem.clone()) }
+                if expected != current || current.len() == 0 { fail stale() }
+                let _ = sql"DELETE FROM outbox".exec()?
+            } else if sql"DELETE FROM outbox WHERE error!='' AND (idem=$id OR $id='')".exec()? == 0 { fail bad("Only failed changes can be cleared") }
         },
         "skills.get" => return skill_details(c,id)?,
         "skills.setEnabled" => {
@@ -134,7 +140,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn login_rpc(mut d: Daemon, mut p: Peer, method: str, j: std.json.Value) -> str
-needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Vault, sql.Db, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if method == "login.cancel" {
         if p.attempt == "" || p.attempt != required(j,"attempt_id")? { fail stale() }
@@ -165,12 +171,12 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn enroll_client(mut d: Daemon, hub: str, result: Reply)
-needs { sql.Db, std.sys.Fs, std.sys.Random }
+needs { Vault, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Env }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let updated = d.client.clone()
     updated.session = Session { url: hub.clone(), auth: decode<Credentials>(result.text())? }
     use_account(updated)?
-    save_session(updated.root,updated.session)?
+    save_session(updated.root,updated.session,storage())?
     d.client = updated
     d.revoked = false
     d.error = .None
@@ -179,11 +185,12 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn dispatch_rpc(mut d: Daemon, mut p: Peer, req: jsonrpc.Request) -> str
-needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, Vault, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let method = req.method
     let j = decode<std.json.Value>(req.params ?? "{}")?
     if !j.is_object() { fail bad("Expected object parameters") }
+    if method == "daemon.stop" { d.stop = true; return "{}" }
     if method == "daemon.status" { return "{\"running\":true,\"pid\":${std.sys.Process.pid()}}" }
     if method == "view.subscribe" {
         if number(j,"version") != 1 { fail bad("Unsupported view version") }
@@ -201,7 +208,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         }
     }
     let result = if method.starts_with("login.") { login_rpc(mut d,mut p,method,j)? } else {
-        if d.client.session.auth.token == "" || d.revoked { fail unauthorized() }
+        if (d.client.session.auth.token == "" || d.revoked) && method != "outbox.clear" { fail unauthorized() }
         provide { HubHttp(d.client.session.url) } { operation(d.client,method,j,op)? }
     }
     if sql"SELECT value FROM state WHERE name=${"conflict:$op"}".scalar_opt<str>()? is .Some(cid) {
@@ -226,7 +233,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 struct Receipt { op_id: str, status: str }
 
 fn process_rpc(mut d: Daemon, mut p: Peer, text: str)
-needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, Vault, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { Problem } {
     let response = RpcReply { result: "", error: .Some(jsonrpc.RpcError.invalid_request()) }
     if (try jsonrpc.parse_message(text)) is .Ok(.Request { request }) {

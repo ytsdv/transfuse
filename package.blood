@@ -2,11 +2,13 @@ Package {
     name: "transfuse"
     entry: "transfuse.main"
     ffi: Ffi {
-        symbols: ["tf_listen", "tf_connect", "tf_accept", "tf_read", "tf_write", "tf_close"]
-        common: Link { c_sources: ["src/daemon/transport.c"] }
+        symbols: ["tf_vault", "tf_private", "tf_junction"]
+        common: Link { c_sources: ["src/core/credentials.c", "src/core/junction.c"] }
+        macos: Link { frameworks: ["Security", "CoreFoundation"] }
         windows: Link { libs: ["advapi32"] }
     }
     deps: [
+        Dep { name: "transfuse-client", caps: [.Clock], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "fuzzy", source: .Blood }

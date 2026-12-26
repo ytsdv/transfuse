@@ -1,0 +1,96 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+env:
+  TRANSFUSE_CREDENTIAL_STORE: file
+  BLOOD_VERSION: 0.0.23
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        package: [headless, desktop]
+        exclude:
+          - os: windows-2025
+            package: desktop
+    runs-on: ${{ matrix.os }}
+    steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Configure LLVM for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "$env:ProgramFiles\LLVM\bin"
+          if (!(Test-Path "$bin\LLVM-C.dll")) {
+            $root = "$env:RUNNER_TEMP\llvm"
+            $archive = "$root.tar.xz"
+            New-Item -ItemType Directory -Path $root
+            curl.exe -fsSL --retry 3 -o $archive "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+            if ((Get-FileHash $archive).Hash -ne '749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47') { throw 'Invalid LLVM archive' }
+            tar.exe -xf $archive --strip-components=1 -C $root
+            if ($LASTEXITCODE) { throw 'Cannot extract LLVM' }
+            $bin = "$root\bin"
+          }
+          $bin >> $env:GITHUB_PATH
+          "BLOOD_LLVM_DLL=$bin\LLVM-C.dll" >> $env:GITHUB_ENV
+          "BLOOD_LIBLLVM=$bin\LLVM-C.dll" >> $env:GITHUB_ENV
+      - name: Install Blood for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $script = "$env:RUNNER_TEMP\install.ps1"
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $script
+          & $script -Version $env:BLOOD_VERSION -InstallRoot "$env:RUNNER_TEMP\Blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\Blood\bin" >> $env:GITHUB_PATH
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux' && matrix.package == 'desktop'
+        run: |
+          sudo sh .github/linux-ui.sh
+          echo "BLOOD_CC=$GITHUB_WORKSPACE/gui/clang-linux" >> "$GITHUB_ENV"
+      - name: Check, test and lint
+        working-directory: ${{ matrix.package == 'desktop' && 'gui' || '.' }}
+        shell: bash
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check
+          blood test
+          blood lint
+      - name: Build headless
+        if: matrix.package == 'headless'
+        run: blood build --release transfuse.main -o transfuse${{ runner.os == 'Windows' && '.exe' || '' }}
+      - name: Check Linux headless libraries
+        if: runner.os == 'Linux' && matrix.package == 'headless'
+        run: |
+          ldd ./transfuse | tee "$RUNNER_TEMP/dependencies"
+          if grep -Ei 'wgpu|vulkan|wayland|harfbuzz|libxcb|libGL\.' "$RUNNER_TEMP/dependencies"; then exit 1; fi
+      - name: Test hub, CLI, daemon and terminal
+        if: runner.os != 'Windows' && matrix.package == 'headless'
+        run: python3 tests/e2e.py "$PWD/transfuse"
+      - name: Build desktop
+        if: matrix.package == 'desktop'
+        working-directory: gui
+        run: |
+          blood build --release transfuse.gui.main -o transfuse-gui
+          if [ "$RUNNER_OS" = Linux ]; then ldd ./transfuse-gui | grep libwgpu_native; fi
+
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config -q
+      - run: docker build -t transfuse:ci .
+      - run: docker run --rm transfuse:ci --help

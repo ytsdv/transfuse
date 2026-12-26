@@ -80,7 +80,7 @@ fn load_skill(name: str) -> Skill needs { sql.Db } fails { sql.Error } {
 }
 
 fn set_enabled(c: Client, name: str, enabled: bool, op: str = "")
-needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env }
+needs { Junction, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let skill = load_skill(name)?
     let id = skill.skill_id
@@ -156,7 +156,7 @@ fails { sql.Error, std.sys.IoError, Problem } {
 }
 
 fn sync(c: Client)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env }
+needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     flush(c)?
     let s = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?

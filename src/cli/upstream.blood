@@ -31,7 +31,7 @@ fn plugin_source(id: str, market: str, info: std.json.Value) -> Source fails { P
 struct Add { raw: str, selector: str, kind: str, market: str, commit: str = "", op: str = "", npx: bool = false }
 
 fn add_source(c: Client, args: Add)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if c.session.auth.role != "full" { fail forbidden() }
     let raw = args.raw
@@ -117,7 +117,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn updates(c: Client, args: Vec<str>)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let apply = args[0] == "update"
     let names: Vec<str> = []

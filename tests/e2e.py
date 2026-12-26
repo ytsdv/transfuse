@@ -19,6 +19,9 @@ import urllib.error
 import urllib.request
 
 
+os.environ["TRANSFUSE_CREDENTIAL_STORE"] = "file"
+
+
 def environment(home):
     return dict(os.environ, HOME=str(home), CODEX_HOME=str(home / ".codex"),
                CLAUDE_CONFIG_DIR=str(home / ".claude"))

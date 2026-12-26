@@ -1,0 +1,283 @@
+namespace transfuse.gui
+
+@derive(Copy, Eq)
+enum WinId { Main }
+
+@derive(Copy, Eq)
+enum Tab { Skills, Agents, Machines, Sync }
+
+enum Msg {
+    Tick, Poll, Resize { wide: bool }, Theme, Start, Restart, Close, Quit,
+    Tab { tab: Tab }, Show { panel: str }, Escape, Copy { text: str }, Sync, New, Filter,
+    Input { field: str, change: ui.FieldChange }, Login { step: str },
+    Move { down: bool }, Enter { toggle: bool }, Jump { item: Item },
+    Chip { index: u64 }, Inspect { id: str }, Toggle { id: str }, Update { id: str },
+    Find, Pick { index: u64 }, Add, Publish, Discovery { id: str, ignore: bool },
+    Compare { pane: str }, Rebase, Target { index: u64 }, Edit { pane: str }, Save { pane: str }, Recover { choice: str },
+    Role { index: u64 }, Ttl { index: u64 }, Invite, Decide { id: str, decision: str, role: str },
+    More { id: str }, Revoke { id: str }, Confirm, Retry { id: str },
+    Resolve { id: str }, Part { next: bool }, Choose { side: str }, File { index: u64 }
+}
+
+struct Item { tab: Tab, id: str, label: str, kind: str }
+struct Draft {
+    newer: str = "", latest: str = "",
+    text: str = "", saved: str = "", path: str = "", stamp: str = "", submitting: Option<str> = .None
+}
+
+struct App {
+    check_editor: bool = false,
+    conn: transfuse.client.Connection, skin: Skin = Skin.of(.Dark), wide: bool = true, reduced: bool = false,
+    root: str = "", name: str = "machine", now: i64 = 0, clock: u64 = 0, started: u64 = 0,
+    pid: i64 = 0, mismatch: bool = false, start: bool = false, restarting: bool = false,
+    clipboard: str = "", copied: i64 = 0, message: str = "", error: bool = false, until: i64 = 0,
+    tab: Tab = .Skills, panel: str = "", selected: str = "", machine: str = "", menu: str = "",
+    filter: ui.TextField = .{}, chip: u64 = 0, search: ui.TextField = .{}, cursor: u64 = 0,
+    details: std.json.Value = .Null, inspection: std.json.Value = .Null, checked: Vec<u64> = [],
+    source: ui.TextField = .{}, slug: ui.TextField = .{}, inspected: str = "",
+    hub: ui.TextField = .{}, code: ui.TextField = .{}, step: str = "", attempt: str = "",
+    pair: str = "", expires: i64 = 0, invite: str = "", role: u64 = 0, ttl: u64 = 0,
+    confirm: str = "", confirmed_ids: Vec<str> = [], target: u64 = 0, picker: bool = false,
+    base: Draft = .{}, local: Draft = .{}, active: str = "local", editing: str = "", cleanup: Vec<str> = [],
+    generation: i64 = 0, due: u64 = 0, preview: std.json.Value = .Null, drift: std.json.Value = .Null,
+    difference: str = "", resolver: transfuse.client.Resolver = .{}, author: str = "", ancestor: i64 = 0,
+    part: Draft = .{}, edit_file: u64 = 0, edit_part: u64 = 0
+}
+
+fn val(j: std.json.Value, key: str) -> str { transfuse.field(j,key) }
+fn num(j: std.json.Value, key: str) -> i64 { transfuse.number(j,key,0) }
+fn q(text: str) -> str { std.json.encode(text) }
+fn by_id(id: str) -> str { "{\"id\":${q(id)}}" }
+fn full(s: App) -> bool { s.conn.view.session.role == "full" }
+fn fit(text: str, size: u64) -> str { ui.tokens.fit(text,size,.Middle) }
+fn host(url: str) -> str {
+    if (try std.url.parse(url)) is .Ok(u) { return u.host.clone() }
+    url.clone()
+}
+
+fn command_arg(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '.' || c == ':' || c == '/') { return false }
+    }
+    text != "" && !text.starts_with("-")
+}
+
+fn valid_hub(url: str) -> bool {
+    if url.contains("@") || url.contains("\\") || url.contains(" ") { return false }
+    let .Ok(u) = (try std.url.parse(url)) else { return false }
+    u.host != "" && (url.starts_with("https://") || url.starts_with("http://") && (u.host == "localhost" || u.host == "127.0.0.1"))
+}
+
+fn report(mut s: App, text: str, error: bool = true) {
+    s.message = text.clone()
+    s.error = error
+    s.until = s.now + if error { 10 } else { 3 }
+}
+
+fn send(mut s: App, method: str, args: str = "{}", change: bool = false) {
+    try { s.conn.send(method,args,change)? } catch {
+        transfuse.Problem { message, .. } => report(mut s,message),
+    }
+}
+
+fn pending(s: App, method: str) -> bool {
+    for p in s.conn.pending { if p.method == method { return true } }
+    false
+}
+
+fn close_panel(mut s: App) {
+    if s.panel == "invite" { s.conn.pending.retain { p => p.method != "machines.invite" } }
+    if s.panel == "add" { s.conn.pending.retain { p => p.method != "skills.inspect" } }
+    s.panel = ""
+    s.menu = ""
+    s.picker = false
+    s.invite = ""
+    s.copied = 0
+    s.confirm = ""
+    s.confirmed_ids.clear()
+}
+
+fn dirty(d: Draft) -> bool { d.text != d.saved }
+
+fn clear_edit(mut s: App) {
+    if s.part.path != "" { s.cleanup.push(s.part.path.clone()) }
+    s.part = Draft {}
+    s.resolver = transfuse.client.Resolver {}
+}
+
+fn show(mut s: App, panel: str) {
+    close_panel(mut s)
+    s.panel = panel.clone()
+    s.message = ""
+    if panel == "add" {
+        s.source = ui.TextField {}
+        s.slug = ui.TextField {}
+        s.inspection = .Null
+        s.inspected = ""
+        s.checked.clear()
+    }
+    if panel == "invite" { s.role = 0; s.ttl = 0 }
+    if panel == "palette" { s.search = ui.TextField {}; s.cursor = 0 }
+    if panel == "discard" {
+        for row in s.conn.view.outbox { s.confirmed_ids.push(row.op_id.clone()) }
+    }
+}
+
+fn load_skill(mut s: App) {
+    let rows = filtered(s)
+    for i in rows {
+        if s.conn.view.skills[i].id == s.selected { send(mut s,"skills.get",by_id(s.selected)); return }
+    }
+    if rows.len() == 0 { s.selected = ""; return }
+    s.selected = s.conn.view.skills[rows[0]].id.clone()
+    send(mut s,"skills.get",by_id(s.selected))
+}
+
+fn schedule_preview(mut s: App) {
+    s.generation += 1
+    s.due = s.clock + 150000000
+}
+
+fn load_target(mut s: App) {
+    if s.target >= s.conn.view.targets.len() { s.target = 0 }
+    if s.conn.view.targets.len() == 0 { return }
+    let a = s.conn.view.targets[s.target]
+    if a.drift {
+        send(mut s,"agents.diff","{\"target\":${q(a.id)},\"disk_hash\":${q(a.disk_hash)}}")
+    } else { s.drift = .Null }
+    schedule_preview(mut s)
+}
+
+fn refresh(mut s: App) {
+    match s.tab {
+        .Skills => load_skill(mut s),
+        .Agents => send(mut s,"agents.read"),
+        .Machines => {},
+        .Sync => send(mut s,"daemon.status"),
+    }
+}
+
+fn navigate(mut s: App, tab: Tab) {
+    close_panel(mut s)
+    s.tab = tab
+    refresh(mut s)
+}
+
+fn preview(mut s: App) {
+    s.due = 0
+    if s.target >= s.conn.view.targets.len() || s.local.stamp == "" { return }
+    let id = s.conn.view.targets[s.target].id
+    send(mut s,"agents.preview","{\"generation\":${s.generation},\"target\":${q(id)},\"base\":${q(s.base.text)},\"local\":${q(s.local.text)}}")
+}
+
+fn load_draft(mut d: Draft, text: str, stamp: str) {
+    if !dirty(d) && d.path == "" || d.submitting == .Some(text.clone()) {
+        d.newer = ""
+        d.latest = ""
+        if !dirty(d) || d.submitting == .Some(d.text.clone()) { d.text = text.clone() }
+        d.saved = text.clone()
+        d.stamp = stamp.clone()
+        d.submitting = .None
+    } else if stamp != d.stamp {
+        d.newer = stamp.clone()
+        d.latest = text.clone()
+    }
+}
+
+fn reply(mut s: App, e: transfuse.client.Event) {
+    let j = e.data
+    if e.error != "" {
+        if e.method == "view.subscribe" { s.mismatch = true }
+        if e.method == "login.start" { s.step = "hub" }
+        if e.method == "daemon.stop" { s.restarting = false; report(mut s,"Restart transfuse daemon run from the terminal."); return }
+        if e.method == "agents.saveBase" { s.base.submitting = .None }
+        if e.method == "agents.saveLocal" { s.local.submitting = .None }
+        if e.method == "conflicts.resolve" && e.code == -32004 { send(mut s,"conflicts.get",by_id(e.entity)) }
+        if e.method.starts_with("skills.") && e.code == -32004 { send(mut s,"view.subscribe","{\"version\":1}") }
+        if e.method.starts_with("agents.save") && e.code == -32004 {
+            send(mut s,"agents.read")
+            report(mut s,"A newer version exists. Your draft is still here.")
+        } else if e.code == -32005 { report(mut s,"This request expired. Ask the other machine to try again.") }
+        else { report(mut s,e.error) }
+        return
+    }
+    match e.method {
+        "view.reset" => {
+            for path in [s.base.path.clone(),s.local.path.clone()] { if path != "" { s.cleanup.push(path.clone()) } }
+            clear_edit(mut s)
+            close_panel(mut s)
+            s.base = Draft {}
+            s.local = Draft {}
+            s.preview = .Null
+            s.details = .Null
+            s.drift = .Null
+            s.difference = ""
+            s.code = ui.TextField {}
+            s.step = ""
+            s.attempt = ""
+            s.pair = ""
+            s.tab = .Skills
+            s.filter = ui.TextField {}
+            s.chip = 0
+            s.selected = ""
+            report(mut s,"This machine is connected as ${s.name}.",false)
+        },
+        "view.subscribe" | "view.changed" => {
+            s.mismatch = false
+            if s.conn.view.session.state == "ready" {
+                if s.panel == "review" && s.conn.view.discoveries.len() == 0 { close_panel(mut s) }
+                if !s.conn.view.sync.running { refresh(mut s) }
+            } else if s.hub.value == "" { s.hub.set(s.conn.view.session.hub) }
+        },
+        "daemon.status" => s.pid = num(j,"pid"),
+        "login.start" => {
+            s.attempt = val(j,"attempt_id")
+            s.pair = val(j,"code")
+            s.expires = num(j,"expires_at")
+            if s.step != "pair" { cancel_login(mut s) }
+        },
+        "login.progress" => {
+            if s.attempt != val(j,"attempt_id") { return }
+            s.step = val(j,"state")
+            s.attempt = ""
+            if s.step == "ready" { s.tab = .Skills; s.pair = "" }
+        },
+        "skills.get" => if e.entity == s.selected { s.details = j.clone() },
+        "skills.inspect" => if s.panel == "add" && s.inspected == s.source.value.trim() {
+            s.inspection = j.clone()
+            s.checked.clear()
+        },
+        "machines.invite" => if s.panel == "invite" {
+            s.invite = val(j,"code")
+            s.expires = num(j,"expires_at")
+        },
+        "agents.read" => {
+            let rev = num(j,"base_rev")
+            load_draft(mut s.base,val(j,"base"),"$rev")
+            load_draft(mut s.local,val(j,"local"),val(j,"local_hash"))
+            if s.tab is .Agents { load_target(mut s) }
+        },
+        "agents.preview" => if num(j,"generation") == s.generation { s.preview = j.clone() },
+        "agents.diff" => if s.target < s.conn.view.targets.len() && s.conn.view.targets[s.target].id == e.entity { s.drift = j.clone() },
+        "conflicts.get" | "conflicts.file" => if s.resolver.id == e.entity {
+            if e.method == "conflicts.get" && s.part.path != "" {
+                s.cleanup.push(s.part.path.clone())
+                s.part = Draft {}
+            }
+            try { transfuse.client.receive_parts(mut s.resolver,mut s.conn,e)? } catch {
+                transfuse.Problem { message, .. } => report(mut s,message),
+            }
+        },
+        "conflicts.resolve" | "conflicts.abandon" => { clear_edit(mut s); report(mut s,"Decision saved.",false) },
+        "agents.saveBase" | "agents.saveLocal" | "agents.recover" => {
+            send(mut s,"agents.read")
+            report(mut s,"Saved.",false)
+        },
+        "skills.update" => report(mut s,"Updated ${e.entity}.",false),
+        "skills.add" | "skills.publish" => report(mut s,"Added ${e.entity}.",false),
+        "outbox.clear" => report(mut s,"Changes discarded.",false),
+        "operation.finished" => report(mut s,"Applied ${e.entity}.",false),
+        _ => {},
+    }
+}

@@ -1,8 +1,5 @@
 namespace transfuse
 
-@derive(sql.Row, std.Json)
-struct Discovery { id: str, fingerprint: str, path: str, source_kind: str, source: str, plugin_id: str, slug: str }
-
 fn discoveries() -> Vec<Discovery> needs { sql.Db } fails { sql.Error } {
     sql"SELECT * FROM discoveries WHERE dismissed=0 ORDER BY slug".query_as<Discovery>()?
 }
@@ -52,7 +49,7 @@ needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process } fails { sql.Error, st
 }
 
 fn adopt(c: Client, id: str, fingerprint: str, dismiss: bool)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
+needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     find_discoveries(c)?
     let .Some(d) = sql"SELECT * FROM discoveries WHERE id=$id AND dismissed=0".query_opt<Discovery>()? else { fail stale() }

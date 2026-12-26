@@ -8,15 +8,6 @@ fn source_for(id: str) -> Option<Source> needs { sql.Db } fails { sql.Error } {
     sql"SELECT u.*,coalesce(v.version,'') AS version FROM upstream_sources u LEFT JOIN plugin_versions v ON v.skill_id=u.skill_id WHERE u.skill_id=$id".query_opt<Source>()?
 }
 
-fn replace_field(j: std.json.Value, key: str, value: std.json.Value) -> std.json.Value fails { Problem } {
-    let o = std.json.object()
-    if j is .Object { keys, values } {
-        for i in 0..keys.len() { if keys[i] != key { o.push(keys[i], values[i]) } }
-    } else { fail bad("Expected a JSON object") }
-    if !value.is_null() { o.push(key, value) }
-    o.finish()
-}
-
 @derive(std.Json)
 struct LockEntry {
     source: str, sourceType: str, sourceUrl: str, skillPath: str, skillFolderHash: str,

@@ -1,5 +1,5 @@
 Workspace {
-    members: ["."]
+    members: [".", "gui/client"]
     toolchain: "0.0.23"
     grants: [
         Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }

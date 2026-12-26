@@ -1,0 +1,188 @@
+namespace transfuse.gui
+
+fn version(text: str) -> str {
+    if text.len() >= 40 { return ui.tokens.fit(text,8,.Right).replace("…","") }
+    text.clone()
+}
+
+fn source(r: transfuse.SkillRow) -> str {
+    if r.kind == "custom" { return "Custom" }
+    let url = r.source ?? ""
+    if r.kind == "claude_plugin" { return "plugin · $url" }
+    url.strip_prefix("https://github.com/") ?? url.clone()
+}
+
+fn skill_row(s: App, mut v: ui.View<Msg>, k: Skin, r: transfuse.SkillRow) {
+    let selected = r.id == s.selected
+    let st = v.style(row_style(k,selected))
+    v.row(r.id,ui.Box { style: st, ..row() }) { mut v =>
+        machine_switch(mut v,"enabled",r.slug,s.conn.enabled(r),k,.Toggle(r.id.clone()))
+        let label = v.style(text_style(.Code,k.base.text))
+        v.text_box("slug",fit(r.slug,17),.Fixed(138.0),.Hug,label)
+        let src = v.style(text_style(.Small,k.base.muted))
+        v.text_box("source",fit(source(r),17),.Fill,.Hug,src)
+        ink(mut v,"version",fit(version(r.version ?? "r${r.rev}"),9),.CodeSmall,k.base.muted)
+        let state = s.conn.status(r)
+        status(mut v,"status",state,k)
+        if state is .Update { v.on_click(.Update(r.id.clone())) }
+    }
+    v.on_click(.Inspect(r.id.clone()))
+    v.on_key(.Char('j'),.{},.Move(true))
+    v.on_key(.Char('k'),.{},.Move(false))
+    v.on_key(.Char('/'),.{},.Filter)
+    v.on_key(.Space,.{},.Enter(true))
+}
+
+fn chips(s: App, mut v: ui.View<Msg>, k: Skin, counts: Vec<u64>) {
+    let labels = ["All","Enabled","Disabled","Updates","Upstream","Custom","Claude plugins"]
+    for group in 0..2u64 {
+        let start = if group == 0 { 0u64 } else { 4u64 }
+        let end = if group == 0 { 4u64 } else { 7u64 }
+        if group == 1 && counts[4]+counts[5]+counts[6] == 0 { return }
+        v.row("chips$group",ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            for i in start..end {
+                if counts[i] == 0 && i != 0 { continue }
+                let st = v.style(ui.Style { font: Type.Small.font(), color: .Some(k.base.text), ..row_style(k,s.chip == i) })
+                v.button_box(labels[i],"${labels[i]}  ${counts[i]}",.Hug,.Fixed(25.0),st,.Chip(i))
+            }
+        }
+    }
+}
+
+fn skills(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let counts = Vec.filled(7,0u64)
+    for r in s.conn.view.skills { for i in 0..7u64 { if matches(s,r,i) { counts[i] += 1 } } }
+    v.col("skills",ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        v.row("header",row()) { mut v =>
+            ink(mut v,"title","Skills",.Title,k.base.text)
+            space(mut v)
+            btn(mut v,"add","Add skill",k,.Show("add"))
+            if counts[3] >= 2 { commit_button(mut v,"all","Update all",k,.Update("")) }
+        }
+        field(mut v,"filter","Filter skills",s.filter,k)
+        v.on_key(.Down,.{},.Move(true))
+        v.on_key(.Up,.{},.Move(false))
+        v.on_key(.Enter,.{},.Enter(false))
+        chips(s,mut v,k,counts)
+        divider(mut v,"edge",k)
+        let found = s.conn.view.discoveries
+        if found.len() > 0 {
+            v.row("discoveries",row()) { mut v =>
+                ink(mut v,"summary","${found.len()} found here  ·  ${fit(found[0].slug,24)}",.Body,k.base.text)
+                space(mut v)
+                btn(mut v,"review","Review",k,.Show("review"))
+            }
+        }
+        ink(mut v,"scope","On ${fit(local_name(s),32)}",.Heading,k.base.muted)
+        let rows = filtered(s)
+        if rows.len() == 0 {
+            if counts[0] == 0 { ink(mut v,"empty","No skills yet.",.Body,k.base.muted) }
+            else {
+                ink(mut v,"empty","Nothing matches “${fit(s.filter.value,30)}”.",.Body,k.base.muted)
+                btn(mut v,"clear","Clear filter",k,.Escape)
+            }
+        }
+        v.scroll("rows",ui.Box.fill()) { mut v =>
+            for i in rows { skill_row(s,mut v,k,s.conn.view.skills[i]) }
+        }
+        v.key(.Down,.{},.Move(true))
+        v.key(.Up,.{},.Move(false))
+        v.key(.Enter,.{},.Enter(false))
+        v.key(.Space,.{},.Enter(true))
+    }
+    if s.wide && s.selected != "" {
+        let st = v.style(ui.Style { bg: .Some(k.base.surface), pad: ui.Insets.all(16.0) })
+        v.col("inspector",ui.Box { w: .Fixed(INSPECTOR_W), h: .Fill, style: st }) { mut v => inspector(s,mut v,k) }
+    }
+}
+
+fn copy_line(mut v: ui.View<Msg>, key: str, text: str, k: Skin) {
+    if text == "" { return }
+    let st = v.style(ui.Style { font: Type.CodeSmall.font(), color: .Some(k.base.text), hover_bg: .Some(k.hover) })
+    v.text_box(key,fit(text,39),.Fill,.Hug,st)
+    v.on_click(.Copy(text.clone()))
+}
+
+fn inspector(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let d = if val(s.details,"id") == s.selected { s.details.clone() } else { std.json.Value.Null }
+    for r in s.conn.view.skills {
+        if r.id != s.selected { continue }
+        v.scroll("detail",ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            v.row("header",row()) { mut v =>
+                ink(mut v,"title",fit(r.slug,22),.Title,k.base.text)
+                space(mut v)
+                machine_switch(mut v,"toggle",r.slug,s.conn.enabled(r),k,.Toggle(r.id.clone()))
+            }
+            if r.error is .Some(err) {
+                body(mut v,err,k.danger)
+                btn(mut v,"retry","Try again",k,.Sync)
+            }
+            if r.update is .Some(candidate) {
+                ink(mut v,"change","${version(r.version ?? "")} → ${version(candidate)}",.Code,k.info)
+                v.row("update",row()) { mut v =>
+                    btn(mut v,"apply","Update",k,.Update(r.id.clone()))
+                    ink(mut v,"scope","Updates every machine",.Small,k.base.muted)
+                }
+            }
+            divider(mut v,"meta",k)
+            for (key,text) in [("Source",r.source.clone() ?? source(r)),("Path",val(d,"subpath")),("Follows",val(d,"track_ref")),
+                ("Bundle SHA",val(d,"bundle_hash")),("Revision","r${r.rev}")] {
+                if text == "" { continue }
+                ink(mut v,key,key,.Small,k.base.muted)
+                copy_line(mut v,"copy$key",text,k)
+            }
+            divider(mut v,"edge",k)
+            ink(mut v,"disk","On disk",.Heading,k.base.text)
+            let placements = d.get("placements") ?? .Null
+            for i in 0..placements.len() {
+                let p = placements.at(i) ?? .Null
+                ink(mut v,"agent$i","${val(p,"agent")} · ${val(p,"method")}",.Small,k.base.muted)
+                copy_line(mut v,"path$i",val(p,"path"),k)
+                if val(p,"error") != "" { v.col("error$i",.{}) { mut v => body(mut v,val(p,"error"),k.danger) } }
+            }
+        }
+    }
+}
+
+fn add_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {
+    if s.panel == "publish" {
+        field(mut v,"source","Folder path",s.source,k)
+        field(mut v,"slug","Skill name",s.slug,k)
+        btn(mut v,"publish","Publish folder",k,.Publish,s.slug.value == "" || s.source.value == "")
+        return
+    }
+    field(mut v,"source","owner/repo@ref or Git URL",s.source,k)
+    v.on_key(.Enter,.{},.Find)
+    v.row("find",row()) { mut v =>
+        if full(s) { btn(mut v,"folder","Publish folder",k,.Show("publish")) }
+        space(mut v)
+        if pending(s,"skills.inspect") { ui.kit.spinner(mut v,"spinner",12.0,k.base.muted) }
+        btn(mut v,"find","Find",k,.Find,pending(s,"skills.inspect") || s.source.value == "")
+    }
+    if s.inspection.is_null() { return }
+    let items = s.inspection.get("candidates") ?? .Null
+    ink(mut v,"commit","${version(val(s.inspection,"commit"))}  ·  ${items.len()} skills",.Code,k.base.muted)
+    v.scroll("candidates",ui.Box { h: .Fixed(176.0), gap: 4.0 }) { mut v =>
+        for i in 0..items.len() {
+            let item = items.at(i) ?? .Null
+            let mark = if s.checked.contains(i) { "[x]" } else { "[ ]" }
+            btn(mut v,"item$i","$mark  ${fit(val(item,"slug"),18)}   ${fit(val(item,"subpath"),22)}",k,.Pick(i))
+        }
+    }
+    if s.checked.len() > 0 { commit_button(mut v,"add","Add ${s.checked.len()} skills",k,.Add) }
+}
+
+fn review_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {
+    v.scroll("found",ui.Box { h: .Fixed(280.0), gap: 8.0 }) { mut v =>
+        for r in s.conn.view.discoveries {
+            v.col(r.id,ui.Box { gap: 5.0 }) { mut v =>
+                ink(mut v,"name","${fit(r.slug,24)} · ${r.source_kind}",.Heading,k.base.text)
+                copy_line(mut v,"path",r.path,k)
+                v.row("actions",row()) { mut v =>
+                    btn(mut v,"sync","Sync it",k,.Discovery { id: r.id.clone(), ignore: false })
+                    btn(mut v,"ignore","Ignore",k,.Discovery { id: r.id.clone(), ignore: true })
+                }
+            }
+        }
+    }
+}

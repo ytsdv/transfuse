@@ -1,0 +1,163 @@
+namespace transfuse.gui
+
+fn row(height: f32 = ROW_H) -> ui.Box { ui.Box { h: .Fixed(height), align: .Center, gap: 8.0 } }
+fn space(mut v: ui.View<Msg>) { v.spacer("space",.Fill,.Fixed(1.0)) }
+fn ink(mut v: ui.View<Msg>, key: str, text: str, role: Type, color: ui.Color) {
+    v.text(key,text,v.style(text_style(role,color)))
+}
+fn body(mut v: ui.View<Msg>, text: str, color: ui.Color, role: Type = .Body) {
+    let st = v.style(ui.Style { font: role.font(), color: .Some(color) })
+    v.text_box("text",text,.Fill,.Hug,st)
+}
+fn divider(mut v: ui.View<Msg>, key: str, k: Skin) {
+    let st = v.style(ui.Style { bg: .Some(k.hairline) })
+    v.rect(key,ui.Box { h: .Fixed(1.0), style: st })
+}
+fn btn(mut v: ui.View<Msg>, key: str, title: str, k: Skin, move msg: Msg, disabled: bool = false) {
+    ui.kit.button(mut v,key,title,.{ size: .Sm, disabled },k.mode,move msg)
+}
+fn field(mut v: ui.View<Msg>, key: str, title: str, f: ui.TextField, k: Skin) {
+    ui.kit.field(mut v,key,title,f,k.mode) { move c => .Input { field: key.clone(), change: move c } }
+}
+fn local_name(s: App) -> str { s.conn.view.session.name.clone() ?? s.name.clone() }
+fn link(s: App) -> transfuse.client.Link {
+    transfuse.client.Link.of(s.conn.view.sync.transport,s.conn.view.sync.error is .Some(_))
+}
+fn transport(s: App) -> str {
+    if link(s) is .Broken { return "Offline, ${s.conn.view.outbox.len()} waiting" }
+    if s.conn.view.sync.transport == "connecting" { return "Connecting" }
+    if link(s) is .Live { "Live" } else { "Polling" }
+}
+
+fn strip(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let session = s.conn.view.session
+    v.row("strip",ui.Box { pad: ui.Insets.xy(16.0,0.0), ..row(STRIP_H) }) { mut v =>
+        ink(mut v,"machine",fit(local_name(s),18),.Heading,k.machine_ink)
+        ink(mut v,"role",if full(s) { "Full" } else { "Node" },.Small,k.base.muted)
+        line(mut v,"line",link(s),k)
+        let id = v.scope_id().child("host")
+        ink(mut v,"host",fit(host(session.hub),24),.Body,k.base.text)
+        v.on_click(.Copy(session.hub.clone()))
+        ui.kit.tooltip_with(mut v,"url",v.is_hovered(id),session.hub,k.mode,.{ side: .Bottom })
+        ink(mut v,"state",transport(s),.Small,k.base.muted)
+        space(mut v)
+        let search = if std.os.target() is .MacOs { "Search  ⌘K" } else { "Search  Ctrl+K" }
+        ui.kit.button(mut v,"search",search,.{ kind: .Ghost, size: .Sm },k.mode,.Show("palette"))
+        let busy = s.conn.view.sync.running || pending(s,"sync.run")
+        if busy { ui.kit.spinner(mut v,"spinner",12.0,k.base.muted) }
+        btn(mut v,"sync",if busy { "Syncing" } else { "Sync now" },k,.Sync,busy)
+    }
+    divider(mut v,"strip-edge",k)
+}
+
+fn banner(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let text = ""
+    let action = Msg.Tab(.Sync)
+    if oldest(s) is .Some(a) {
+        text = "${a.name} wants to join.   ${a.code}"
+        action = .Tab(.Machines)
+    } else {
+        for i in 0..s.conn.view.targets.len() {
+            let a = s.conn.view.targets[i]
+            if a.drift { text = "≠  ${a.name} was edited outside transfuse."; action = .Jump(Item { tab: .Agents, id: a.id.clone(), label: "", kind: "" }); break }
+        }
+        if text == "" {
+            for r in s.conn.view.skills {
+                if r.error is .Some(err) {
+                    text = "×  ${r.slug}   $err"
+                    action = .Jump(Item { tab: .Skills, id: r.id.clone(), label: "", kind: "" })
+                    break
+                }
+            }
+        }
+    }
+    if text == "" { return }
+    let st = v.style(ui.Style { bg: .Some(k.base.surface), pad: ui.Insets.xy(16.0,0.0) })
+    v.row("banner",ui.Box { style: st, ..row() }) { mut v =>
+        ink(mut v,"message",fit(text,78),.Strong,k.warn)
+        space(mut v)
+        btn(mut v,"review","Review",k,action.clone())
+    }
+}
+
+fn sidebar(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let st = v.style(ui.Style { bg: .Some(k.base.surface), pad: ui.Insets.all(10.0) })
+    let view = s.conn.view
+    let failures = view.conflicts.len()
+    for change in view.outbox { if change.state == "failed" { failures += 1 } }
+    let drift = false
+    for target in view.targets { if target.drift { drift = true } }
+    let count = 0u64
+    for a in view.approvals { if a.expires_at > s.now { count += 1 } }
+    v.col("sidebar",ui.Box { style: st, w: .Fixed(SIDEBAR_W), h: .Fill, gap: 4.0 }) { mut v =>
+        for (tab,label) in [(Tab.Skills,"Skills"),(.Agents,"AGENTS.md"),(.Machines,"Machines"),(.Sync,"Sync")] {
+            let selected = s.tab == tab
+            let style = v.style(ui.Style { radius: 0.0, ..row_style(k,selected) })
+            v.row(label,ui.Box { style, ..row() }) { mut v =>
+                ink(mut v,"label",label,if selected { .Heading } else { .Body },k.base.text)
+                space(mut v)
+                match tab {
+                    .Skills => ink(mut v,"count","${view.skills.len()}",.Small,k.base.muted),
+                    .Agents => if drift { ink(mut v,"mark","≠",.Strong,k.warn) },
+                    .Machines => if count > 0 { ink(mut v,"new","$count new",.Small,k.info) },
+                    .Sync => if failures > 0 { ink(mut v,"failed",if failures == 1 { "◆ 1 issue" } else { "◆ $failures issues" },.Small,k.danger) },
+                }
+            }
+            v.on_click(.Tab(tab))
+        }
+        v.spacer("bottom",.Fill,.Fill)
+        btn(mut v,"theme",if k.mode is .Dark { "Light theme" } else { "Dark theme" },k,.Theme)
+    }
+}
+
+fn shortcuts(s: App, mut v: ui.View<Msg>) {
+    if s.panel != "" { return }
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char('k'),cmd,.Show("palette"))
+    v.key(.Char('r'),cmd,.Sync)
+    v.key(.Char('n'),cmd,.New)
+    v.key(.Char('f'),cmd,.Filter)
+    v.key(.Escape,.{},.Escape)
+    let keys: Vec<(u32,Tab)> = [('1',Tab.Skills),('2',.Agents),('3',.Machines),('4',.Sync)]
+    for (n,tab) in keys { v.key(.Char(n),cmd,.Tab(tab)) }
+    if s.tab is .Agents { v.key(.Char('s'),cmd,.Save(s.active.clone())) }
+}
+
+fn draw(_id: WinId, s: App, mut v: ui.View<Msg>) {
+    let k = s.skin
+    let st = v.style(ui.Style { bg: .Some(k.base.bg) })
+    v.stack("root",ui.Box { style: st, h: .Fill }) { mut v =>
+        v.col("shell",ui.Box.fill()) { mut v =>
+            if s.conn.view.session.state != "ready" || s.mismatch { onboarding(s,mut v,k) }
+            else if s.resolver.id != "" {
+                if s.panel == "" {
+                    v.key(.Escape,.{},.Escape)
+                    v.key(.Char('s'),.{ cmd: true },.Save("part"))
+                }
+                resolver(s,mut v,k)
+            } else {
+                shortcuts(s,mut v)
+                strip(s,mut v,k)
+                banner(s,mut v,k)
+                v.row("body",ui.Box.fill()) { mut v =>
+                    sidebar(s,mut v,k)
+                    match s.tab {
+                        .Skills => skills(s,mut v,k),
+                        .Agents => composer(s,mut v,k),
+                        .Machines => machines(s,mut v,k),
+                        .Sync => sync_view(s,mut v,k),
+                    }
+                }
+            }
+        }
+        overlay(s,mut v,k)
+        if s.message != "" && s.panel == "" {
+            let toast = v.style(ui.Style { overlay: true, bg: .Some(k.base.surface), radius: 6.0, pad: ui.Insets.all(10.0) })
+            v.col("toast",ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(12.0) }) { mut v =>
+                v.row("notice",ui.Box { style: toast, w: .Hug }) { mut v =>
+                    ink(mut v,"message",fit(s.message,85),.Body,if s.error { k.danger } else { k.ok })
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,147 @@
+namespace transfuse.client
+
+pub struct File {
+    path: str = "", parts: Vec<transfuse.Part> = [], picks: Vec<str> = [],
+    hashes: Vec<str> = [], binary: bool = false, loaded: bool = false
+}
+pub struct Resolver { id: str = "", head: i64 = 0, files: Vec<File> = [], file: u64 = 0, part: u64 = 0 }
+
+fn value(j: std.json.Value, key: str) -> str { transfuse.field(j,key) }
+fn quoted(text: str) -> str { std.json.encode(text) }
+
+fn entries(j: std.json.Value, key: str) -> Vec<transfuse.Entry> {
+    transfuse.decode<Vec<transfuse.Entry>>((j.get(key) ?? .Null).encode()) ?? []
+}
+
+fn set_parts(mut f: File, j: std.json.Value, previous: File) {
+    f.binary = (j.get("binary") ?? .Null).as_bool() ?? false
+    f.parts = transfuse.decode<Vec<transfuse.Part>>((j.get("parts") ?? .Null).encode()) ?? []
+    if f.binary && f.hashes.len() == 3 {
+        f.parts = [transfuse.Part { base: f.hashes[0].clone(), ours: f.hashes[1].clone(), theirs: f.hashes[2].clone() }]
+    }
+    if f.hashes.len() == 3 && f.hashes.contains("") && !f.binary {
+        f.parts = [transfuse.Part { base: value(j,"base"), ours: value(j,"ours"), theirs: value(j,"theirs") }]
+    }
+    f.loaded = f.parts.len() > 0
+    f.picks.clear()
+    for i in 0..f.parts.len() {
+        let p = f.parts[i]
+        let pick = if p.resolved is .Some(_) { "clean" } else { "" }
+        if pick == "" && previous.path == f.path && i < previous.parts.len() {
+            let old = previous.parts[i]
+            if old.ours == p.ours && old.theirs == p.theirs && old.base == p.base && previous.picks[i] != "clean" {
+                pick = previous.picks[i].clone()
+                f.parts[i].resolved = old.resolved.clone()
+            }
+        }
+        f.picks.push(pick)
+    }
+}
+
+pub fn first_part(f: File) -> u64 {
+    for i in 0..f.picks.len() { if f.picks[i] != "clean" { return i } }
+    0
+}
+
+pub fn receive_parts(mut r: Resolver, mut conn: Connection, event: Event) fails { transfuse.Problem } {
+    let j = event.data
+    let head = transfuse.number(j,"head_rev")
+    if event.method == "conflicts.file" {
+        if head != r.head {
+            fail transfuse.bad("Hub changed. Reload the conflict.")
+        }
+        for i in 0..r.files.len() {
+            if r.files[i].path != value(j,"path") { continue }
+            let old = r.files[i].clone()
+            set_parts(mut r.files[i],j,old)
+            if i == r.file { r.part = first_part(r.files[i]) }
+            return
+        }
+        return
+    }
+    let previous = r.clone()
+    r = Resolver { id: event.entity.clone(), head }
+    if j.get_view("paths") is .None {
+        let f = File {}
+        set_parts(mut f,j,previous.files.get(0) ?? File {})
+        r.part = first_part(f)
+        r.files.push(move f)
+        return
+    }
+    let base = entries(j,"base")
+    let ours = entries(j,"ours")
+    let theirs = entries(j,"theirs")
+    let conflicts = transfuse.decode<Vec<str>>((j.get("conflicting_paths") ?? .Null).encode()) ?? []
+    let paths = transfuse.decode<Vec<str>>((j.get("paths") ?? .Null).encode()) ?? []
+    for path in paths {
+        let a = transfuse.lookup(base,path)
+        let b = transfuse.lookup(ours,path)
+        let c = transfuse.lookup(theirs,path)
+        let f = File { path: path.clone(), hashes: [a.clone(),b.clone(),c.clone()] }
+        if !conflicts.contains(path) && (a == b || a == c || b == c) {
+            f.loaded = true
+            f.binary = true
+            f.parts = [transfuse.Part { resolved: .Some(if a == b { c.clone() } else { b.clone() }) }]
+            f.picks = ["clean"]
+        } else {
+            for old in previous.files {
+                if old.path == path { f.parts = old.parts.clone(); f.picks = old.picks.clone() }
+            }
+            conn.send("conflicts.file","{\"id\":${quoted(event.entity)},\"path\":${quoted(path)}}")?
+        }
+        if (conflicts.get(0) ?? "") == path { r.file = r.files.len() }
+        r.files.push(move f)
+    }
+}
+
+pub fn step_part(mut r: Resolver, forward: bool) {
+    if r.file >= r.files.len() { return }
+    let f = r.files[r.file]
+    let count = f.picks.len()
+    for delta in 1..count+1 {
+        let next = (r.part + if forward { delta } else { count-delta }) % count
+        if f.picks[next] != "clean" { r.part = next; return }
+    }
+}
+
+pub fn choose(mut r: Resolver, choice: str, text: str = "") {
+    if r.file >= r.files.len() { return }
+    let f = r.files[r.file]
+    if !f.loaded || r.part >= f.parts.len() || f.picks[r.part] == "clean" { return }
+    let p = f.parts[r.part]
+    let result = match choice { "ours" => p.ours.clone(), "theirs" => p.theirs.clone(), _ => text.clone() }
+    r.files[r.file].parts[r.part].resolved = .Some(result)
+    r.files[r.file].picks[r.part] = choice.clone()
+    step_part(mut r,true)
+}
+
+pub fn resolution(r: Resolver) -> Option<str> {
+    if r.files.len() == 0 { return .None }
+    let files: Vec<std.json.Value> = []
+    let content = ""
+    let side = ""
+    for f in r.files {
+        if !f.loaded { return .None }
+        let text = ""
+        let chosen = ""
+        for i in 0..f.parts.len() {
+            let .Some(chunk) = f.parts[i].resolved else { return .None }
+            text.push(chunk)
+            let pick = f.picks[i]
+            if pick == "clean" { continue }
+            if side == "" { side = pick.clone() } else if side != pick { side = "edit" }
+            if chosen == "" { chosen = pick.clone() } else if chosen != pick { chosen = "edit" }
+        }
+        if f.path == "" { content = quoted(text); continue }
+        let hash = if f.binary { text.clone() } else if chosen == "ours" && f.hashes[1] == "" || chosen == "theirs" && f.hashes[2] == "" { "" } else { "text" }
+        if hash == "" { continue }
+        let o = std.json.object()
+        o.push("path",.Str { value: f.path.clone() })
+        if hash == "text" { o.push("text",.Str { value: text }) } else { o.push("hash",.Str { value: hash }) }
+        files.push(o.finish())
+    }
+    if content == "" { content = std.json.encode(files) }
+    if side == "" { side = "edit" }
+    let extra = if side == "edit" { ",\"content\":$content" } else { "" }
+    .Some("{\"id\":${quoted(r.id)},\"head_rev\":${r.head},\"choice\":\"$side\"$extra}")
+}

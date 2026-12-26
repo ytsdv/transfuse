@@ -1,0 +1,218 @@
+namespace transfuse.gui
+
+test "machine ink and the white commit label meet contrast checks in both themes" {
+    let _ = bake(.Dark)?
+    let _ = bake(.Light)?
+    assert transfuse.client.Status.InSync.word() == ""
+}
+
+fn sample() -> App {
+    let c = transfuse.client.Connection { prefix: "test" }
+    c.view.session = transfuse.SessionRow { state: "ready", hub: "https://hub.example.org", machine_id: "one", name: .Some("desk"), role: "full" }
+    c.view.sync.transport = "sse"
+    c.view.skills.push(transfuse.SkillRow { id: "review", slug: "review", kind: "upstream", title: "Review",
+        source_kind: .Some("git"), source: .Some("https://github.com/team/tools"), version: .Some("abcdef0"),
+        rev: 1, applied: true, enabled: true, update: .Some("1234567"), error: .None })
+    c.view.targets.push(transfuse.TargetRow { id: "codex", name: "Codex CLI", path: "/home/.codex/AGENTS.md", detected: true,
+        format: "markdown", max_bytes: 32768, bytes: 1824, shadow: false, drift: false, disk_hash: "disk", backup: .None })
+    c.view.approvals.push(transfuse.Approval { id: "pair", code: "K7M4-9P2X", name: "server", os: "linux", arch: "arm64", expires_at: 252 })
+    c.view.machines.push(transfuse.Presence { id: "one", name: "desk", role: "full", os: "macos", arch: "arm64",
+        last_seen: 0, last_seq: 0, online: true, revoked_at: .None })
+    c.view.conflicts.push(transfuse.ConflictRow { id: "j", kind: "doc", entity_id: "agents-base", base_rev: 1,
+        head_rev_at_detect: 2, author: "one", created_seq: 3 })
+    let s = App { conn: c, selected: "review", base: Draft { text: "shared", saved: "shared", stamp: "1" },
+        local: Draft { text: "private", saved: "private", stamp: "abc" } }
+    s.preview = std.json.Value.parse(r#"{"target":"codex","text":"header\nshared\nprivate","segments":{"header_lines":1,"base_lines":1,"local_lines":1}}"#) ?? .Null
+    s
+}
+
+fn scene_draw(s: App, mut v: ui.View<Msg>) { draw(.Main,s,mut v) }
+fn scene_update(mut s: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s,move m,mut cmds)
+    cmds
+}
+
+test "runner opens the real window shell headlessly" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<WinId,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let s = sample()
+        assert runner.next(mut s,shell,draw,update)
+        assert runner.is_open(.Main)
+        assert runner.open_error_count() == 0
+    }
+}
+
+test "layout across wide and regular windows" {
+    provide { std.sys.Host } {
+        let errors = 0u64
+        for width in [880.0f32,1040.0,1120.0] {
+            for mode in [ui.tokens.Theme.Dark,.Light] {
+                for screen in 0..16u64 {
+                    let s = sample()
+                    s.wide = width >= 1040.0
+                    s.skin = Skin.of(mode)
+                    match screen {
+                        1 => s.tab = .Agents,
+                        2 => s.tab = .Machines,
+                        3 => s.tab = .Sync,
+                        4 => s.conn.view.session.state = "signed_out",
+                        5 => show(mut s,"palette"),
+                        6 => {
+                            s.author = "laptop"
+                            s.resolver = transfuse.client.Resolver { id: "j", head: 2, files: [transfuse.client.File { parts: [transfuse.Part { base: "Run tests.", ours: "Run unit tests. Keep all other files unchanged.", theirs: "Run all tests." }], picks: [""], loaded: true }] }
+                        },
+                        7 => {
+                            s.tab = .Agents
+                            s.conn.view.approvals.clear()
+                            s.conn.view.targets[0].drift = true
+                            s.conn.view.targets[0].backup = .Some("/backups/codex")
+                            s.drift = std.json.Value.parse(r#"{"hunks":[{"b_len":3}]}"#)?
+                        },
+                        8 => show(mut s,"add"),
+                        9 => { s.tab = .Machines; show(mut s,"invite") },
+                        10 => if !s.wide { show(mut s,"inspector") },
+                        11 => { s.conn.view.session.state = "signed_out"; s.step = "pair"; s.pair = "K7M4-9P2X" },
+                        12 => {
+                            let hash = "a61ae38f5b0d58ec132a82535fddf417cd0ce45da2faba28ffabdca1521ddb32"
+                            s.author = "a-long-laptop-name"
+                            s.resolver = transfuse.client.Resolver { id: "x", head: 12, files: [transfuse.client.File { path: "img/test.png", binary: true, parts: [transfuse.Part { base: "", ours: hash.clone(), theirs: hash.clone() }], picks: [""], loaded: true }] }
+                        },
+                        13 => { s.conn.view.session.state = "starting"; s.clock = 3000000000 },
+                        14 => { s.conn.view.session.state = "revoked" },
+                        15 => { s.tab = .Machines; show(mut s,"invite"); s.invite = "INV-abcdefghijklmnopqrstuvwxyz-0123456789"; s.expires = 3600 },
+                        _ => {},
+                    }
+                    let sh = ui.FakeShell {}
+                    let w = ui.Scene.open<Msg>(256,width,if s.wide { 720.0 } else { 560.0 })
+                    w.prefer(.Instant)
+                    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+                    for f in ui.lint_layout(w,.{ theme: mode, check_viewport_read: true }) {
+                        // The switch has a transparent, full-length accessibility label (§2.6).
+                        let root = ui.Id.root().child("root")
+                        let frame = root.child("shell").child("body")
+                        let list = frame.child("skills").child("rows").child("review").child("enabled").child("hit")
+                        let detail = if s.wide { frame.child("inspector") } else { root.child("inspector").child("anchor").child("panel") }
+                        let toggle = detail.child("detail").child("header").child("toggle").child("hit")
+                        let node = w.slab.v.decl.id[f.node.to_u64()]
+                        if f.rule is .ContentOverflow && (node == list || node == toggle) { continue }
+                        std.sys.Stdio.eprintln("$width view $screen ${f.rule.slug()} ${f.node}: ${f.detail} ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}")
+                        errors += 1
+                    }
+                }
+            }
+        }
+        assert errors == 0
+    }
+}
+
+test "keyboard navigation and replacement snapshots keep search focus" {
+    let s = sample()
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    w.input_with(mut s,.Key { key: .Char('2'), mods: .{ cmd: true } },scene_draw,scene_update)
+    assert s.tab is .Agents
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    w.input_with(mut s,.Key { key: .Char('k'), mods: .{ cmd: true } },scene_draw,scene_update)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    assert s.panel == "palette"
+    let focus = w.focused()
+    assert !focus.is_none()
+    s.search.set("rev")
+    let next = s.conn.view.clone()
+    next.sync.seq = 12
+    let event = s.conn.receive("{\"jsonrpc\":\"2.0\",\"method\":\"view.changed\",\"params\":{\"replace\":${std.json.encode(next)}}}")?
+    reply(mut s,event)
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    assert w.focused() == focus && s.search.value == "rev" && s.conn.view.sync.seq == 12
+    w.input_with(mut s,.Key { key: .Enter, mods: .{ cmd: true } },scene_draw,scene_update)
+    assert s.panel == "palette" && !s.conn.enabled(s.conn.view.skills[0])
+}
+
+test "reject insecure enrollment, stale previews and self removal" {
+    assert !command_arg("https://hub/path;echo") && !command_arg("code\nanything")
+    assert !valid_hub("http://example.org")
+    assert !valid_hub("https://user@host")
+    assert valid_hub("http://127.0.0.1:8787") && valid_hub("https://hub")
+    let s = sample()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s,.Revoke("one"),mut cmds)
+    assert s.panel == ""
+    schedule_preview(mut s)
+    schedule_preview(mut s)
+    reply(mut s,.{ method: "agents.preview", data: std.json.Value.parse(r#"{"generation":1,"text":"old"}"#)? })
+    assert val(s.preview,"text") != "old"
+    preview(mut s)
+    assert pending(s,"agents.preview")
+    s.invite = "INV-secret"
+    close_panel(mut s)
+    assert s.invite == ""
+}
+
+test "add only selected candidates at the inspected commit" {
+    let s = sample()
+    let cmds = ui.Cmds.new<Msg>()
+    show(mut s,"add")
+    s.source.set("team/tools@main")
+    update(mut s,.Find,mut cmds)
+    let request = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+    assert request.contains("skills.inspect")
+    let event = s.conn.receive(r#"{"jsonrpc":"2.0","id":1,"result":{"commit":"abc123","candidates":[{"slug":"first"},{"slug":"skip"},{"slug":"last"}]}}"#)?
+    reply(mut s,event)
+    update(mut s,.Pick(0),mut cmds)
+    update(mut s,.Pick(2),mut cmds)
+    update(mut s,.Add,mut cmds)
+    for slug in ["first","last"] {
+        let j = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+        assert val(j,"method") == "skills.add"
+        let args = j.get("params") ?? .Null
+        assert val(args,"slug") == slug && val(args,"commit") == "abc123"
+        assert val(args,"source") == "team/tools@main"
+    }
+    assert transfuse.next_frame(mut s.conn.wire.tx)? is .None
+}
+
+test "editor reload preserves a local draft through concurrent changes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = sample()
+        let cmds = ui.Cmds.new<Msg>()
+        s.local.path = "${tmp.path()}/draft.md"
+        std.sys.Fs.write_durable(s.local.path,"edited",.Stable)?
+        read_edits(mut s)
+        assert s.local.text == "edited" && dirty(s.local)
+        reply(mut s,.{ method: "agents.read", data: std.json.Value.parse(r#"{"local_hash":"new","local":"concurrent","base_rev":1,"base":"shared"}"#)? })
+        update(mut s,.Save("local"),mut cmds)
+        assert s.conn.pending.len() == 0
+        update(mut s,.Compare("local"),mut cmds)
+        assert s.difference.contains("concurrent") && s.difference.contains("edited")
+        update(mut s,.Rebase,mut cmds)
+        update(mut s,.Save("local"),mut cmds)
+        let j = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+        assert val(j,"method") == "agents.saveLocal"
+        let args = j.get("params") ?? .Null
+        assert val(args,"local_hash") == "new" && val(args,"text") == "edited"
+    }
+}
+
+test "approval actions stay bound to the displayed request and a closed invite stays hidden" {
+    let s = sample()
+    let cmds = ui.Cmds.new<Msg>()
+    s.conn.view.approvals.push(transfuse.Approval { id: "older", code: "X7M4-9P2A", name: "test", os: "linux", arch: "arm64", expires_at: 20 })
+    assert oldest(s) is .Some(a) && a.id == "older"
+    s.now = 21
+    update(mut s,.Decide { id: "older", decision: "approve", role: "node" },mut cmds)
+    assert s.conn.pending.len() == 0
+    show(mut s,"invite")
+    update(mut s,.Invite,mut cmds)
+    update(mut s,.Close,mut cmds)
+    show(mut s,"invite")
+    let late = s.conn.receive(r#"{"jsonrpc":"2.0","id":1,"result":{"code":"INV-secret","expires_at":600}}"#)?
+    reply(mut s,late)
+    assert s.invite == ""
+}

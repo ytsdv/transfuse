@@ -29,11 +29,6 @@ fails { sql.Error, std.sys.IoError, Problem } {
     .Some(hash)
 }
 
-fn lookup(files: Vec<Entry>, path: str) -> str {
-    for f in files { if f.path == path { return f.hash.clone() } }
-    ""
-}
-
 @derive(std.Json)
 struct DocConflict { base_text: str, theirs_text: str, merged_text: str }
 

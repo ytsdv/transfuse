@@ -68,16 +68,6 @@ fails { sql.Error, std.os.Errno, Problem } {
     .Some(mint("BOOT", "full", "bootstrap", 900)?)
 }
 
-fn field(j: std.json.Value, key: str, fallback: str = "") -> str {
-    if j.get_view(key) is .Some(v) { return v.as_str() ?? fallback.clone() }
-    fallback.clone()
-}
-
-fn number(j: std.json.Value, key: str, fallback: i64 = -1) -> i64 {
-    if j.get_view(key) is .Some(v) { return v.as_i64() ?? fallback }
-    fallback
-}
-
 struct Device { name: str, os: str, arch: str }
 
 fn enroll(device: Device, role: str) -> Reply

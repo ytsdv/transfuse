@@ -1,0 +1,113 @@
+namespace transfuse.gui
+
+fn well(mut v: ui.View<Msg>, key: str, text: str, k: Skin, header: u64 = 0, local: u64 = std.u64.MAX) {
+    let st = v.style(ui.Style { bg: .Some(k.well), pad: ui.Insets.all(8.0), radius: 6.0 })
+    let rule = v.style(ui.Style { bg: .Some(k.machine) })
+    let lines = text.split("\n")
+    v.scroll(key,ui.Box { style: st, h: .Fill }) { mut v =>
+        for i in 0..lines.len() {
+            v.row("line$i",ui.Box { gap: 8.0, min_h: 18.0 }) { mut v =>
+                if i >= local { v.rect("rule",ui.Box { style: rule, w: .Fixed(2.0), h: .Fill }) }
+                else { v.spacer("indent",.Fixed(2.0),.Fixed(1.0)) }
+                body(mut v,if lines[i] == "" { " " } else { lines[i] },if i < header { k.base.muted } else { k.base.text },.Code)
+            }
+        }
+    }
+}
+
+fn draft_pane(s: App, mut v: ui.View<Msg>, k: Skin, d: Draft, local: bool) {
+    let pane = if local { "local" } else { "base" }
+    v.col(pane,ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        v.row("heading",row()) { mut v =>
+            ink(mut v,"name",if local { "Local" } else { "Base" },.Heading,if local { k.machine_ink } else { k.base.text })
+            space(mut v)
+            let scope = if local { "stays on ${fit(local_name(s),18)}" } else { "r${d.stamp} · every machine" }
+            ink(mut v,"scope",scope,.Small,k.base.muted)
+        }
+        if !local && !full(s) { body(mut v,"Only full machines can edit Base.",k.base.muted) }
+        well(mut v,"draft",d.text,k,0,if local { 0 } else { std.u64.MAX })
+        if local || full(s) {
+            v.row("actions",row()) { mut v =>
+                btn(mut v,"edit","Edit",k,.Edit(pane.clone()),d.stamp == "")
+                space(mut v)
+                ink(mut v,"state",if dirty(d) { "Unsaved" } else { "Saved" },.Small,k.base.muted)
+                if d.newer != "" { btn(mut v,"compare","Compare",k,.Compare(pane.clone())) }
+                else if dirty(d) { btn(mut v,"save","Save",k,.Save(pane.clone()),d.submitting is .Some(_)) }
+            }
+        }
+    }
+}
+
+fn drift_banner(s: App, mut v: ui.View<Msg>, k: Skin, a: transfuse.TargetRow) {
+    let name = std.path.file_name(a.path) ?? a.path.clone()
+    let added = 0i64
+    let removed = 0i64
+    let hunks = s.drift.get("hunks") ?? .Null
+    for i in 0..hunks.len() {
+        let h = hunks.at(i) ?? .Null
+        added += num(h,"b_len")
+        removed += num(h,"a_len")
+    }
+    v.col("drift",ui.Box { gap: 5.0 }) { mut v =>
+        body(mut v,"≠ $name was edited outside transfuse. Updates are paused.",k.warn,.Strong)
+        copy_line(mut v,"backup",a.backup ?? "",k)
+        if removed > 0 { ink(mut v,"removed","$removed removed lines will come back.",.Small,k.warn) }
+        if !s.drift.is_null() {
+            v.row("import",row()) { mut v =>
+                btn(mut v,"local","Move $added lines to Local",k,.Recover("import"),dirty(s.local) || added == 0)
+                btn(mut v,"diff","View diff",k,.Show("diff"))
+            }
+            btn(mut v,"replace","Replace the file",k,.Recover("regenerate"))
+        }
+    }
+}
+
+fn size_label(n: u64) -> str { "${n/1024}.${(n%1024)*10/1024} KB" }
+
+fn result(s: App, mut v: ui.View<Msg>, k: Skin) {
+    if s.target >= s.conn.view.targets.len() { return }
+    let a = s.conn.view.targets[s.target]
+    let options: Vec<str> = []
+    for target in s.conn.view.targets {
+        let mark = if target.drift { "≠ " } else { "" }
+        let state = if target.detected { "" } else { " · not found" }
+        options.push("$mark${target.name}$state")
+    }
+    v.row("heading",ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        ink(mut v,"label","Result",.Heading,k.base.text)
+        ui.kit.select(mut v,"target","Agent",options,.Some(s.target),s.picker,k.mode,.More("targets")) { i => .Target(i) }
+    }
+    let bytes = num(s.preview,"bytes").to_u64()
+    let max = a.max_bytes
+    if max > 0 {
+        let ratio = bytes.to_f32()/max.to_f32()
+        let color = if ratio >= 1.0 { k.danger } else if ratio >= 0.8 { k.warn } else { k.base.muted }
+        v.row("budget",row(24.0)) { mut v =>
+            ink(mut v,"size","${size_label(bytes)} of ${size_label(max)}",.Small,color)
+            ui.kit.meter(mut v,"meter",ratio,0.8,1.0,120.0,k.mode)
+        }
+        if bytes > max { v.col("over",.{}) { mut v => body(mut v,"${size_label(bytes-max)} over. ${a.name} will cut the end, which is Local.",k.danger) } }
+    } else { ink(mut v,"size",size_label(bytes),.Small,k.base.muted) }
+    if a.shadow {
+        v.col("shadow",ui.Box { gap: 4.0 }) { mut v =>
+            body(mut v,"${a.name} is reading AGENTS.override.md instead of this file.",k.warn)
+            btn(mut v,"show","Show the file",k,.Edit("shadow"))
+        }
+    }
+    if a.drift { drift_banner(s,mut v,k,a) }
+    let segments = s.preview.get("segments") ?? .Null
+    let header = num(segments,"header_lines").to_u64()
+    let start = if num(segments,"local_lines") > 0 { header+num(segments,"base_lines").to_u64() } else { std.u64.MAX }
+    well(mut v,"preview",val(s.preview,"text"),k,header,start)
+}
+
+fn composer(s: App, mut v: ui.View<Msg>, k: Skin) {
+    v.row("composer",ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 16.0 }) { mut v =>
+        v.col("inputs",ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            draft_pane(s,mut v,k,s.base,false)
+            divider(mut v,"edge",k)
+            draft_pane(s,mut v,k,s.local,true)
+        }
+        v.col("result",ui.Box { h: .Fill, gap: 8.0 }) { mut v => result(s,mut v,k) }
+    }
+}

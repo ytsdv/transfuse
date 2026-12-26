@@ -1,11 +1,11 @@
 namespace transfuse.client
 
 pub struct Request {
-    seq: i64, method: str, op: str, entity: str, enabled: Option<bool> = .None
+    pub seq: i64, pub method: str, pub op: str, pub entity: str, pub enabled: Option<bool> = .None
 }
 
 pub struct Event {
-    method: str, entity: str = "", data: std.json.Value = .Null, error: str = "", code: i64 = 0
+    pub method: str, pub entity: str = "", pub data: std.json.Value = .Null, pub error: str = "", pub code: i64 = 0
 }
 
 pub fn initial() -> transfuse.ViewState {
@@ -16,8 +16,8 @@ pub fn initial() -> transfuse.ViewState {
 }
 
 pub struct Connection {
-    wire: transfuse.Peer = transfuse.peer(-1), prefix: str, seq: i64 = 0,
-    view: transfuse.ViewState = initial(), pending: Vec<Request> = []
+    pub wire: transfuse.Peer = transfuse.peer(-1), pub prefix: str, pub seq: i64 = 0,
+    pub view: transfuse.ViewState = initial(), pub pending: Vec<Request> = []
 }
 
 pub fn Connection.close(mut c: Connection) needs { transfuse.Transport } {

@@ -47,7 +47,7 @@ fn editor_text(s: App) -> str {
 }
 
 fn submit(mut s: App, text: str) {
-    if s.handoff == "part" { choose(mut s.resolver,"edit",text); return }
+    if s.handoff == "part" { transfuse.client.choose(mut s.resolver,"edit",text); return }
     let initial = value(s.docs,s.handoff)
     if initial == text { s.draft = .None; return }
     let local = s.handoff == "local"

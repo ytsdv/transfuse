@@ -5,6 +5,7 @@ RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/i
 ENV PATH="/root/.blood/bin:${PATH}"
 WORKDIR /src
 COPY workspace.blood package.blood package.lock ./
+COPY gui/client/ gui/client/
 COPY src/ src/
 RUN blood pkg fetch && blood build --release transfuse.main -o /usr/local/bin/transfuse
 

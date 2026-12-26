@@ -17,7 +17,7 @@ fn fixture() -> App {
     let s = App { conn: c, rows: [0] }
     s.docs = std.json.Value.parse(r#"{"base":"shared","base_rev":1,"local":"private","local_hash":"abc"}"#) ?? .Null
     s.preview = std.json.Value.parse(r#"{"target":"codex","text":"header\nshared\nprivate","segments":{"header_lines":1,"base_lines":1,"local_lines":1}}"#) ?? .Null
-    s.resolver = Resolver { id: "j", head: 2, files: [File { parts: [transfuse.Part { base: "initial", ours: "incoming", theirs: "latest" }], picks: [""], loaded: true }] }
+    s.resolver = transfuse.client.Resolver { id: "j", head: 2, files: [transfuse.client.File { parts: [transfuse.Part { base: "initial", ours: "incoming", theirs: "latest" }], picks: [""], loaded: true }] }
     s
 }
 
@@ -127,12 +127,12 @@ test "resolver keeps common text, requires a decision for each part and submits 
     let data = std.json.Value.parse("{\"head_rev\":2,\"parts\":${std.json.encode(parts)}}")?
     receive_parts(mut s,.{ method: "conflicts.get", entity: "j", data })
     keypress(mut s,.{ code: 'o' })
-    assert resolution(s.resolver) is .None
+    assert transfuse.client.resolution(s.resolver) is .None
     assert s.resolver.part == 2
     keypress(mut s,.{ code: 'e' })
     assert editor_text(s) == "2"
     submit(mut s,"final")
-    let .Some(params) = resolution(s.resolver) else { assert false; return }
+    let .Some(params) = transfuse.client.resolution(s.resolver) else { assert false; return }
     let args = std.json.Value.parse(params)?
     assert value(args,"choice") == "edit" && value(args,"content") == "def\nsame\nfinal"
 }
@@ -142,7 +142,7 @@ test "bundle picker retains unchanged files and selected binary hashes" {
     s.tab = 4
     let index = std.json.Value.parse(r#"{"head_rev":4,"paths":["SKILL.md","icon"],"conflicting_paths":["icon"],"base":[{"path":"SKILL.md","hash":"keep"}],"ours":[{"path":"SKILL.md","hash":"keep"},{"path":"icon","hash":"aa"}],"theirs":[{"path":"SKILL.md","hash":"keep"},{"path":"icon","hash":"bb"}]}"#)?
     receive_parts(mut s,.{ method: "conflicts.get", entity: "j", data: index })
-    assert s.resolver.file == 1 && resolution(s.resolver) is .None
+    assert s.resolver.file == 1 && transfuse.client.resolution(s.resolver) is .None
     let data = std.json.Value.parse(r#"{"binary":true,"head_rev":4,"path":"icon","hashes":["","aa","bb"]}"#)?
     receive_parts(mut s,.{ method: "conflicts.file", entity: "j", data })
     keypress(mut s,.{ code: 't' })

@@ -1,0 +1,191 @@
+namespace transfuse.gui
+
+fn sync_view(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let view = s.conn.view
+    v.scroll("sync",ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        ink(mut v,"title","Sync",.Title,k.base.text)
+        v.row("connection",row()) { mut v =>
+            line(mut v,"line",link(s),k)
+            ink(mut v,"state",transport(s),.Strong,k.base.text)
+            ink(mut v,"details","${view.sync.transport} · last contact ${age(s.now,view.sync.last_ok ?? 0)} · change ${view.sync.seq}",.Small,k.base.muted)
+            space(mut v)
+            ink(mut v,"pid","Service running · pid ${s.pid}",.Small,k.base.muted)
+        }
+        if view.sync.error is .Some(err) { body(mut v,err,k.danger) }
+        if full(s) && view.conflicts.len() > 0 {
+            divider(mut v,"conflict-edge",k)
+            ink(mut v,"conflicts","Needs a decision",.Heading,k.base.text)
+            for c in view.conflicts {
+                v.row("conflict${c.id}",row()) { mut v =>
+                    let name = if c.kind == "doc" { "AGENTS.md Base" } else { fit(c.entity_id,22) }
+                    ink(mut v,"subject","◆  $name",.Strong,k.danger)
+                    ink(mut v,"detail","${fit(machine_name(s,c.author),18)}'s edit of r${c.base_rev} overlaps r${c.head_rev_at_detect}",.Small,k.base.muted)
+                    space(mut v)
+                    btn(mut v,"resolve","Resolve",k,.Resolve(c.id.clone()))
+                }
+            }
+        }
+        divider(mut v,"queue-edge",k)
+        v.row("queue",row()) { mut v =>
+            ink(mut v,"title","Waiting to send",.Heading,k.base.text)
+            space(mut v)
+            if view.outbox.len() > 0 { btn(mut v,"discard","Discard all",k,.Show("discard")) }
+            else { ink(mut v,"empty","Nothing waiting",.Small,k.base.muted) }
+        }
+        for r in view.outbox {
+            v.col("op${r.op_id}",ui.Box { gap: 4.0 }) { mut v =>
+                v.row("summary",row()) { mut v =>
+                    status(mut v,"status",if r.state == "failed" { .Failed } else { .Pending },k)
+                    ink(mut v,"subject","${r.action}  ${fit(r.subject,42)}",.Code,k.base.text)
+                    space(mut v)
+                    ink(mut v,"count","${r.attempts ?? 0} attempts",.Small,k.base.muted)
+                    btn(mut v,"retry","Retry",k,.Retry(r.op_id.clone()))
+                }
+                if r.error is .Some(error) { body(mut v,error,k.danger) }
+            }
+        }
+        divider(mut v,"changes-edge",k)
+        ink(mut v,"changes","Recent changes",.Heading,k.base.text)
+        for h in view.changes {
+            v.row("change${h.seq}",row()) { mut v =>
+                cell(mut v,"age",age(s.now,h.at),90.0,k.base.muted)
+                cell(mut v,"actor",fit(machine_name(s,h.actor),18),140.0,k.base.muted)
+                ink(mut v,"subject",fit(h.entity_id,25),.Code,k.base.text)
+                ink(mut v,"operation",h.op,.Small,k.base.muted)
+                if h.rev is .Some(rev) { ink(mut v,"rev","r$rev",.CodeSmall,k.base.muted) }
+            }
+            if h.kind == "doc" { v.on_click(.Tab(.Agents)) }
+            else if h.kind == "skill" { v.on_click(.Jump(Item { tab: .Skills, id: h.entity_id.clone(), label: "", kind: "" })) }
+        }
+    }
+}
+
+fn changed_line(mut v: ui.View<Msg>, line: str, original: str, k: Skin, width: f32) {
+    let words = line.split(" ")
+    let changed: Vec<bool> = []
+    for _ in words { changed.push(false) }
+    for edit in diff.diff_lines(original.replace(" ","\n"),line.replace(" ","\n")) {
+        if edit.op is .Insert {
+            for i in edit.b_start..std.num.min(words.len(),edit.b_start+edit.b_len) { changed[i] = true }
+        }
+    }
+    let start = 0u64
+    while start < words.len() {
+        let end = start
+        let size = 0.0f32
+        while end < words.len() {
+            let font = if changed[end] { Type.Heading.font() } else { Type.Code.font() }
+            size += v.measure_text(words[end],font)+8.0
+            if end != start && size > width { break }
+            end += 1
+        }
+        v.row("words$start",ui.Box { min_h: 18.0, gap: 7.0 }) { mut v =>
+            for i in start..end {
+                let role = if changed[i] { Type.Heading } else { Type.Code }
+                if end == start+1 { body(mut v,words[i],k.base.text,role) }
+                else { ink(mut v,"word$i",words[i],role,k.base.text) }
+            }
+        }
+        start = end
+    }
+}
+
+fn pane(mut v: ui.View<Msg>, key: str, title: str, part: transfuse.Part, k: Skin, action: str, width: f32, binary: bool) {
+    let text = match key { "ours" => part.ours.clone(), "theirs" => part.theirs.clone(), _ => part.base.clone() }
+    let base = part.base
+    v.col(key,ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        ink(mut v,"label",fit(title,if width < 240.0 { 24 } else { 32 }),.Heading,k.base.text)
+        if binary || base == text || text == "" { well(mut v,"text",if text == "" { "(empty)" } else { text },k) }
+        else {
+            let st = v.style(ui.Style { bg: .Some(k.well), pad: ui.Insets.all(8.0), radius: 6.0 })
+            let tint = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(k.well,k.info,0.12)) })
+            let lines = text.split("\n")
+            let before = base.split("\n")
+            v.scroll("text",ui.Box { style: st, h: .Fill }) { mut v =>
+                for i in 0..lines.len() {
+                    let old = before.get(i) ?? ""
+                    let changed = lines[i] != old
+                    v.col("line$i",ui.Box { style: if changed { tint } else { v.style(.{}) }, min_h: 18.0 }) { mut v =>
+                        if changed { changed_line(mut v,lines[i],old,k,width) }
+                        else { body(mut v,lines[i],k.base.text,.Code) }
+                    }
+                }
+            }
+        }
+        if action != "" { btn(mut v,"choose",action,k,.Choose(key.clone())) }
+        else { v.spacer("gap",.Fill,.Fixed(26.0)) }
+    }
+}
+
+fn resolver(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let r = s.resolver
+    let name = fit(s.author,16)
+    v.col("resolver",ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.key(.Up,.{ opt: true },.Part(false))
+        v.key(.Down,.{ opt: true },.Part(true))
+        v.row("header",row()) { mut v =>
+            btn(mut v,"back","‹ Back to Sync",k,.Escape)
+            ink(mut v,"title","Resolve $name's edit",.Title,k.base.text)
+            space(mut v)
+            if r.file < r.files.len() {
+                let f = r.files[r.file]
+                let index = 0u64
+                let count = 0u64
+                for i in 0..f.picks.len() {
+                    if f.picks[i] != "clean" { count += 1; if i <= r.part { index += 1 } }
+                }
+                if count > 0 { ink(mut v,"part","Part $index of $count",.Small,k.base.muted) }
+                btn(mut v,"prev","Previous",k,.Part(false),count <= 1)
+                btn(mut v,"next","Next",k,.Part(true),count <= 1)
+            }
+        }
+        if r.file >= r.files.len() { ui.kit.spinner(mut v,"wait",16.0,k.base.muted); return }
+        let file = r.files[r.file]
+        v.row("sides",ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            if file.path != "" {
+                v.scroll("files",ui.Box { w: .Fixed(150.0), h: .Fill, gap: 4.0 }) { mut v =>
+                    for i in 0..r.files.len() {
+                        let f = r.files[i]
+                        if !f.picks.contains("") && f.picks == ["clean"] { continue }
+                        let st = v.style(ui.Style { font: ui.Font.aligned(11.5,ui.FACE_MONO,.Center), color: .Some(k.base.text), ..row_style(k,r.file == i) })
+                        v.button_box("file$i",fit(f.path,17),.Fixed(146.0),.Fixed(28.0),st,.File(i))
+                    }
+                }
+            }
+            if file.loaded && r.part < file.parts.len() {
+                let p = file.parts[r.part]
+                let width = (if s.wide { 300.0f32 } else { 246.0f32 }) - if file.path == "" { 0.0 } else { 54.0 }
+                pane(mut v,"ours","$name's edit · ours",p,k,"Use $name's edit",width,file.binary)
+                pane(mut v,"base","Before both · r${s.ancestor}",p,k,"",width,file.binary)
+                pane(mut v,"theirs","Hub now · theirs · r${r.head}",p,k,"Keep hub version",width,file.binary)
+            }
+        }
+        divider(mut v,"edge",k)
+        v.row("heading",row()) { mut v =>
+            ink(mut v,"label","Result",.Heading,k.base.text)
+            space(mut v)
+            if !file.binary && file.loaded { btn(mut v,"edit","Edit result",k,.Edit("part")) }
+        }
+        let text = ""
+        let count = 0u64
+        let decided = 0u64
+        for f in r.files {
+            for i in 0..f.parts.len() {
+                let p = f.parts[i]
+                if f.picks[i] != "clean" {
+                    count += 1
+                    if p.resolved is .Some(_) { decided += 1 }
+                }
+                if f.path == file.path { text.push(p.resolved ?? "?  Part $count is open\n") }
+            }
+        }
+        well(mut v,"assembled",text,k)
+        v.row("save",row()) { mut v =>
+            btn(mut v,"drop","Drop $name's edit",k,.Show("drop"))
+            space(mut v)
+            ink(mut v,"progress","$decided of $count parts decided",.Small,k.base.muted)
+            if transfuse.client.resolution(r) is .Some(_) { commit_button(mut v,"save","Save",k,.Save("part")) }
+            else { btn(mut v,"disabled","Save",k,.Save("part"),true) }
+        }
+    }
+}
