@@ -91,4 +91,6 @@ CREATE TABLE IF NOT EXISTS client_requests (
   created_at INTEGER NOT NULL, response_json TEXT NOT NULL
 );
 "#)?
+    let _ = sql.migrate([sql.Migration { version: 1, name: "pair_requests code",
+        up: "ALTER TABLE pair_requests ADD COLUMN code TEXT NOT NULL DEFAULT ''" }])?
 }

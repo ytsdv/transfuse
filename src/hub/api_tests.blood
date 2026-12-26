@@ -20,9 +20,13 @@ test "device approval delivers once and revocation prevents replay" {
         let code = field(decode<std.json.Value>(start.text())?, "code")
         let poll = request("POST", "/pair/poll", "", body: start.text())
         assert SyncBackend.send(poll)?.status == 202
+        let pending = snapshot("/hub", auth(a.token)?)?.pending_pairs
+        assert pending.len() == 1 && pending[0].code == code
+        assert pending[0].expires_at > pending[0].created_at
         assert SyncBackend.send(request("POST", "/pair/$code/approve", a.token))?.status == 200
         let b = decode<Credentials>(SyncBackend.send(poll)?.text())?
         assert b.role == "node"
+        assert snapshot("/hub", auth(a.token)?)?.pending_pairs.len() == 0
         assert SyncBackend.send(poll)?.status == 403
         assert SyncBackend.send(request("POST", "/skills", b.token))?.status == 403
         assert SyncBackend.send(request("POST", "/invites", b.token))?.status == 403
@@ -49,6 +53,14 @@ test "idempotency, three way merge and explicit resolution" {
             assert s.text == "x\nb\ny\n"
             let c = doc(t, 1, "z\nb\nc\n")?
             assert c.status == 409
+            let detail = decode<DocConflict>(snapshot("/hub", auth(t)?)?.conflicts[0].detail_json)?
+            assert detail.base_text == "a\nb\nc\n"
+            assert detail.theirs_text == s.text
+            assert detail.merged_text.contains("<<<<<<< ours\nz")
+            assert detail.merged_text.contains("||||||| base\na")
+            assert detail.merged_text.contains("=======\nx")
+            assert detail.merged_text.contains(">>>>>>> theirs")
+            assert detail.merged_text.ends_with("b\ny\n")
             let id = field(decode<std.json.Value>(c.text())?, "conflict_id")
             assert SyncBackend.send(request("POST", "/conflicts/$id/resolve", t, body: "{\"choice\":\"ours\"}"))?.status == 200
             assert head_rev("doc", "agents-base")? == 4
@@ -88,6 +100,7 @@ test "expiry, denial, role boundaries and stale toggles" {
         let expired = SyncBackend.send(request("POST", "/pair/start"))?
         let _ = sql"UPDATE pair_requests SET expires_at=0".exec()?
         assert SyncBackend.send(request("POST", "/pair/poll", "", body: expired.text()))?.status == 401
+        assert snapshot("/hub", auth(a.token)?)?.pending_pairs.len() == 0
         let invite = request("POST", "/invites", a.token, body: "{\"ttl\":300}", key: "once")
         let old = SyncBackend.send(invite)?
         assert SyncBackend.send(invite)?.text() == old.text()
@@ -134,6 +147,10 @@ test "custom skill merge, conflict abandonment and bundle integrity" {
             assert files[0].hash == sha("x\nb\ny\n")
             let r = skill_edit(t, 1, "other\nb\nc\n")?
             assert r.status == 409
+            let detail = decode<SkillConflict>(snapshot("/hub", auth(t)?)?.conflicts[0].detail_json)?
+            assert detail.base_manifest[0].hash == sha("a\nb\nc\n")
+            assert detail.theirs_manifest[0].hash == files[0].hash
+            assert detail.conflicting_paths.len() == 1 && detail.conflicting_paths[0] == "SKILL.md"
             let cid = field(decode<std.json.Value>(r.text())?, "conflict_id")
             assert SyncBackend.send(request("POST", "/conflicts/$cid/abandon", t))?.status == 200
             assert sql"SELECT status FROM conflicts".scalar<str>()? == "abandoned"
@@ -143,5 +160,18 @@ test "custom skill merge, conflict abandonment and bundle integrity" {
             let unsafe = Entry { path: "../outside", hash: sha("a") }
             assert (try manifest([files[0].clone(), unsafe])) is .Err(_)
         }
+    }
+}
+
+test "snapshot refreshes machine activity and older change requests keep its cursor" {
+    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+        let a = first()?
+        let _ = sql"UPDATE machines SET last_seen_at=0,last_seq=0".exec()?
+        let s = decode<Snapshot>(SyncBackend.send(request("GET", "/snapshot", a.token))?.text())?
+        let active = auth(a.token)?
+        assert active.last_seen_at > 0 && active.last_seq == s.seq && s.seq > 0
+        let _ = sql"UPDATE machines SET last_seq=600".exec()?
+        let _ = SyncBackend.send(request("GET", "/sync/changes?since=0", a.token))?
+        assert auth(a.token)?.last_seq == 600
     }
 }

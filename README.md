@@ -53,6 +53,9 @@ transfuse status --json
 transfuse sync --watch
 ```
 
+The invite TTL accepts seconds or a suffix such as `30s`, `10m` or `1h`.
+The maximum is 24 hours.
+
 Without `--code`, login displays a device code for five minutes. On a full
 machine, run `transfuse machines approve CODE --role node` or
 `transfuse machines deny CODE`. Approval defaults to node access.
@@ -63,7 +66,10 @@ use the machine ID. The client stores credentials in
 Run `transfuse sync` for one pass. Add `--watch` to keep listening. The client
 uses SSE, then long polling, then timed retries. Offline publishes, shared
 edits and toggles stay in the local SQLite outbox until sync sends them.
-The status command shows the number of pending requests.
+Only the latest offline base edit and the latest toggle for each skill are sent.
+The status command counts all unsent requests. Use `transfuse outbox list` to
+inspect their contents and errors. Sync skips requests the hub permanently
+rejected. Use `transfuse outbox clear` to delete only those failed requests.
 
 ### Publish a skill
 
@@ -86,7 +92,7 @@ or a changed skill, move it to a safe location before retrying sync.
 ```sh
 transfuse agents edit-base
 transfuse agents edit-local
-transfuse agents show --effective
+transfuse agents show --effective --agent cursor
 transfuse agents drift
 transfuse agents drift codex --import
 transfuse agents drift claude --regenerate
@@ -94,7 +100,10 @@ transfuse conflicts
 transfuse resolve ID --edit
 ```
 
-Set `EDITOR` to an executable. Only full machines can change the shared base.
+Set `EDITOR` to an executable with optional arguments, such as `code --wait`.
+Use `transfuse edit-local` as a shortcut for `transfuse agents edit-local`.
+Only full machines can change the shared base.
+Use `--effective --agent ID` to see the compiled file with its managed header.
 `agents show --base` and `--local` display each input separately. The local
 append stays in `~/.config/transfuse/AGENTS.local.md`. A changed instruction
 file pauses that target. Inspect its backup before choosing `--import` to
@@ -103,8 +112,10 @@ Import cannot remove lines from the shared base.
 
 For a shared conflict, `--ours` selects the incoming edit, `--theirs` keeps
 the hub head and `--abandon` closes the conflict without publishing.
-`--edit` opens the incoming text or the skill manifest. A manifest is a JSON
-array of paths and SHA-256 hashes of uploaded blobs.
+For documents, `--edit` opens the merge with sections for your edit, the
+common base and the hub version. Remove all conflict markers before you save.
+For skills, `--edit` opens the incoming manifest, a JSON array of paths and
+SHA-256 hashes of uploaded blobs.
 
 ### Verify
 
@@ -116,6 +127,6 @@ docker compose config -q
 python3 tests/e2e.py /path/to/transfuse
 ```
 
-The last test uses a local executable, three temporary homes and a temporary
-loopback listener. It checks login, approval, publish, per-machine state,
-long polling, SSE, a shared edit and revocation.
+The last test uses a local executable, temporary homes and loopback listeners.
+It checks pairing, machine status, skill publication, offline edits, conflict
+resolution, long polling, SSE and revocation.

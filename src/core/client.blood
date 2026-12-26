@@ -14,34 +14,59 @@ fn api(c: Client, method: str, path: str, data: str = "{}") -> Reply needs { Syn
     checked(SyncBackend.send(request(method, path, c.session.auth.token, body: data.clone()))?)?
 }
 
-@derive(sql.Row)
-struct Pending { position: i64, idem: str, method: str, path: str, body: str }
+@derive(sql.Row, std.Json)
+struct Pending { position: i64, idem: str, method: str, path: str, body: str, error: str }
 
-fn queue(method: str, path: str, body: str)
+fn queue(method: str, path: str, body: str, replace: bool = false)
 needs { sql.Db, std.sys.Random }
 fails { sql.Error, std.os.Errno } {
-    let _ = sql"INSERT INTO outbox(idem,method,path,body) VALUES(${secret()?},$method,$path,$body)".exec()?
+    let key = secret()?
+    if replace && sql"UPDATE outbox SET idem=$key,body=$body WHERE method=$method AND path=$path AND error=''".exec()? > 0 { return }
+    let _ = sql"INSERT INTO outbox(idem,method,path,body) VALUES($key,$method,$path,$body)".exec()?
+}
+
+fn queue_base(rev: i64, text: str)
+needs { sql.Db, std.sys.Random }
+fails { sql.Error, std.os.Errno, Problem } {
+    let path = "/docs/agents-base/revs"
+    sql.tx_write(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            let base = rev
+            if sql"SELECT body FROM outbox WHERE path=$path AND error=''".scalar_opt<str>()? is .Some(body) {
+                base = number(decode<std.json.Value>(body)?, "base_rev")
+            }
+            queue("POST", path, "{\"base_rev\":$base,\"text\":${std.json.encode(text)}}", true)?
+        }
+    })?
 }
 
 fn flush(c: Client)
 needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Stdio }
 fails { sql.Error, std.sys.IoError, Problem } {
-    for row in sql"SELECT * FROM outbox ORDER BY position".query_as<Pending>()? {
+    let failure: Option<Problem> = .None
+    for row in sql"SELECT * FROM outbox WHERE error='' ORDER BY position".query_as<Pending>()? {
         let r = request(row.method, row.path, c.session.auth.token, body: row.body.clone(), key: row.idem.clone())
         if row.path.starts_with("/blobs/") { r.body = blob(c.root, row.body)? }
         let result = SyncBackend.send(r)?
         if result.status == 409 && result.text().contains("conflict_id") {
             std.sys.Stdio.eprintln("Conflict ${result.text()}")
         } else if result.status >= 400 {
-            let _ = sql"UPDATE outbox SET error=${result.text()} WHERE position=${row.position}".exec()?
-            fail Problem { status: result.status, message: result.text() }
+            let status = result.status
+            if status >= 500 || status == 408 || status == 429 {
+                fail Problem { status, message: result.text() }
+            }
+            let error = "$status ${result.text()}"
+            let _ = sql"UPDATE outbox SET error=$error WHERE idem=${row.idem}".exec()?
+            failure = .Some(Problem { status, message: "Request failed. Run transfuse outbox list to inspect it." })
+            continue
         }
-        let _ = sql"DELETE FROM outbox WHERE position=${row.position}".exec()?
+        let _ = sql"DELETE FROM outbox WHERE idem=${row.idem}".exec()?
     }
+    if failure is .Some(problem) { fail problem }
 }
 
 fn base_text() -> str needs { sql.Db } fails { sql.Error } {
-    if sql"SELECT body FROM outbox WHERE path='/docs/agents-base/revs' ORDER BY position DESC LIMIT 1".scalar_opt<str>()? is .Some(pending) {
+    if sql"SELECT body FROM outbox WHERE path='/docs/agents-base/revs' AND error='' ORDER BY position DESC LIMIT 1".scalar_opt<str>()? is .Some(pending) {
         if (try std.json.Value.parse(pending)) is .Ok(j) { return field(j, "text") }
     }
     sql"SELECT body FROM docs ORDER BY rev DESC LIMIT 1".scalar_opt<str>()? ?? ""
@@ -64,7 +89,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             let n = std.num.max(std.sys.Clock.wall().ns/1000000, last + 1)
             let _ = sql"UPDATE account SET client_seq=$n".exec()?
             let _ = sql"INSERT OR REPLACE INTO toggles VALUES($id,$enabled,$n)".exec()?
-            queue("PUT", "/machines/$mid/skills/$id", "{\"enabled\":$enabled,\"client_seq\":$n}")?
+            queue("PUT", "/machines/$mid/skills/$id", "{\"enabled\":$enabled,\"client_seq\":$n}", true)?
         }
     })?
     materialize(c.home, c.root, c.agents, skill, enabled)?
@@ -86,6 +111,7 @@ needs { sql.Db, SyncBackend, std.sys.Fs }
 fails { sql.Error, std.sys.IoError, Problem } {
     for skill in s.skills {
         if !safe_name(skill.slug) || skill.skill_id != skill.slug { fail bad("Invalid skill") }
+        if skill.rev == 0 { continue }
         let files = decode<Vec<Entry>>(skill.manifest)?
         let _ = manifest(files)?
         for f in files {
@@ -100,8 +126,10 @@ fails { sql.Error, std.sys.IoError, Problem } {
         let _ = tx.exec(sql"DELETE FROM catalog")?
         let _ = tx.exec(sql"DELETE FROM toggles")?
         for skill in s.skills {
-            let _ = tx.exec(sql"INSERT OR IGNORE INTO cached_revs VALUES(${skill.skill_id},${skill.rev},${skill.manifest})")?
-            let _ = tx.exec(sql"INSERT INTO catalog VALUES(${skill.skill_id},${skill.slug},${skill.kind},${skill.rev},${skill.manifest})")?
+            if skill.rev > 0 {
+                let _ = tx.exec(sql"INSERT OR IGNORE INTO cached_revs VALUES(${skill.skill_id},${skill.rev},${skill.manifest})")?
+            }
+            let _ = tx.exec(sql"INSERT INTO catalog VALUES(${skill.skill_id},${skill.slug},${skill.kind},${skill.rev},${skill.manifest},${skill.title})")?
         }
         for t in s.toggles {
             let _ = tx.exec(sql"INSERT INTO toggles VALUES(${t.skill_id},${t.enabled},${t.client_seq})")?
@@ -134,40 +162,13 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if !safe_name(name) || name != std.text.lower(name) { fail bad("Invalid skill slug") }
     let text = pack(c.root, dir)?
     let files = decode<Vec<Entry>>(text)?
-    let base = sql"SELECT rev FROM catalog WHERE slug=$name".scalar_opt<i64>()? ?? 0
+    let known = sql"SELECT rev FROM catalog WHERE slug=$name".scalar_opt<i64>()?
+    let base = known ?? 0
     sql.tx_write(|mut tx: sql.Tx| {
         provide { sql.InTx(tx.id()) } {
             for f in files { queue("PUT", "/blobs/${f.hash}", f.hash)? }
-            let path = if base == 0 { "/skills" } else { "/skills/$name/revs" }
+            let path = if known is .None { "/skills" } else { "/skills/$name/revs" }
             queue("POST", path, "{\"slug\":\"$name\",\"manifest\":$text,\"base_rev\":$base}")?
         }
     })?
-}
-
-fn watch(c: Client)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio }
-fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
-    while true {
-        let since = sql"SELECT last_seq FROM account".scalar<i64>()?
-        let event = try { api(c, "GET", "/events?since=$since")? } catch {
-            Problem { status: 401, .. } => fail unauthorized(),
-            Problem { .. } => {
-                let result = try { api(c, "GET", "/sync/changes?since=$since&wait=25")? } catch {
-                    Problem { status: 401, .. } => fail unauthorized(),
-                    Problem { .. } => {
-                        std.sys.Clock.sleep(std.time.seconds(15))
-                        reply(200, "{}")
-                    },
-                }
-                result
-            },
-        }
-        if event.text() != "[]" {
-            std.sys.Stdio.eprintln(event.text())
-            try { sync(c)? } catch {
-                Problem { status: 503, .. } => std.sys.Clock.sleep(std.time.seconds(5)),
-                _ => ?,
-            }
-        }
-    }
 }

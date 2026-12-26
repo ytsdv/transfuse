@@ -1,13 +1,13 @@
 namespace transfuse
 
 @derive(sql.Row, std.Json)
-struct Skill { skill_id: str, slug: str, kind: str, rev: i64, manifest: str }
+struct Skill { skill_id: str, slug: str, kind: str, rev: i64, manifest: str, title: str }
 
 @derive(sql.Row, std.Json)
 struct Toggle { skill_id: str, enabled: i64, client_seq: i64 }
 
 @derive(std.Json)
-struct Snapshot { seq: i64, rev: i64, text: str, skills: Vec<Skill>, toggles: Vec<Toggle>, conflicts: Vec<Conflict> }
+struct Snapshot { seq: i64, rev: i64, text: str, skills: Vec<Skill>, toggles: Vec<Toggle>, conflicts: Vec<Conflict>, pending_pairs: Vec<PendingPair> }
 
 @derive(sql.Row, std.Json)
 struct Change { seq: i64, entity_kind: str, entity_id: str, op: str, machine_id: str }
@@ -23,13 +23,17 @@ fn changes(m: Machine, since: i64) -> Vec<Change> needs { sql.Db } fails { sql.E
 fn snapshot(root: str, m: Machine) -> Snapshot
 needs { sql.Db, std.sys.Fs, std.sys.Clock }
 fails { sql.Error, std.sys.IoError, Problem } {
-    let skills = sql"SELECT s.skill_id,slug,kind,r.rev,manifest_json AS manifest FROM skills s JOIN skill_heads h ON h.skill_id=s.skill_id JOIN skill_revs r ON r.skill_id=s.skill_id AND r.rev=h.head_rev JOIN bundles b ON b.hash=r.bundle_hash ORDER BY slug".query_as<Skill>()?
+    let skills = sql"SELECT s.skill_id,slug,kind,COALESCE(s.title,slug) AS title,COALESCE(r.rev,0) AS rev,COALESCE(b.manifest_json,'[]') AS manifest FROM skills s LEFT JOIN skill_heads h ON h.skill_id=s.skill_id LEFT JOIN skill_revs r ON r.skill_id=s.skill_id AND r.rev=h.head_rev LEFT JOIN bundles b ON b.hash=r.bundle_hash ORDER BY slug".query_as<Skill>()?
     let toggles = sql"SELECT * FROM machine_skill_state WHERE machine_id=${m.machine_id}".query_as<Toggle>()?
     let conflicts: Vec<Conflict> = []
-    if m.role == "full" { conflicts = sql"SELECT * FROM conflicts WHERE status='open'".query_as<Conflict>()? }
+    let pending_pairs: Vec<PendingPair> = []
+    if m.role == "full" {
+        conflicts = sql"SELECT * FROM conflicts WHERE status='open'".query_as<Conflict>()?
+        pending_pairs = sql"SELECT * FROM pair_requests WHERE status='pending' AND expires_at>${now()} AND code!='' ORDER BY created_at".query_as<PendingPair>()?
+    }
     let rev = head_rev("doc", "agents-base")?
     let text = if rev == 0 { "" } else { std.bytes.to_str(blob(root, revision(root, "doc", "agents-base", rev)?)?) ?? "" }
-    Snapshot { seq: latest()?, rev, text, skills, toggles, conflicts }
+    Snapshot { seq: latest()?, rev, text, skills, toggles, conflicts, pending_pairs }
 }
 
 fn param(path: str, key: str) -> i64 {
@@ -104,7 +108,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         return reply(200, "{\"skill_id\":\"$slug\"}")
     }
     if p.len() != 4 { fail bad("Unknown operation") }
-    if p[1] == "pair" && (action == "approve" || action == "deny") { return decide(id, action == "approve", field(j, "role", "node"))? }
+    if p[1] == "pair" && (action == "approve" || action == "deny") { return decide(actor, id, action == "approve", field(j, "role", "node"))? }
     if p[1] == "machines" && action == "revoke" {
         let target = sql"SELECT machine_id FROM machines WHERE machine_id=$id AND revoked_at IS NULL".scalar<str>()?
         let _ = sql"UPDATE machines SET revoked_at=${now()} WHERE machine_id=$target".exec()?
@@ -118,6 +122,33 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     }
     if p[1] == "conflicts" && (action == "resolve" || action == "abandon") { return settle(root, m, id, action, j)? }
     fail bad("Unknown operation")
+}
+
+fn read_request(root: str, m: Machine, r: Call) -> (Reply, i64)
+needs { sql.Db, std.sys.Fs, std.sys.Clock }
+fails { sql.Error, std.sys.IoError, Problem } {
+    let path = r.path.split("?")[0].clone()
+    if path.starts_with("/blobs/") {
+        return (Reply { status: 200, body: blob(root, path.strip_prefix("/blobs/") ?? "")? }, 0)
+    }
+    if path == "/snapshot" {
+        let s = snapshot(root, m)?
+        return (json(s), s.seq)
+    }
+    if path == "/sync/changes" || path == "/events" {
+        let since = param(r.path, "since")
+        let wait = param(r.path, "wait")
+        if since < 0 || wait < 0 || wait > 25 { fail bad("Invalid cursor or wait") }
+        if path == "/events" { return (reply(200, ""), 0) }
+        let events = changes(m, since)?
+        let seq = if events.len() == 0 { std.num.min(since, latest()?) } else { events[events.len()-1].seq }
+        return (json(events), seq)
+    }
+    if path == "/machines" {
+        if m.role != "full" { fail forbidden() }
+        return (json(sql"SELECT machine_id,display_name,os,arch,role,created_at,COALESCE(last_seen_at,created_at) AS last_seen_at,COALESCE(last_seq,0) AS last_seq FROM machines WHERE revoked_at IS NULL".query_as<MachineInfo>()?), 0)
+    }
+    fail Problem { status: 404, message: "Unknown route" }
 }
 
 fn dispatch(root: str, r: Call) -> Reply
@@ -141,23 +172,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         return result
     }
     let m = auth(r.token)?
-    if r.method == "GET" && path.starts_with("/blobs/") {
-        return Reply { status: 200, body: blob(root, path.strip_prefix("/blobs/") ?? "")? }
-    }
-    if r.method == "GET" {
-        if path == "/snapshot" { return json(snapshot(root, m)?) }
-        if path == "/sync/changes" || path == "/events" {
-            let since = param(r.path, "since")
-            let wait = param(r.path, "wait")
-            if since < 0 || wait < 0 || wait > 25 { fail bad("Invalid cursor or wait") }
-            return json(changes(m, since)?)
-        }
-        if path == "/machines" {
-            if m.role != "full" { fail forbidden() }
-            return json(sql"SELECT machine_id,display_name,role FROM machines WHERE revoked_at IS NULL".query_as<Machine>()?)
-        }
-        fail Problem { status: 404, message: "Unknown route" }
-    }
+    seen(m)?
     let key = "${m.machine_id}:${r.key}"
     let digest = sha("${r.method}:${r.path}:${sha(r.body)}")
     if r.key != "" {
@@ -187,6 +202,20 @@ struct Cached { digest: str, result: Reply }
 
 fn handle(root: str, r: Call) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
+        if r.method == "GET" {
+            let (m, result, seq) = sql.tx(|mut tx: sql.Tx| -> (Machine, Reply, i64) {
+                provide { sql.InTx(tx.id()) } {
+                    let machine = auth(r.token)?
+                    let (res, cursor) = read_request(root, machine, r)?
+                    (machine, res, cursor)
+                }
+            })?
+            try { seen(m, seq)? } catch {
+                sql.Error.Busy | sql.Error.Timeout => return result,
+                _ => ?,
+            }
+            return result
+        }
         sql.tx_write(|mut tx: sql.Tx| -> Reply {
             provide { sql.InTx(tx.id()) } { dispatch(root, r)? }
         })?

@@ -17,6 +17,7 @@ fails { std.sys.IoError, std.os.Errno } {
     let path = "$root/credentials"
     let tmp = "$path.${secret()?}"
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384)?
+    errdefer { let _ = try std.sys.Fs.remove(tmp) }
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, std.json.encode(s))?
     std.sys.Fs.sync(fd, .Stable)?
@@ -69,7 +70,7 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
     let cmd = arg(args, 0)
     if cmd == "serve" { serve(args)?; return }
     if cmd == "" || cmd == "--help" || cmd == "help" {
-        print_line("transfuse serve | login | status | list | publish | import | enable | disable | agents | sync [--watch] | conflicts | resolve | machines")?
+        print_line("transfuse serve | login | status | list | publish | import | enable | disable | agents | edit-local | outbox [list|clear] | sync [--watch] | conflicts | resolve | machines")?
         return
     }
     let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
@@ -82,7 +83,7 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
         let raw = arg(args, 1)
         let url = raw.strip_suffix("/") ?? raw.clone()
         let parsed = try { http.parse_url(url)? } catch { _ => fail bad("Invalid hub URL") }
-        if url.contains("@") || (parsed.scheme is .Http && parsed.host != "127.0.0.1" && parsed.host != "localhost") {
+        if url.contains("@") || (parsed.scheme is .Http && !allow_http(url)) {
             fail bad("Use HTTPS or a loopback URL")
         }
         if std.sys.Fs.exists("$root/client.db")? {

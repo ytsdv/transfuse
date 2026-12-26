@@ -1,6 +1,11 @@
 namespace transfuse
 
-fn transfer(url: str, call: Call) -> Reply
+fn allow_http(url: str) -> bool {
+    let .Ok(parsed) = (try http.parse_url(url)) else { return false }
+    parsed.scheme is .Http && (parsed.host == "127.0.0.1" || parsed.host == "localhost") && !url.contains("@")
+}
+
+fn open_stream(url: str, call: Call, events: bool = false) -> http.HttpStream
 needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
 fails { http.ClientError, http.InvalidHeader, Problem } {
     let method: http.Method = match call.method { "GET" => .Get, "POST" => .Post, "PUT" => .Put, _ => fail bad("Invalid method") }
@@ -12,17 +17,38 @@ fails { http.ClientError, http.InvalidHeader, Problem } {
         let ct = if call.path.starts_with("/blobs/") { "application/octet-stream" } else { "application/json" }
         req = req.with_header("Content-Type", ct)?
     }
-    let events = call.path.starts_with("/events?")
-    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(33554432) }
-    let stream = http.HttpStream.open(req, config)?
+    let config = http.StreamConfig { allow_http: allow_http(url), allow_private_ips: true }
+    if events {
+        req.timeout.total_ms = 0
+        req = req.with_header("Accept", "text/event-stream")?
+    } else { config.max_body_bytes = .Some(33554432) }
+    http.HttpStream.open(req, config)?
+}
+
+fn transfer(url: str, call: Call) -> Reply
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { http.ClientError, http.InvalidHeader, Problem } {
+    let stream = open_stream(url, call)?
     defer stream.close()
-    let status = stream.status()
-    if events && status == 200 {
-        let parser = http.SseParser.new()
-        let .Some(event) = stream.next_sse(mut parser)? else { fail bad("Event stream ended") }
-        return reply(200, event.data)
+    Reply { status: stream.status(), body: stream.read_all_bytes()? }
+}
+
+fn watch_stream(c: Client, since: i64) -> bool
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let connection: Option<http.HttpStream> = try open_stream(c.session.url, request("GET", "/events?since=$since", c.session.auth.token), true)
+    let .Some(stream) = move connection else { return false }
+    defer stream.close()
+    if stream.status() == 401 { fail unauthorized() }
+    if stream.status() != 200 || !(stream.header("Content-Type") ?? "").starts_with("text/event-stream") { return false }
+    let parser = http.SseParser.new()
+    let received = false
+    while (stream.next_sse(mut parser) ?? .None) is .Some(event) {
+        received = true
+        std.sys.Stdio.eprintln(event.data)
+        sync(c)?
     }
-    Reply { status, body: stream.read_all_bytes()? }
+    received
 }
 
 layer HubHttp(url: str): SyncBackend needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -31,6 +57,34 @@ layer HubHttp(url: str): SyncBackend needs { http.Tls, http.HostLookup, std.sys.
             http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail Problem { status: 503, message: "Cannot reach hub at $url" },
             Problem { status, message } => fail Problem { status, message },
             _ => fail bad("Invalid header"),
+        }
+    }
+}
+
+fn watch(c: Client)
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    while true {
+        let since = sql"SELECT last_seq FROM account".scalar<i64>()?
+        let received = try { watch_stream(c, since)? } catch {
+            Problem { status: 503, .. } => false,
+            _ => ?,
+        }
+        if received { continue }
+        let cursor = sql"SELECT last_seq FROM account".scalar<i64>()?
+        let event = try { api(c, "GET", "/sync/changes?since=$cursor&wait=25")? } catch {
+            Problem { status: 401, .. } => fail unauthorized(),
+            Problem { .. } => {
+                std.sys.Clock.sleep(std.time.seconds(15))
+                reply(200, "{}")
+            },
+        }
+        if event.text() != "[]" {
+            std.sys.Stdio.eprintln(event.text())
+            try { sync(c)? } catch {
+                Problem { status: 503, .. } => std.sys.Clock.sleep(std.time.seconds(5)),
+                _ => ?,
+            }
         }
     }
 }

@@ -44,7 +44,7 @@ fn materialize(home: str, root: str, specs: Vec<AgentSpec>, skill: Skill, enable
 needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let name = skill.slug
     if !safe_name(name) { fail bad("Invalid skill name") }
-    if skill.kind == "claude_plugin" { return }
+    if skill.rev == 0 || skill.kind == "claude_plugin" { return }
     let canonical = "$home/.agents/skills/$name"
     if enabled { place(root, canonical, skill, "", true)? }
     for a in specs {

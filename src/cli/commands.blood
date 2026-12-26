@@ -6,7 +6,11 @@ fails { std.sys.IoError, std.os.Errno, Problem } {
     let path = "$root/edit-${secret()?}.md"
     write_file(path, initial)?
     defer std.sys.Fs.remove(path)?
-    let cmd = std.sys.command(std.sys.Env.var("EDITOR") ?? "vi")
+    let editor = (std.sys.Env.var("EDITOR") ?? "vi").trim()
+    if editor == "" { fail bad("Set EDITOR to an executable") }
+    let words = editor.replace("\t", " ").split(" ")
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { if words[i] != "" { std.sys.arg(mut cmd, words[i]) } }
     std.sys.arg(mut cmd, path)
     cmd.stdout = .Inherit
     cmd.stderr = .Inherit
@@ -35,6 +39,17 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let local = read_text(path)?
     match arg(args, 1) {
         "show" => {
+            if args.contains("--agent") {
+                if !args.contains("--effective") { fail bad("Use --agent with --effective") }
+                let id = flag(args, "--agent")
+                for agent in registry(c.home, "", "") {
+                    if agent.id == id {
+                        std.sys.Stdio.write_out(compile_instructions(agent, base, local))?
+                        return
+                    }
+                }
+                fail bad("Unknown agent")
+            }
             let text = if args.contains("--base") { base } else if args.contains("--local") { local } else { "$base\n$local" }
             std.sys.Stdio.write_out(text)?
         },
@@ -47,7 +62,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             let rev = sql"SELECT max(rev) FROM docs".scalar_opt<i64>()? ?? 0
             let text = edit(c.root, base)?
             if text != base {
-                queue("POST", "/docs/agents-base/revs", "{\"base_rev\":$rev,\"text\":${std.json.encode(text)}}")?
+                queue_base(rev, text)?
                 send_pending(c)?
             }
         },
@@ -72,6 +87,14 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     }
 }
 
+fn ttl_seconds(ttl: str) -> i64 fails { Problem } {
+    let scale = if ttl.ends_with("h") { 3600 } else if ttl.ends_with("m") { 60 } else { 1 }
+    let value = if scale > 1 || ttl.ends_with("s") { ttl[0..ttl.len()-1].clone() } else { ttl.clone() }
+    let n = std.num.parse_i64(value) ?? 0
+    if n < 1 || n > 86400 / scale { fail bad("Use a TTL from 1s to 24h") }
+    n * scale
+}
+
 fn machines(c: Client, args: Vec<str>)
 needs { SyncBackend, std.sys.Stdio }
 fails { std.sys.IoError, Problem } {
@@ -81,14 +104,12 @@ fails { std.sys.IoError, Problem } {
     let result = match arg(args, 1) {
         "list" => api(c, "GET", "/machines")?,
         "invite" => {
-            let ttl = flag(args, "--ttl", "10m")
-            let n = if ttl.ends_with("m") { (std.num.parse_i64(ttl.strip_suffix("m") ?? "") ?? 0) } else { 0 }
-            let seconds = if n > 0 && n <= 1440 { n*60 } else { std.num.parse_i64(ttl) ?? 0 }
+            let seconds = ttl_seconds(flag(args, "--ttl", "10m"))?
             api(c, "POST", "/invites", "{\"role\":\"$role\",\"ttl\":$seconds}")?
         },
         "approve" | "deny" => api(c, "POST", "/pair/$id/${args[1]}", "{\"role\":\"$role\"}")?,
         "revoke" => {
-            let active = decode<Vec<Machine>>(api(c, "GET", "/machines")?.text())?
+            let active = decode<Vec<MachineInfo>>(api(c, "GET", "/machines")?.text())?
             let target = ""
             for m in active {
                 if m.machine_id == id { target = id.clone(); break }
@@ -108,8 +129,28 @@ fails { std.sys.IoError, Problem } {
 @derive(std.Json)
 struct Listing { name: str, enabled: bool, rev: i64 }
 
+fn edit_conflict(c: Client, id: str) -> str
+needs { SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process }
+fails { std.sys.IoError, std.os.Errno, Problem } {
+    let s = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?
+    for conflict in s.conflicts {
+        if conflict.conflict_id != id { continue }
+        let initial = if conflict.entity_kind == "doc" { decode<DocConflict>(conflict.detail_json)?.merged_text }
+                      else { decode<str>(conflict.incoming_json)? }
+        let content = edit(c.root, initial)?
+        for raw in content.lines() {
+            let line = raw.trim()
+            if line.starts_with("<<<<<<<") || line.starts_with("|||||||") || line.starts_with("=======") || line.starts_with(">>>>>>>") {
+                fail bad("Remove all conflict markers before you submit the edit")
+            }
+        }
+        return content
+    }
+    fail bad("No open conflict with ID $id")
+}
+
 fn commands(c: Client, args: Vec<str>)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let cmd = arg(args, 0)
     let id = arg(args, 1)
@@ -147,18 +188,24 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             send_pending(c)?
         },
         "agents" => agents_command(c, args)?,
+        "edit-local" => agents_command(c, ["agents", "edit-local"])?,
+        "outbox" => match id {
+            "" | "list" => print_line(std.json.encode_pretty(sql"SELECT * FROM outbox ORDER BY position".query_as<Pending>()?))?,
+            "clear" => {
+                let count = sql"DELETE FROM outbox WHERE error!=''".exec()?
+                print_line("Removed $count failed requests")?
+            },
+            _ => fail bad("Use outbox list or clear"),
+        },
         "machines" => machines(c, args)?,
         "conflicts" => print_line(std.json.encode_pretty(decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?.conflicts))?,
         "resolve" => {
             let choice = arg(args, 2).strip_prefix("--") ?? ""
-            let action = if choice == "abandon" { "abandon" } else { "resolve" }
-            let content = ""
-            if choice == "edit" {
-                let s = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?
-                for conflict in s.conflicts {
-                    if conflict.conflict_id == id { content = edit(c.root, decode<str>(conflict.incoming_json)?)? }
-                }
+            if args.len() != 3 || id == "" || !(choice == "ours" || choice == "theirs" || choice == "edit" || choice == "abandon") {
+                fail bad("Use resolve ID with --ours, --theirs, --edit or --abandon")
             }
+            let action = if choice == "abandon" { "abandon" } else { "resolve" }
+            let content = if choice == "edit" { edit_conflict(c, id)? } else { "" }
             let _ = api(c, "POST", "/conflicts/$id/$action", "{\"choice\":${std.json.encode(choice)},\"content\":${std.json.encode(content)}}")?
             sync(c)?
         },

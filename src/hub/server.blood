@@ -8,6 +8,13 @@ struct Subscription {
 fn wire_call(req: http.Request) -> Call {
     let path = (std.bytes.to_str(req.path()) ?? "").strip_prefix("/api/v1") ?? ""
     let query = std.bytes.to_str(req.query()) ?? ""
+    if path == "/events" && !"&$query".contains("&since=") {
+        if req.header("Last-Event-ID") is .Some(id) {
+            let since = std.num.parse_i64(id) ?? -1
+            if query != "" { query.push("&") }
+            query.push("since=$since")
+        }
+    }
     if query != "" { path.push("?$query") }
     let method = match req.method() { .Get => "GET", .Post => "POST", .Put => "PUT", _ => "" }
     let body = std.bytes.Bytes.new()
@@ -107,6 +114,7 @@ needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sy
     let events = changes(machine, sub.since)?
     if sub.deadline > 0 {
         if events.len() > 0 || ms >= sub.deadline {
+            seen(machine, if events.len() > 0 { events[events.len()-1].seq } else { 0 })?
             finish_poll(mut reactor, sockets, mut sub, ms, json(events))
         }
     } else {
@@ -114,6 +122,7 @@ needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sy
             let _ = reactor.push_sse_sockets(sockets, sub.id, event.entity_kind, "${event.seq}", std.json.encode(event), ms)
             sub.since = event.seq
         }
+        if events.len() > 0 || now() - machine.last_seen_at >= 15 { seen(machine)? }
     }
     true
 }

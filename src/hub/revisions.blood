@@ -34,7 +34,32 @@ fn lookup(files: Vec<Entry>, path: str) -> str {
     ""
 }
 
-fn merge_bundle(root: str, v: Versions) -> Option<str>
+@derive(std.Json)
+struct DocConflict { base_text: str, theirs_text: str, merged_text: str }
+
+@derive(std.Json)
+struct SkillConflict { base_manifest: Vec<Entry>, theirs_manifest: Vec<Entry>, conflicting_paths: Vec<str> }
+
+enum Merge { Clean { value: str }, Conflict { detail: str } }
+
+fn merge_doc(root: str, v: Versions) -> Merge
+needs { sql.Db, std.sys.Fs, std.sys.Clock }
+fails { sql.Error, std.sys.IoError, Problem } {
+    let base = blob(root, v.base)?
+    let theirs = blob(root, v.theirs)?
+    let merged = diff.merge_lines_3way(base, blob(root, v.ours)?, theirs,
+        .{ style: .Diff3, ours_label: "ours", base_label: "base", theirs_label: "theirs" })
+    if merged.conflicts > 0 {
+        let detail = DocConflict { base_text: std.bytes.to_str(base) ?? "", theirs_text: std.bytes.to_str(theirs) ?? "",
+            merged_text: std.bytes.to_str(merged.bytes) ?? "" }
+        return .Conflict { detail: std.json.encode(detail) }
+    }
+    let hash = sha(merged.bytes)
+    save_blob(root, hash, merged.bytes)?
+    .Clean { value: hash }
+}
+
+fn merge_bundle(root: str, v: Versions) -> Merge
 needs { sql.Db, std.sys.Fs, std.sys.Clock }
 fails { sql.Error, std.sys.IoError, Problem } {
     let base = v.base
@@ -47,11 +72,31 @@ fails { sql.Error, std.sys.IoError, Problem } {
     let paths: Vec<str> = []
     for f in b { paths.push(f.path.clone()) }
     for f in c { if !paths.contains(f.path) { paths.push(f.path.clone()) } }
+    let conflicts: Vec<str> = []
     for p in paths {
-        let .Some(hash) = merge_file(root, Versions { base: lookup(a, p), ours: lookup(b, p), theirs: lookup(c, p) })? else { return .None }
+        let .Some(hash) = merge_file(root, Versions { base: lookup(a, p), ours: lookup(b, p), theirs: lookup(c, p) })? else {
+            conflicts.push(p.clone())
+            continue
+        }
         if hash != "" { files.push(Entry { path: p.clone(), hash }) }
     }
-    try { .Some(manifest(files)?) } catch { Problem { .. } => .None }
+    if conflicts.len() == 0 {
+        if (try manifest(files)) is .Ok(text) { return .Clean { value: text } }
+        // Separate edits can create a case or file/directory collision.
+        for f in files {
+            let name = std.text.lower(f.path)
+            for other in files {
+                if f.path == other.path { continue }
+                let path = std.text.lower(other.path)
+                if name == path || name.starts_with("$path/") || path.starts_with("$name/") {
+                    conflicts.push(f.path.clone())
+                    break
+                }
+            }
+        }
+    }
+    let detail = SkillConflict { base_manifest: a, theirs_manifest: c, conflicting_paths: conflicts }
+    .Conflict { detail: std.json.encode(detail) }
 }
 
 @derive(sql.Row, std.Json)
@@ -100,18 +145,19 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if base < head {
         let ancestor = revision(root, kind, id, base)?
         let current = revision(root, kind, id, head)?
-        let versions = Versions { base: ancestor, ours: content, theirs: current.clone() }
-        let merged = if kind == "doc" { merge_file(root, versions)? }
+        let versions = Versions { base: ancestor, ours: content, theirs: current }
+        let merged = if kind == "doc" { merge_doc(root, versions)? }
                      else { merge_bundle(root, versions)? }
-        let .Some(result) = merged else {
-            let cid = secret()?
-            let seq = change(Event { kind: "conflict", id: cid.clone(), op: "open", actor: actor.clone() })?
-            let detail = std.json.encode(current)
-            let data = std.json.encode(incoming)
-            let _ = sql"INSERT INTO conflicts(conflict_id,entity_kind,entity_id,base_rev,head_rev_at_detect,incoming_json,detail_json,author_machine,status,created_seq) VALUES($cid,$kind,$id,$base,$head,$data,$detail,$actor,'open',$seq)".exec()?
-            return reply(409, "{\"conflict_id\":\"$cid\"}")
+        content = match merged {
+            .Clean { value } => value,
+            .Conflict { detail } => {
+                let cid = secret()?
+                let seq = change(Event { kind: "conflict", id: cid.clone(), op: "open", actor: actor.clone() })?
+                let data = std.json.encode(incoming)
+                let _ = sql"INSERT INTO conflicts(conflict_id,entity_kind,entity_id,base_rev,head_rev_at_detect,incoming_json,detail_json,author_machine,status,created_seq) VALUES($cid,$kind,$id,$base,$head,$data,$detail,$actor,'open',$seq)".exec()?
+                return reply(409, "{\"conflict_id\":\"$cid\"}")
+            },
         }
-        content = result
         origin = "merge"
         parents = "[$head,$base]"
     }

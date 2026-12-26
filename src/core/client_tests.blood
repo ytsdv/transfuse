@@ -122,3 +122,71 @@ test "manifest order is stable and unsafe paths are rejected" {
         assert (try manifest([a.clone(), entry])) is .Err(_)
     }
 }
+
+test "offline edits retain the original base and replace the request key" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        local_schema()?
+        queue_base(2, "first")?
+        let key = sql"SELECT idem FROM outbox".scalar<str>()?
+        queue_base(3, "second")?
+        let rows = sql"SELECT * FROM outbox".query_as<Pending>()?
+        assert rows.len() == 1 && rows[0].idem != key
+        assert number(decode<std.json.Value>(rows[0].body)?, "base_rev") == 2
+        assert base_text()? == "second"
+    }
+}
+
+test "only local HTTP is allowed and invite durations are bounded" {
+    assert allow_http("http://127.0.0.1:8787")
+    assert allow_http("http://localhost")
+    assert !allow_http("http://localhost.example.org")
+    assert !allow_http("http://127.0.0.1@example.org")
+    assert !allow_http("http://example.org")
+    assert !allow_http("https://example.org")
+    assert ttl_seconds("30s")? == 30
+    assert ttl_seconds("10m")? == 600
+    assert ttl_seconds("1h")? == 3600
+    assert ttl_seconds("86400")? == 86400
+    for invalid in ["", "0s", "25h", "1d", "9223372036854775807h"] {
+        assert (try ttl_seconds(invalid)) is .Err(_)
+    }
+}
+
+test "a failed credential rename leaves no temporary file" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.create_dir("$root/credentials")?
+        let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", role: "node", token: "secret" } }
+        let saved = try { save_session(root, session)?; true } catch {
+            std.sys.IoError { .. } => false,
+            _ => ?,
+        }
+        assert !saved
+        assert std.sys.Fs.list(root)?.len() == 1
+    }
+}
+
+test "a forbidden request stays available for inspection and later edits sync" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let auth = first()?
+        let c = Client { home: "/home", root: "/home/config", session: Session { url: "loop", auth }, agents: [] }
+        provide { std.sys.MemFs(), Loopback("/hub") } {
+            provide { sql.sqlite.Memory } {
+                local_schema()?
+                queue("PUT", "/machines/other/skills/demo", "{}")?
+                queue_base(0, "accepted")?
+                let status = try { flush(c)?; 200 } catch {
+                    Problem { status, .. } => status,
+                    _ => ?,
+                }
+                assert status == 403
+                sync(c)?
+                assert base_text()? == "accepted"
+                let failed = sql"SELECT * FROM outbox".query_as<Pending>()?
+                assert failed.len() == 1 && failed[0].error.starts_with("403")
+            }
+        }
+    }
+}

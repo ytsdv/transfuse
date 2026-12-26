@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS applied (
 );
 CREATE TABLE IF NOT EXISTS installed (path TEXT PRIMARY KEY, hash TEXT, target TEXT);
 "#)?
+    let _ = sql.migrate([sql.Migration { version: 2, name: "catalog title",
+        up: "ALTER TABLE catalog ADD COLUMN title TEXT NOT NULL DEFAULT ''" }])?
 }
 
 @derive(Show)
