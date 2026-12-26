@@ -154,7 +154,7 @@ fn resolver(s: App, mut v: ui.View<Msg>, k: Skin) {
             }
             if file.loaded && r.part < file.parts.len() {
                 let p = file.parts[r.part]
-                let width = (if s.wide { 300.0f32 } else { 246.0f32 }) - if file.path == "" { 0.0 } else { 54.0 }
+                let width = (if s.wide() { 300.0f32 } else { 246.0f32 }) - if file.path == "" { 0.0 } else { 54.0 }
                 pane(mut v,"ours","$name's edit · ours",p,k,"Use $name's edit",width,file.binary)
                 pane(mut v,"base","Before both · r${s.ancestor}",p,k,"",width,file.binary)
                 pane(mut v,"theirs","Hub now · theirs · r${r.head}",p,k,"Keep hub version",width,file.binary)

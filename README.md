@@ -62,12 +62,16 @@ If the daemon is offline, click **Start it**. Check
 
 Enter the hub URL and compare the code on a full machine, or select
 **Use a code** for an invite or bootstrap code. Use ⌘K on macOS or Ctrl+K
-on Linux to search. Use ⌘1 through ⌘4 or Ctrl+1 through Ctrl+4 to switch
-views. The sidebar saves your theme choice on this machine. Set
-`TRANSFUSE_REDUCED_MOTION=1` before launch to reduce motion.
+on Linux to search. Use ⌘1 through ⌘5 or Ctrl+1 through Ctrl+5 to switch
+views. In **Settings**, select the theme, set reduced motion, or save an
+editor command such as `code --wait`. The app stores these preferences in
+`~/.config/transfuse`. The initial motion setting uses
+`TRANSFUSE_REDUCED_MOTION` if set. Use ⌘5 or Ctrl+5 to open **Settings**
+even when the daemon is offline.
 
-In **AGENTS.md**, select **Edit** to open a private draft in `VISUAL`,
-`EDITOR` or the system editor. Save the draft in the editor to refresh the
+In **AGENTS.md**, select **Edit** to open a private draft. If the editor
+command is blank, the app uses `VISUAL`, then `EDITOR`, then the system
+editor. Save the draft in the editor to refresh the
 preview. Select **Save** in transfuse to send it to the daemon. If the
 source changed, compare the versions first. **Edit result** uses the same
 editor for conflict decisions. The app removes draft files on normal exit.

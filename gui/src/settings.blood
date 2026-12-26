@@ -1,0 +1,118 @@
+namespace transfuse.gui
+
+fn credential_mode(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$root/credentials",.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // Only read the storage marker.
+    let prefix = std.sys.Fs.read_exact_at(fd,0,9)?
+    if (std.bytes.to_str(prefix) ?? "") == "keychain:" { "OS Keychain" } else { "File" }
+}
+
+fn load_settings(mut s: App) needs { std.sys.Fs, std.sys.Env } {
+    let root = s.root
+    s.skin = Skin.of(if (std.sys.Fs.read_text("$root/theme") ?? "") == "light" { .Light } else { .Dark })
+    let motion = std.sys.Fs.read_text("$root/reduced-motion") ?? std.sys.Env.var("TRANSFUSE_REDUCED_MOTION") ?? ""
+    s.reduced = motion == "1"
+    s.default_editor = (std.sys.Env.var("VISUAL") ?? "").trim()
+    if s.default_editor == "" { s.default_editor = (std.sys.Env.var("EDITOR") ?? "").trim() }
+    s.editor_command = (std.sys.Fs.read_text("$root/editor") ?? "").trim()
+    s.editor_field.set(s.editor_command)
+}
+
+fn save_appearance(mut s: App, mode: ui.tokens.Theme, reduced: bool) needs { std.sys.Fs } {
+    if !ui.app.theme_eq(mode,s.skin.mode) {
+        let theme = if s.skin.mode is .Light { "light" } else { "dark" }
+        if (try std.sys.Fs.write_durable("${s.root}/theme",theme,.Stable)) is .Err(_) {
+            s.skin = Skin.of(mode)
+            report(mut s,"Cannot save the theme.")
+        }
+    }
+    if reduced != s.reduced {
+        if (try std.sys.Fs.write_durable("${s.root}/reduced-motion",if s.reduced { "1" } else { "0" },.Stable)) is .Err(_) {
+            s.reduced = reduced
+            report(mut s,"Cannot save the motion setting.")
+        }
+    }
+}
+
+fn active_editor(s: App) -> str {
+    if s.editor_command == "" { s.default_editor.clone() } else { s.editor_command.clone() }
+}
+
+fn save_editor(mut s: App) needs { std.sys.Fs } {
+    s.save_editor = false
+    let command = s.editor_field.value.trim()
+    if (try std.sys.Fs.write_durable("${s.root}/editor",command,.Stable)) is .Err(_) {
+        report(mut s,"Cannot save the editor command.")
+        return
+    }
+    s.editor_command = command
+    report(mut s,"Editor saved.",false)
+}
+
+fn settings(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let session = s.conn.view.session
+    let running = s.conn.wire.fd >= 0
+    v.scroll("settings",ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        ink(mut v,"title","Settings",.Title,k.base.text)
+        v.col("appearance",ui.Box { gap: 4.0 }) { mut v =>
+            ink(mut v,"heading","Appearance",.Heading,k.base.text)
+            v.row("controls",row()) { mut v =>
+                ink(mut v,"label","Theme",.Body,k.base.text)
+                ui.kit.segments(mut v,"theme",["Dark","Light"],if k.mode is .Dark { 0 } else { 1 },152.0,k.mode) { i =>
+                    .Theme(if i == 0 { .Dark } else { .Light })
+                }
+                space(mut v)
+                machine_switch(mut v,"motion","Reduced motion",s.reduced,k,.Motion,.Visible)
+            }
+        }
+        divider(mut v,"machine-edge",k)
+        v.col("machine",ui.Box { gap: 4.0 }) { mut v =>
+            v.row("header",row(28.0)) { mut v =>
+                ink(mut v,"heading","This Machine & Hub",.Heading,k.base.text)
+                space(mut v)
+                ink(mut v,"copy","Click a value to copy it",.Small,k.base.muted)
+            }
+            v.row("identity",row(24.0)) { mut v =>
+                ink(mut v,"name",fit(local_name(s),32),.Heading,k.machine_ink)
+                if session.role != "" { ink(mut v,"role",if full(s) { "Full" } else { "Node" },.Small,k.base.muted) }
+                space(mut v)
+                ink(mut v,"state",if session.state == "ready" { transport(s) } else { "Disconnected" },.Body,k.base.text)
+            }
+            for (key,value) in [("Hub URL",session.hub.clone()),("Machine ID",session.machine_id.clone()),
+                ("Credentials",s.storage.clone()),("Config directory",s.root.clone()),("Daemon log","${s.root}/daemon.log")] {
+                v.row(key,row(22.0)) { mut v =>
+                    cell(mut v,"key",key,120.0,k.base.muted)
+                    if value == "" { ink(mut v,"empty","Unavailable",.Small,k.base.muted) }
+                    else { copy_line(mut v,"value",value,k,64) }
+                }
+            }
+        }
+        divider(mut v,"editor-edge",k)
+        v.col("external",ui.Box { gap: 6.0 }) { mut v =>
+            ink(mut v,"heading","External Editor",.Heading,k.base.text)
+            let fallback = if s.default_editor == "" { "the system editor" } else { fit(s.default_editor,42) }
+            ink(mut v,"hint","For AGENTS.md and conflicts. Leave blank to use $fallback.",.Small,k.base.muted)
+            v.row("command",row()) { mut v =>
+                field(mut v,"editor","Editor command",s.editor_field,k)
+                v.on_key(.Enter,.{},.SaveEditor)
+                btn(mut v,"save","Save",k,.SaveEditor,s.editor_field.value.trim() == s.editor_command)
+            }
+        }
+        divider(mut v,"daemon-edge",k)
+        v.col("daemon",ui.Box { gap: 4.0 }) { mut v =>
+            ink(mut v,"heading","Daemon & Sync Service",.Heading,k.base.text)
+            v.row("status",row()) { mut v =>
+                let status = if !running { "Stopped" } else if s.pid > 0 { "Running · PID ${s.pid}" } else { "Running" }
+                ink(mut v,"state",status,.Body,k.base.text)
+                space(mut v)
+                if running { btn(mut v,"restart","Restart daemon",k,.Restart,s.restarting) }
+                else { btn(mut v,"start","Start daemon",k,.Start,s.start) }
+            }
+            v.row("install",row(22.0)) { mut v =>
+                ink(mut v,"hint","Start at login",.Small,k.base.muted)
+                copy_line(mut v,"command","transfuse daemon install",k)
+            }
+        }
+    }
+}

@@ -113,28 +113,42 @@ pub fn commit_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, k: Skin, mo
     v.button_box(key,label,.Hug,.Fixed(CONTROL_H),st,move msg)
 }
 
+@derive(Copy)
+enum SwitchLabel { Hidden, Visible }
+
 /// 30 x 18 switch in the machine hue. `ui.kit.switch` is 42 pt tall and fixed to Blood red.
-pub fn machine_switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, k: Skin, move msg: Msg) {
-    v.stack(key,ui.Box { w: .Fixed(30.0), h: .Fixed(18.0) }) { mut v =>
+pub fn machine_switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, k: Skin, move msg: Msg, caption: SwitchLabel = .Hidden) {
+    let width = if caption is .Visible { v.measure_text(label,Type.Body.font())+38.0 } else { 30.0f32 }
+    v.stack(key,ui.Box { w: .Fixed(width), h: .Fixed(18.0) }) { mut v =>
         let owner = v.scope_id().child("hit")
-        let track = v.style(ui.Style {
-            corners: .Capsule
-            bg: .Some(if on { k.machine } else { k.base.subtle.with_alpha(0.40) })
-            pad: ui.Insets { left: if on { 14.0 } else { 2.0 }, top: 2.0, right: if on { 2.0 } else { 14.0 }, bottom: 2.0 }
-            transition: .Curve(ui.motion.SNAP.enter)
-            focus_for: owner
-        })
-        v.row("track",ui.Box { h: .Fill, style: track }) { mut v =>
-            v.decorative()
-            let thumb = v.style(ui.Style {
-                corners: .Circle, bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), transition: .Curve(ui.motion.SNAP.enter)
-            })
-            v.rect("thumb",ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: thumb })
-        }
-        // The button carries the name for assistive tech; its own text would not fit, so it has no ink.
-        let hit = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
+        if caption is .Visible {
+            v.row("labelled",ui.Box { h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.decorative()
+                v.text("label",label,v.style(text_style(.Body,k.base.text)))
+                switch_track(mut v,owner,on,k)
+            }
+        } else { switch_track(mut v,owner,on,k) }
+        // The transparent button supplies the accessible name and hit area.
+        let hit = v.style(ui.Style { pad: ui.Insets.all(0.0), color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
         v.button_box("hit",label,.Fill,.Fill,hit,move msg)
         v.describe_switch(on)
+    }
+}
+
+fn switch_track<Msg>(mut v: ui.View<Msg>, owner: ui.Id, on: bool, k: Skin) {
+    let track = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(if on { k.machine } else { k.base.subtle.with_alpha(0.40) })
+        pad: ui.Insets { left: if on { 14.0 } else { 2.0 }, top: 2.0, right: if on { 2.0 } else { 14.0 }, bottom: 2.0 }
+        transition: .Curve(ui.motion.SNAP.enter)
+        focus_for: owner
+    })
+    v.row("track",ui.Box { w: .Fixed(30.0), h: .Fixed(18.0), style: track }) { mut v =>
+        v.decorative()
+        let thumb = v.style(ui.Style {
+            corners: .Circle, bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), transition: .Curve(ui.motion.SNAP.enter)
+        })
+        v.rect("thumb",ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: thumb })
     }
 }
 

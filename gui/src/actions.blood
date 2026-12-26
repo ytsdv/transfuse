@@ -49,6 +49,7 @@ fn ranked(s: App) -> Vec<Item> {
     for r in s.conn.view.skills { items.push(Item { tab: .Skills, id: r.id.clone(), label: r.slug.clone(), kind: "Skill" }) }
     for a in s.conn.view.targets { items.push(Item { tab: .Agents, id: a.id.clone(), label: a.name.clone(), kind: "Agent" }) }
     for m in s.conn.view.machines { items.push(Item { tab: .Machines, id: m.id.clone(), label: m.name.clone(), kind: "Machine" }) }
+    items.push(Item { tab: .Settings, id: "", label: "Settings", kind: "Command" })
     for label in ["Toggle theme","Sync now","Add skill","Create invite"] {
         if label == "Create invite" && !full(s) { continue }
         items.push(Item { tab: .Sync, id: "", label: label.clone(), kind: "Command" })
@@ -68,15 +69,16 @@ fn jump(mut s: App, item: Item, mut cmds: ui.Cmds<Msg>) {
             s.chip = 0
             s.selected = item.id.clone()
             navigate(mut s,.Skills)
-            if !s.wide { s.panel = "inspector" }
+            if !s.wide() { s.panel = "inspector" }
         },
         .Agents => {
             for i in 0..s.conn.view.targets.len() { if s.conn.view.targets[i].id == item.id { s.target = i } }
             navigate(mut s,.Agents)
         },
         .Machines => { s.machine = item.id.clone(); navigate(mut s,.Machines) },
+        .Settings => navigate(mut s,.Settings),
         .Sync => match item.label {
-            "Toggle theme" => cmds.send(.Theme), "Sync now" => cmds.send(.Sync),
+            "Toggle theme" => cmds.send(.Theme(if s.skin.mode is .Dark { .Light } else { .Dark })), "Sync now" => cmds.send(.Sync),
             "Add skill" => cmds.send(.Show("add")), _ => cmds.send(.Show("invite")),
         },
     }
@@ -162,6 +164,7 @@ fn input(mut s: App, field: str, change: ui.FieldChange) {
         "search" => if s.search.apply_change(change) is .Changed { s.cursor = 0 },
         "filter" => if s.filter.apply_change(change) is .Changed { s.selected = ""; load_skill(mut s) },
         "source" => if s.source.apply_change(change) is .Changed { s.inspection = .Null; s.checked.clear() },
+        "editor" => { let _ = s.editor_field.apply_change(change) },
         "slug" => { let _ = s.slug.apply_change(change) },
         "hub" => { let _ = s.hub.apply_change(change) },
         "code" => { let _ = s.code.apply_change(change) },
@@ -174,8 +177,10 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Tick => s.check_editor = true,
         .Poll => {},
-        .Resize { wide } => { s.wide = wide; if wide && s.panel == "inspector" { close_panel(mut s) } },
-        .Theme => s.skin = Skin.of(if s.skin.mode is .Dark { .Light } else { .Dark }),
+        .Resize { width } => { s.width = width; if s.wide() && s.panel == "inspector" { close_panel(mut s) } },
+        .Theme { mode } => s.skin = Skin.of(mode),
+        .Motion => s.reduced = !s.reduced,
+        .SaveEditor => s.save_editor = true,
         .Start => s.start = true,
         .Restart => { s.restarting = true; send(mut s,"daemon.stop") },
         .Close => close_panel(mut s),
@@ -208,14 +213,14 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     else { jump(mut s,item,mut cmds) }
                 }
             } else if toggle { modify(mut s,s.selected.clone(),true) }
-            else if s.selected != "" && !s.wide { s.panel = "inspector" }
+            else if s.selected != "" && !s.wide() { s.panel = "inspector" }
         },
         .Jump { item } => jump(mut s,item,mut cmds),
         .Chip { index } => { s.chip = index; load_skill(mut s) },
         .Inspect { id } => {
             s.selected = move id
             send(mut s,"skills.get",by_id(s.selected))
-            if !s.wide { s.panel = "inspector" }
+            if !s.wide() { s.panel = "inspector" }
         },
         .Toggle { id } => modify(mut s,id,true),
         .Update { id } => modify(mut s,id,false),

@@ -49,9 +49,9 @@ test "layout across wide and regular windows" {
         let errors = 0u64
         for width in [880.0f32,1040.0,1120.0] {
             for mode in [ui.tokens.Theme.Dark,.Light] {
-                for screen in 0..16u64 {
+                for screen in 0..19u64 {
                     let s = sample()
-                    s.wide = width >= 1040.0
+                    s.width = width
                     s.skin = Skin.of(mode)
                     match screen {
                         1 => s.tab = .Agents,
@@ -72,7 +72,7 @@ test "layout across wide and regular windows" {
                         },
                         8 => show(mut s,"add"),
                         9 => { s.tab = .Machines; show(mut s,"invite") },
-                        10 => if !s.wide { show(mut s,"inspector") },
+                        10 => if !s.wide() { show(mut s,"inspector") },
                         11 => { s.conn.view.session.state = "signed_out"; s.step = "pair"; s.pair = "K7M4-9P2X" },
                         12 => {
                             let hash = "a61ae38f5b0d58ec132a82535fddf417cd0ce45da2faba28ffabdca1521ddb32"
@@ -82,18 +82,55 @@ test "layout across wide and regular windows" {
                         13 => { s.conn.view.session.state = "starting"; s.clock = 3000000000 },
                         14 => { s.conn.view.session.state = "revoked" },
                         15 => { s.tab = .Machines; show(mut s,"invite"); s.invite = "INV-abcdefghijklmnopqrstuvwxyz-0123456789"; s.expires = 3600 },
+                        16 => {
+                            s.tab = .Settings
+                            s.root = "/Users/example/.config/transfuse"
+                            s.storage = "OS Keychain"
+                            s.pid = 321
+                            s.conn.wire.fd = 1
+                            s.default_editor = "code --wait"
+                            s.conn.view.session.name = .Some("a-long-machine-name")
+                            s.conn.view.session.hub = "https://hub.example.transfuse.company.org"
+                            s.conn.view.sync.running = true
+                            s.conn.view.sync.error = .Some("Disconnected")
+                        },
+                        17 => { s.tab = .Settings; s.conn.view.session.state = "starting" },
+                        18 => {
+                            for (id,kind) in [("one","custom"),("two","claude_plugin")] {
+                                let extra = s.conn.view.skills[0].clone()
+                                extra.id = id.clone()
+                                extra.slug = id.clone()
+                                extra.kind = kind.clone()
+                                extra.enabled = false
+                                s.conn.view.skills.push(extra)
+                            }
+                        },
                         _ => {},
                     }
                     let sh = ui.FakeShell {}
-                    let w = ui.Scene.open<Msg>(256,width,if s.wide { 720.0 } else { 560.0 })
+                    let w = ui.Scene.open<Msg>(256,width,if s.wide() { 720.0 } else { 560.0 })
                     w.prefer(.Instant)
                     let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+                    if screen == 16 {
+                        let strip = ui.Id.root().child("root").child("shell").child("strip")
+                        let sync = w.rect_of(strip.child("sync")) ?? fail transfuse.bad("Missing sync button")
+                        assert sync.x+sync.w <= width-16.0
+                    }
+                    if screen == 18 {
+                        let list = ui.Id.root().child("root").child("shell").child("body").child("skills")
+                        let last = w.rect_of(list.child("chips0").child("Claude plugins"))
+                        if width == 880.0 { assert last is .Some(_) }
+                        if width == 1040.0 {
+                            assert last is .None
+                            assert w.rect_of(list.child("chips1").child("Claude plugins")) is .Some(_)
+                        }
+                    }
                     for f in ui.lint_layout(w,.{ theme: mode, check_viewport_read: true }) {
                         // The switch has a transparent, full-length accessibility label (§2.6).
                         let root = ui.Id.root().child("root")
                         let frame = root.child("shell").child("body")
                         let list = frame.child("skills").child("rows").child("review").child("enabled").child("hit")
-                        let detail = if s.wide { frame.child("inspector") } else { root.child("inspector").child("anchor").child("panel") }
+                        let detail = if s.wide() { frame.child("inspector") } else { root.child("inspector").child("anchor").child("panel") }
                         let toggle = detail.child("detail").child("header").child("toggle").child("hit")
                         let node = w.slab.v.decl.id[f.node.to_u64()]
                         if f.rule is .ContentOverflow && (node == list || node == toggle) { continue }
@@ -247,4 +284,116 @@ test "approval actions stay bound to the displayed request and a closed invite s
     let late = s.conn.receive(r#"{"jsonrpc":"2.0","id":1,"result":{"code":"INV-secret","expires_at":600}}"#)?
     reply(mut s,late)
     assert s.invite == ""
+}
+
+fn skills_scene() -> ui.Scene<Msg> {
+    let s = sample()
+    s.width = 880.0
+    s.conn.view.skills[0].update = .None
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,880.0,560.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    w
+}
+
+test "the machine name clears the unified window buttons" {
+    let w = skills_scene()
+    let strip = ui.Id.root().child("root").child("shell").child("strip")
+    let name = w.rect_of(strip.child("machine")) ?? fail transfuse.bad("Missing layout node")
+    if std.os.target() is .MacOs { assert name.x >= 82.0 }
+    else { assert name.x == 16.0 }
+}
+
+test "three visible filters share a row above the machine heading" {
+    let w = skills_scene()
+    let list = ui.Id.root().child("root").child("shell").child("body").child("skills")
+    let chips = list.child("chips0")
+    let all = w.rect_of(chips.child("All")) ?? fail transfuse.bad("Missing layout node")
+    let enabled = w.rect_of(chips.child("Enabled")) ?? fail transfuse.bad("Missing layout node")
+    let upstream = w.rect_of(chips.child("Upstream")) ?? fail transfuse.bad("Missing layout node")
+    assert all.y == enabled.y && enabled.y == upstream.y
+    assert enabled.x == all.x+all.w+4.0 && upstream.x == enabled.x+enabled.w+4.0
+    let edge = w.rect_of(list.child("edge")) ?? fail transfuse.bad("Missing layout node")
+    let scope = w.rect_of(list.child("scope-row").child("scope")) ?? fail transfuse.bad("Missing layout node")
+    assert scope.y >= edge.y+edge.h+10.0
+}
+
+test "shortcut and palette open Settings with local daemon controls" {
+    let s = sample()
+    s.conn.wire.fd = 1
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let frame = ui.Id.root().child("root").child("shell").child("body")
+    let sidebar = frame.child("sidebar")
+    let skills = w.rect_of(sidebar.child("Skills")) ?? fail transfuse.bad("Missing Skills")
+    let nav = w.rect_of(sidebar.child("Settings")) ?? fail transfuse.bad("Missing Settings")
+    assert nav.x == skills.x && nav.w == skills.w && nav.h == skills.h
+    assert nav.y+nav.h == 710.0
+    w.input_with(mut s,.Key { key: .Char('5'), mods: .{ cmd: true } },scene_draw,scene_update)
+    assert s.tab is .Settings && pending(s,"daemon.status")
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let pane = frame.child("settings")
+    let controls = pane.child("appearance").child("controls")
+    w.input_with(mut s,.Activate(controls.child("theme").child("items").child("Light")),scene_draw,scene_update)
+    assert s.skin.mode is .Light
+    w.input_with(mut s,.Activate(controls.child("motion").child("hit")),scene_draw,scene_update)
+    assert s.reduced
+    w.input_with(mut s,.Activate(pane.child("machine").child("Hub URL").child("value")),scene_draw,scene_update)
+    assert s.clipboard == "https://hub.example.org"
+    w.input_with(mut s,.Activate(pane.child("daemon").child("status").child("restart")),scene_draw,scene_update)
+    assert s.restarting && pending(s,"daemon.stop")
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s,.Tab(.Machines),mut cmds)
+    show(mut s,"palette")
+    s.search.set("Settings")
+    update(mut s,.Enter(false),mut cmds)
+    assert s.tab is .Settings && s.panel == ""
+}
+
+test "Settings can start the daemon while disconnected" {
+    let s = sample()
+    s.conn.view.session.state = "starting"
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    w.input_with(mut s,.Key { key: .Char('5'), mods: .{ ctrl: true } },scene_draw,scene_update)
+    assert s.tab is .Settings && !pending(s,"daemon.status")
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let daemon = ui.Id.root().child("root").child("shell").child("settings").child("daemon")
+    w.input_with(mut s,.Activate(daemon.child("status").child("start")),scene_draw,scene_update)
+    assert s.start
+}
+
+test "appearance and editor preferences survive a restart" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = sample()
+        s.root = tmp.path()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s,.Theme(.Light),mut cmds)
+        update(mut s,.Motion,mut cmds)
+        save_appearance(mut s,.Dark,false)
+        s.editor_field.set("code --wait")
+        save_editor(mut s)
+        let next = sample()
+        next.root = tmp.path()
+        load_settings(mut next)
+        assert next.skin.mode is .Light && next.reduced
+        assert next.editor_field.value == "code --wait"
+        let args = file_args("my draft.md",true,active_editor(next))
+        assert args.len() == 3 && args[0] == "code" && args[1] == "--wait" && args[2] == "my draft.md"
+        next.editor_field.set("")
+        save_editor(mut next)
+        next.default_editor = "vim"
+        assert active_editor(next) == "vim"
+        std.sys.Fs.write_durable("${s.root}/credentials","keychain:reference",.Stable)?
+        assert credential_mode(s.root)? == "OS Keychain"
+        std.sys.Fs.write_durable("${s.root}/credentials",r#"{"name":"desk"}"#,.Stable)?
+        assert credential_mode(s.root)? == "File"
+    }
 }

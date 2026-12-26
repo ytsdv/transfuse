@@ -31,7 +31,9 @@ fn transport(s: App) -> str {
 
 fn strip(s: App, mut v: ui.View<Msg>, k: Skin) {
     let session = s.conn.view.session
-    v.row("strip",ui.Box { pad: ui.Insets.xy(16.0,0.0), ..row(STRIP_H) }) { mut v =>
+    // The unified toolbar draws its window buttons over the content.
+    let left = if std.os.target() is .MacOs { 88.0f32 } else { 16.0f32 }
+    v.row("strip",ui.Box { pad: ui.Insets { left, right: 16.0 }, ..row(STRIP_H) }) { mut v =>
         ink(mut v,"machine",fit(local_name(s),18),.Heading,k.machine_ink)
         ink(mut v,"role",if full(s) { "Full" } else { "Node" },.Small,k.base.muted)
         line(mut v,"line",link(s),k)
@@ -90,7 +92,8 @@ fn sidebar(s: App, mut v: ui.View<Msg>, k: Skin) {
     let count = 0u64
     for a in view.approvals { if a.expires_at > s.now { count += 1 } }
     v.col("sidebar",ui.Box { style: st, w: .Fixed(SIDEBAR_W), h: .Fill, gap: 4.0 }) { mut v =>
-        for (tab,label) in [(Tab.Skills,"Skills"),(.Agents,"AGENTS.md"),(.Machines,"Machines"),(.Sync,"Sync")] {
+        for (tab,label) in [(Tab.Skills,"Skills"),(.Agents,"AGENTS.md"),(.Machines,"Machines"),(.Sync,"Sync"),(.Settings,"Settings")] {
+            if tab is .Settings { v.spacer("bottom",.Fill,.Fill) }
             let selected = s.tab == tab
             let style = v.style(ui.Style { radius: 0.0, ..row_style(k,selected) })
             v.row(label,ui.Box { style, ..row() }) { mut v =>
@@ -100,13 +103,12 @@ fn sidebar(s: App, mut v: ui.View<Msg>, k: Skin) {
                     .Skills => ink(mut v,"count","${view.skills.len()}",.Small,k.base.muted),
                     .Agents => if drift { ink(mut v,"mark","≠",.Strong,k.warn) },
                     .Machines => if count > 0 { ink(mut v,"new","$count new",.Small,k.info) },
+                    .Settings => {},
                     .Sync => if failures > 0 { ink(mut v,"failed",if failures == 1 { "◆ 1 issue" } else { "◆ $failures issues" },.Small,k.danger) },
                 }
             }
             v.on_click(.Tab(tab))
         }
-        v.spacer("bottom",.Fill,.Fill)
-        btn(mut v,"theme",if k.mode is .Dark { "Light theme" } else { "Dark theme" },k,.Theme)
     }
 }
 
@@ -118,8 +120,9 @@ fn shortcuts(s: App, mut v: ui.View<Msg>) {
     v.key(.Char('n'),cmd,.New)
     v.key(.Char('f'),cmd,.Filter)
     v.key(.Escape,.{},.Escape)
-    let keys: Vec<(u32,Tab)> = [('1',Tab.Skills),('2',.Agents),('3',.Machines),('4',.Sync)]
+    let keys: Vec<(u32,Tab)> = [('1',Tab.Skills),('2',.Agents),('3',.Machines),('4',.Sync),('5',.Settings)]
     for (n,tab) in keys { v.key(.Char(n),cmd,.Tab(tab)) }
+    v.key(.Char('5'),.{ ctrl: true },.Tab(.Settings))
     if s.tab is .Agents { v.key(.Char('s'),cmd,.Save(s.active.clone())) }
 }
 
@@ -128,8 +131,17 @@ fn draw(_id: WinId, s: App, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(k.base.bg) })
     v.stack("root",ui.Box { style: st, h: .Fill }) { mut v =>
         v.col("shell",ui.Box.fill()) { mut v =>
-            if s.conn.view.session.state != "ready" || s.mismatch { onboarding(s,mut v,k) }
-            else if s.resolver.id != "" {
+            if s.conn.view.session.state == "starting" && !s.mismatch && s.tab is .Settings {
+                v.key(.Escape,.{},.Tab(.Skills))
+                v.spacer("titlebar",.Fill,.Fixed(STRIP_H))
+                settings(s,mut v,k)
+            } else if s.conn.view.session.state != "ready" || s.mismatch {
+                if s.conn.view.session.state == "starting" && !s.mismatch {
+                    v.key(.Char('5'),.{ cmd: true },.Tab(.Settings))
+                    v.key(.Char('5'),.{ ctrl: true },.Tab(.Settings))
+                }
+                onboarding(s,mut v,k)
+            } else if s.resolver.id != "" {
                 if s.panel == "" {
                     v.key(.Escape,.{},.Escape)
                     v.key(.Char('s'),.{ cmd: true },.Save("part"))
@@ -146,6 +158,7 @@ fn draw(_id: WinId, s: App, mut v: ui.View<Msg>) {
                         .Agents => composer(s,mut v,k),
                         .Machines => machines(s,mut v,k),
                         .Sync => sync_view(s,mut v,k),
+                        .Settings => settings(s,mut v,k),
                     }
                 }
             }

@@ -10,7 +10,7 @@ fn shell(s: App, mut sh: ui.app.Shell<WinId,Msg>) {
         theme: s.skin.mode, motion: if s.reduced { .Reduced } else { .Full },
         screen_share_private: s.invite != "" || s.step == "code"
     })
-    sh.on_change { info => .Resize(info.w >= 1040.0) }
+    sh.on_change { info => .Resize(info.w) }
     if dirty(s.local) || dirty(s.base) || s.resolver.id != "" { sh.on_close(.Quit) }
     sh.every("seconds",std.time.millis(1000),.Tick)
     let fd = s.conn.wire.fd
@@ -37,8 +37,7 @@ fn launch(args: Vec<str>, log: str = "") needs { std.sys.Process } fails { std.s
     }
 }
 
-fn open_file(path: str, edit: bool) needs { std.sys.Env, std.sys.Process } fails { transfuse.Problem, std.sys.IoError } {
-    let editor = if edit { (std.sys.Env.var("VISUAL") ?? std.sys.Env.var("EDITOR") ?? "").trim() } else { "" }
+fn file_args(path: str, edit: bool, editor: str) -> Vec<str> {
     let args: Vec<str> = []
     if editor != "" {
         for word in editor.replace("\t"," ").split(" ") { if word != "" { args.push(word.clone()) } }
@@ -50,11 +49,11 @@ fn open_file(path: str, edit: bool) needs { std.sys.Env, std.sys.Process } fails
         }
     }
     args.push(path.clone())
-    launch(args)?
+    args
 }
 
-fn edit_draft(mut d: Draft, root: str)
-needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random }
+fn edit_draft(mut d: Draft, root: str, command: str)
+needs { std.sys.Process, std.sys.Fs, std.sys.Random }
 fails { std.os.Errno, std.sys.IoError, transfuse.Problem } {
     if d.path == "" {
         let path = "$root/draft-${transfuse.secret()?}.md"
@@ -63,18 +62,19 @@ fails { std.os.Errno, std.sys.IoError, transfuse.Problem } {
         std.sys.Fs.write_all(fd,d.text)?
         d.path = path
     }
-    open_file(d.path,true)?
+    launch(file_args(d.path,true,command))?
 }
 
-fn editor(mut s: App) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random }
+fn editor(mut s: App) needs { std.sys.Process, std.sys.Fs, std.sys.Random }
 fails { std.os.Errno, std.sys.IoError, transfuse.Problem } {
+    let command = active_editor(s)
     let pane = s.editing.clone()
     s.editing = ""
-    if pane == "base" && full(s) { edit_draft(mut s.base,s.root)? }
-    if pane == "local" { edit_draft(mut s.local,s.root)? }
+    if pane == "base" && full(s) { edit_draft(mut s.base,s.root,command)? }
+    if pane == "local" { edit_draft(mut s.local,s.root,command)? }
     if pane == "shadow" {
         let dir = std.path.parent(s.conn.view.targets[s.target].path) ?? ""
-        open_file("$dir/AGENTS.override.md",false)?
+        launch(file_args("$dir/AGENTS.override.md",false,""))?
     }
     if pane == "part" {
         let r = s.resolver
@@ -83,7 +83,7 @@ fails { std.os.Errno, std.sys.IoError, transfuse.Problem } {
         s.edit_file = r.file
         s.edit_part = r.part
         s.part = Draft { text: p.resolved.clone() ?? p.ours.clone() }
-        edit_draft(mut s.part,s.root)?
+        edit_draft(mut s.part,s.root,command)?
     }
 }
 
@@ -128,6 +128,7 @@ fn poll(mut s: App) -> bool needs { transfuse.Transport } {
         transfuse.Problem { .. } => {
             changed = true
             s.conn.close()
+            s.pid = 0
             s.started = s.clock
             s.conn.view.session.state = "starting"
             close_panel(mut s)
@@ -145,26 +146,34 @@ needs { ui.WindowHost, transfuse.Transport, std.sys.Fs, std.sys.Random, std.sys.
 fails { std.os.Errno, std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(root) ?? ".")?
     if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root,448)? }
-    let theme = "$root/theme"
-    let mode: ui.tokens.Theme = if (std.sys.Fs.read_text(theme) ?? "") == "light" { .Light } else { .Dark }
-    if (try bake(mode)) is .Err(_) { std.sys.Stdio.eprintln("Theme contrast check failed."); return 1 }
-    let s = App { root: root.clone(), skin: Skin.of(mode), started: std.sys.Clock.now(), clock: std.sys.Clock.now(),
-        reduced: std.sys.Env.var("TRANSFUSE_REDUCED_MOTION") == .Some("1"), name: std.sys.Env.var("HOSTNAME") ?? std.sys.Env.var("COMPUTERNAME") ?? "machine",
+    let s = App { root: root.clone(), started: std.sys.Clock.now(), clock: std.sys.Clock.now(),
+        name: std.sys.Env.var("HOSTNAME") ?? std.sys.Env.var("COMPUTERNAME") ?? "machine",
         conn: transfuse.client.Connection { prefix: transfuse.secret()? } }
+    load_settings(mut s)
+    let mode = s.skin.mode
+    let reduced = s.reduced
+    if (try bake(mode)) is .Err(_) { std.sys.Stdio.eprintln("Theme contrast check failed."); return 1 }
     defer s.conn.close()
     let runner = ui.app.Runner.open<WinId,Msg>()
     defer runner.close()
     while runner.next(mut s,shell,draw,update) {
         if runner.open_error_count() != 0 { std.sys.Stdio.eprintln("Cannot open a desktop window."); return 1 }
-        let redraw = s.check_editor || s.clipboard != "" || s.start || s.editing != ""
+        let redraw = s.save_editor || s.check_editor || s.clipboard != "" || s.start || s.editing != ""
         s.clock = std.sys.Clock.now()
         s.now = transfuse.now()
         if s.invite != "" && s.expires <= s.now { close_panel(mut s); report(mut s,"Invite expired.") }
         if s.step == "pair" && s.pair != "" && s.expires <= s.now { s.step = "expired" }
         if s.message != "" && s.now >= s.until { s.message = "" }
-        if !ui.app.theme_eq(mode,s.skin.mode) {
+        if s.tab is .Settings && s.storage == "" {
+            s.storage = credential_mode(root) ?? "Unavailable"
+            redraw = true
+        }
+        if s.save_editor { save_editor(mut s) }
+        if !ui.app.theme_eq(mode,s.skin.mode) || reduced != s.reduced {
+            save_appearance(mut s,mode,reduced)
             mode = s.skin.mode
-            std.sys.Fs.write_durable(theme,if mode is .Light { "light" } else { "dark" },.Stable)?
+            reduced = s.reduced
+            redraw = true
         }
         if s.clipboard != "" {
             let copied = false
@@ -184,7 +193,7 @@ fails { std.os.Errno, std.sys.IoError } {
         }
         if s.editing != "" {
             let opened: Option<()> = try editor(mut s)
-            if opened is .None { report(mut s,"Cannot open the editor. Check VISUAL or EDITOR.") }
+            if opened is .None { report(mut s,"Cannot open the editor. Check the command in Settings.") }
         }
         remove_drafts(mut s.cleanup)
         if s.check_editor { read_edits(mut s); s.check_editor = false }

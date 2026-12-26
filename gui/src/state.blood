@@ -4,10 +4,10 @@ namespace transfuse.gui
 enum WinId { Main }
 
 @derive(Copy, Eq)
-enum Tab { Skills, Agents, Machines, Sync }
+enum Tab { Skills, Agents, Machines, Sync, Settings }
 
 enum Msg {
-    Tick, Poll, Resize { wide: bool }, Theme, Start, Restart, Close, Quit,
+    Tick, Poll, Resize { width: f32 }, Theme { mode: ui.tokens.Theme }, Motion, SaveEditor, Start, Restart, Close, Quit,
     Tab { tab: Tab }, Show { panel: str }, Escape, Copy { text: str }, Sync, New, Filter,
     Input { field: str, change: ui.FieldChange }, Login { step: str },
     Move { down: bool }, Enter { toggle: bool }, Jump { item: Item },
@@ -27,8 +27,10 @@ struct Draft {
 
 struct App {
     check_editor: bool = false,
-    conn: transfuse.client.Connection, skin: Skin = Skin.of(.Dark), wide: bool = true, reduced: bool = false,
+    conn: transfuse.client.Connection, skin: Skin = Skin.of(.Dark), width: f32 = 1120.0, reduced: bool = false,
     root: str = "", name: str = "machine", now: i64 = 0, clock: u64 = 0, started: u64 = 0,
+    storage: str = "", editor_field: ui.TextField = .{}, editor_command: str = "", default_editor: str = "",
+    save_editor: bool = false,
     pid: i64 = 0, mismatch: bool = false, start: bool = false, restarting: bool = false,
     clipboard: str = "", copied: i64 = 0, message: str = "", error: bool = false, until: i64 = 0,
     tab: Tab = .Skills, panel: str = "", selected: str = "", machine: str = "", menu: str = "",
@@ -44,6 +46,7 @@ struct App {
     part: Draft = .{}, edit_file: u64 = 0, edit_part: u64 = 0
 }
 
+fn App.wide(s: App) -> bool { s.width >= 1040.0 }
 fn val(j: std.json.Value, key: str) -> str { transfuse.field(j,key) }
 fn num(j: std.json.Value, key: str) -> i64 { transfuse.number(j,key,0) }
 fn q(text: str) -> str { std.json.encode(text) }
@@ -154,14 +157,15 @@ fn refresh(mut s: App) {
         .Skills => load_skill(mut s),
         .Agents => send(mut s,"agents.read"),
         .Machines => {},
-        .Sync => send(mut s,"daemon.status"),
+        .Sync | .Settings => if !pending(s,"daemon.status") { send(mut s,"daemon.status") },
     }
 }
 
 fn navigate(mut s: App, tab: Tab) {
     close_panel(mut s)
     s.tab = tab
-    refresh(mut s)
+    if tab is .Settings { s.storage = "" }
+    if s.conn.view.session.state == "ready" { refresh(mut s) }
 }
 
 fn preview(mut s: App) {
@@ -217,6 +221,7 @@ fn reply(mut s: App, e: transfuse.client.Event) {
             s.step = ""
             s.attempt = ""
             s.pair = ""
+            s.storage = ""
             s.tab = .Skills
             s.filter = ui.TextField {}
             s.chip = 0
@@ -227,7 +232,7 @@ fn reply(mut s: App, e: transfuse.client.Event) {
             s.mismatch = false
             if s.conn.view.session.state == "ready" {
                 if s.panel == "review" && s.conn.view.discoveries.len() == 0 { close_panel(mut s) }
-                if !s.conn.view.sync.running { refresh(mut s) }
+                if !s.conn.view.sync.running || s.tab is .Settings && s.pid == 0 { refresh(mut s) }
             } else if s.hub.value == "" { s.hub.set(s.conn.view.session.hub) }
         },
         "daemon.status" => s.pid = num(j,"pid"),
