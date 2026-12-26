@@ -15,7 +15,7 @@ Cross-machine sync for AI coding agent skills and `AGENTS.md` instructions — w
 
 See [DESIGN.md](./DESIGN.md) for the full technical specification (sync hub, Docker Compose deployment, auth/pairing flows, SQLite schema, `AgentSpec` registry, skill interop, and phased build plan).
 
-## Phase 1
+## Phase 2A
 
 The headless `transfuse` package uses Blood 0.0.23. The workspace pins the
 toolchain and the lockfile pins its first-party dependencies. The modules in
@@ -23,8 +23,7 @@ toolchain and the lockfile pins its first-party dependencies. The modules in
 HTTP, SSE and the hub database. The entry point is in `src/cli`.
 
 **Use test data only.** Blood marks its cryptography and TLS libraries as
-unaudited. The native upstream fetcher, plugin adapter, background service,
-TUI and desktop app are later phases.
+unaudited. The TUI and desktop app are later phases.
 
 ### Start a hub
 
@@ -87,6 +86,64 @@ revisions. The client packs regular files and rejects links. Each machine
 controls its own enabled skills. If the client detects an unmanaged directory
 or a changed skill, move it to a safe location before retrying sync.
 
+### Track an upstream skill
+
+```sh
+transfuse add owner/repo@main --skill review
+transfuse add https://example.com/team/tools.git --subpath skills/deploy
+transfuse add helper@market --kind claude-plugin --marketplace-source owner/market
+transfuse check --json
+transfuse update review
+transfuse disable review
+```
+
+A full machine can add a skill. This enables it on that machine. For a
+repository with several skills, specify the name or the exact directory.
+The default ref is HEAD. The native GitHub client reads the commit, tree
+and compressed archive. For a private repository, configure Git credentials.
+Transfuse uses Git sparse checkout for other Git hosts and as a fallback
+if GitHub denies access. Do not put credentials in the source URL.
+
+Run `update` without names to update all tracked skills. A node can report
+a new version. A full daemon checks the configured source before it publishes
+the new snapshot. A full machine can also run `update` manually. If a fetch or
+archive check fails, the hub keeps the previous revision.
+
+Use `--npx` with `add --skill NAME`, `check` or `update` to delegate explicitly.
+The adapter stages each install in a temporary home. Native use needs no Node.js.
+Transfuse updates the global skill lock under its file mutex. Disable removes
+the managed entry. Keep Claude marketplaces configured on each machine.
+The Claude CLI manages plugin files. When the CLI does not report an available
+version, `check` can report `unknown`.
+
+### Run the daemon
+
+```sh
+transfuse daemon run
+transfuse daemon status --json
+transfuse daemon install
+transfuse daemon uninstall
+transfuse discover
+transfuse adopt ID
+transfuse dismiss ID
+```
+
+Run the daemon in the foreground or install the per-user service. Installation
+uses systemd, launchd or Task Scheduler. To inspect a definition without
+registering it, use `daemon install --print --platform linux`, `macos` or
+`windows`. The service starts the executable at its current path.
+
+While the daemon owns the database, the CLI sends it local requests. The
+daemon listens on `~/.config/transfuse/daemon.sock` with mode 0600 or a
+user-restricted Windows named pipe. Each JSON-RPC 2.0 message has a four-byte
+big-endian length and a 16 MiB limit. See [the local API](UI_DESIGN_ASTRA.md#7-local-json-rpc-contract).
+The daemon watches the skill and plugin directories. Use the ID from
+`discover` to adopt a skill or dismiss that version. A changed fingerprint
+makes the item visible again.
+
+For tests, set `TRANSFUSE_GITHUB_API`, `TRANSFUSE_GITHUB_CODELOAD`,
+`TRANSFUSE_CLAUDE` or `TRANSFUSE_NPX` to override the upstream hosts or CLI paths.
+
 ### Manage instructions and resolve conflicts
 
 ```sh
@@ -129,4 +186,6 @@ python3 tests/e2e.py /path/to/transfuse
 
 The last test uses a local executable, temporary homes and loopback listeners.
 It checks pairing, machine status, skill publication, offline edits, conflict
-resolution, long polling, SSE and revocation.
+resolution, long polling, SSE, revocation, upstream updates, lockfile changes,
+plugin commands, discovery, daemon IPC and service definitions. It does not
+register an OS service.

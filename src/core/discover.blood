@@ -1,0 +1,106 @@
+namespace transfuse
+
+@derive(sql.Row, std.Json)
+struct Discovery { id: str, fingerprint: str, path: str, source_kind: str, source: str, plugin_id: str, slug: str }
+
+fn discoveries() -> Vec<Discovery> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM discoveries WHERE dismissed=0 ORDER BY slug".query_as<Discovery>()?
+}
+
+fn claude_home(home: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "$home/.claude"
+}
+
+fn find_discoveries(c: Client)
+needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process } fails { sql.Error, std.sys.IoError, Problem } {
+    let found: Vec<Discovery> = []
+    let lock = skill_lock(c.home)?.get("skills") ?? .Null
+    let canonical = "${c.home}/.agents/skills"
+    for dir in [canonical.clone(),"${claude_home(c.home)}/skills"] {
+        if !(file_kind(dir)? is .Some(.Dir)) { continue }
+        for item in std.sys.Fs.list(dir)? {
+            let name = item.name
+            if !safe_name(name) || name == "synced" || name.contains(".tmp-") || name.contains(".old-") { continue }
+            let path = "$dir/$name"
+            if sql"SELECT count(*) FROM installed WHERE path=$path".scalar<i64>()? > 0 { continue }
+            if !(file_kind(path)? is .Some(.Dir)) || !(file_kind("$path/SKILL.md")? is .Some(.File)) { continue }
+            let packed: Option<str> = try pack("",path)
+            let .Some(text) = packed else { continue }
+            let meta = if dir == canonical { lock.get(name) ?? .Null } else { std.json.Value.Null }
+            let source = field(meta,"sourceUrl",field(meta,"source"))
+            let kind = if source == "" { "custom" } else if field(meta,"sourceType") == "github" { "vercel-skills" } else { "git" }
+            found.push(Discovery { id: sha(path), fingerprint: sha("$text:${meta.encode()}"), path, source_kind: kind,
+                source, plugin_id: "", slug: name.clone() })
+        }
+    }
+    for info in plugins() ?? [] {
+        let id = field(info,"id")
+        let .Ok(slug) = (try plugin_name(id)) else { continue }
+        if sql"SELECT count(*) FROM upstream_sources WHERE plugin_id=$id".scalar<i64>()? != 0 { continue }
+        found.push(Discovery { id: sha("plugin:$id"), fingerprint: sha(info.encode()), path: "", source_kind: "claude-plugin",
+            source: field(info,"marketplaceSource"), plugin_id: id, slug })
+    }
+    sql.tx_write(|mut tx: sql.Tx| {
+        let _ = tx.exec(sql"DELETE FROM discoveries WHERE dismissed=0")?
+        for d in found {
+            let _ = tx.exec(sql"DELETE FROM discoveries WHERE id=${d.id} AND fingerprint!=${d.fingerprint}")?
+            let _ = tx.exec(sql"INSERT OR IGNORE INTO discoveries VALUES(${d.id},${d.fingerprint},${d.path},${d.source_kind},${d.source},${d.plugin_id},${d.slug},0)")?
+        }
+    })?
+}
+
+fn adopt(c: Client, id: str, fingerprint: str, dismiss: bool)
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    find_discoveries(c)?
+    let .Some(d) = sql"SELECT * FROM discoveries WHERE id=$id AND dismissed=0".query_opt<Discovery>()? else { fail stale() }
+    if d.fingerprint != fingerprint { fail stale() }
+    if dismiss {
+        let _ = sql"UPDATE discoveries SET dismissed=1 WHERE id=$id".exec()?
+        return
+    }
+    if c.session.auth.role != "full" { fail forbidden() }
+    let slug = d.slug
+    if sql"SELECT count(*) FROM catalog WHERE slug=$slug".scalar<i64>()? != 0 { fail bad("Skill already in catalog") }
+    let enabled = true
+    let text = ""
+    if d.plugin_id != "" {
+        let info = plugin_info(d.plugin_id)?
+        if sha(info.encode()) != fingerprint { fail stale() }
+        enabled = (info.get("enabled") ?? .Null).as_bool() ?? false
+        publish_source(c, Fetch { source: plugin_source(d.plugin_id,d.source,info)? },-1)?
+    } else {
+        text = pack(c.root,d.path)?
+        let lock = skill_lock(c.home)?.get("skills") ?? .Null
+        let meta = if d.path == "${c.home}/.agents/skills/$slug" { lock.get(slug) ?? .Null } else { std.json.Value.Null }
+        if sha("$text:${meta.encode()}") != fingerprint { fail stale() }
+        if d.source_kind == "custom" { publish_dir(c,d.path,slug)? }
+        else {
+            let folder = field(meta,"skillPath").strip_suffix("/SKILL.md") ?? ""
+            let s = parse_source(d.source,folder,field(meta,"ref"))?
+            s.skill_id = slug.clone()
+            s.upstream_folder_hash = field(meta,"skillFolderHash")
+            s.resolved_commit = field(meta,"commit")
+            publish_source(c,Fetch { source: s, manifest: text.clone() },-1)?
+        }
+    }
+    sync(c)?
+    if d.path != "" {
+        if pack("",d.path)? != text || load_skill(slug)?.manifest != text { fail stale() }
+        let _ = sql"INSERT INTO installed VALUES(${d.path},${sha(text)},'')".exec()?
+        if d.path == "${c.home}/.agents/skills/$slug" {
+            for agent in c.agents {
+                if !(agent.skill_placement is .SymlinkToCanonical) || agent.reserved_entries.contains(slug) { continue }
+                let link = "${agent.skill_root}/$slug"
+                if !(file_kind(link)? is .Some(.Symlink)) { continue }
+                let target = std.sys.Fs.read_link(link)?
+                if target == d.path || target == std.path.relative(agent.skill_root,d.path) {
+                    let _ = sql"INSERT OR IGNORE INTO installed VALUES($link,${sha(text)},$target)".exec()?
+                }
+            }
+        }
+    }
+    set_enabled(c,slug,enabled)?
+    send_pending(c)?
+    find_discoveries(c)?
+}

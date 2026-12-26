@@ -1,0 +1,41 @@
+namespace transfuse
+
+fn save_source(id: str, kind: str, data: std.json.Value)
+needs { sql.Db, std.sys.Clock } fails { sql.Error, Problem } {
+    let j = data.get("upstream") ?? data.clone()
+    let plugin = field(j, "plugin_id")
+    let source = field(j, "source_url", plugin)
+    let sk = field(j, "source_kind", if kind == "claude_plugin" { "claude-plugin" } else { "git" })
+    if source == "" { fail bad("Missing upstream source") }
+    if kind == "claude_plugin" {
+        if sk != "claude-plugin" { fail bad("Expected Claude plugin") }
+        let _ = plugin_name(plugin)?
+        if sql"SELECT count(*) FROM upstream_sources WHERE plugin_id=$plugin AND skill_id!=$id".scalar<i64>()? > 0 { fail bad("Plugin already managed") }
+    } else if kind != "upstream" || !(sk == "git" || sk == "vercel-skills") || plugin != "" {
+        fail bad("Invalid source kind")
+    }
+    validate_path(field(j, "subpath"))?
+    store_source(Source { skill_id: id.clone(), source_kind: sk, source_url: source, subpath: field(j,"subpath"),
+        track_ref: field(j,"track_ref"), resolved_commit: field(j,"resolved_commit"), upstream_folder_hash: field(j,"upstream_folder_hash"),
+        plugin_id: plugin, marketplace_source: field(j,"marketplace_source"), last_checked_at: now(), version: field(j,"version") })?
+}
+
+fn upstream(root: str, m: Machine, id: str, j: std.json.Value) -> Reply
+needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let kind = sql"SELECT kind FROM skills WHERE skill_id=$id AND kind!='custom'".scalar<str>()?
+    let head = head_rev("skill", id)?
+    if number(j, "base_rev", head) != head { fail stale() }
+    if j.get_view("source_url") is .Some(_) || j.get_view("upstream") is .Some(_) || j.get_view("plugin_id") is .Some(_) || j.get_view("manifest") is .Some(_) {
+        if m.role != "full" { fail forbidden() }
+        save_source(id, kind, j)?
+        let _ = sql"DELETE FROM update_requests WHERE skill_id=$id".exec()?
+        if kind == "claude_plugin" { return publish(root, m, "plugin", id, head, "[]")? }
+        if j.get_view("manifest") is .Some(v) { return publish(root, m, "skill", id, head, v.encode())? }
+    } else {
+        let _ = sql"SELECT skill_id FROM upstream_sources WHERE skill_id=$id".scalar<str>()?
+        let _ = sql"INSERT OR REPLACE INTO update_requests VALUES($id,${field(j,"resolved_commit")},${field(j,"upstream_folder_hash")},${field(j,"version")})".exec()?
+    }
+    let _ = change(Event { kind: "upstream", id: id.clone(), op: "update", actor: m.machine_id.clone() })?
+    reply(202, "{}")
+}

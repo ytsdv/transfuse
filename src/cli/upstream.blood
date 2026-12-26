@@ -1,0 +1,145 @@
+namespace transfuse
+
+fn publish_source(c: Client, item: Fetch, base: i64, op: str = "")
+needs { SyncBackend, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError, std.os.Errno } {
+    let s = item.source
+    let id = s.skill_id
+    if !safe_name(id) { fail bad("Invalid slug") }
+    let kind = if s.plugin_id == "" { "upstream" } else { "claude_plugin" }
+    let key = if op == "" { secret()? } else { op.clone() }
+    let body = "{\"slug\":\"$id\",\"kind\":\"$kind\",\"base_rev\":$base,\"upstream\":${std.json.encode(s)},\"manifest\":${item.manifest}}"
+    if c.session.auth.role != "full" {
+        if base < 0 { fail forbidden() }
+        body = std.json.encode(UpdateRequest { skill_id: id.clone(), resolved_commit: s.resolved_commit.clone(),
+            upstream_folder_hash: s.upstream_folder_hash.clone(), version: s.version.clone() })
+    } else {
+        for f in decode<Vec<Entry>>(item.manifest)? {
+            let r = Call { method: "PUT", path: "/blobs/${f.hash}", token: c.session.auth.token.clone(), body: blob(c.root,f.hash)? }
+            let _ = checked(SyncBackend.send(r)?)?
+        }
+    }
+    let method = if base < 0 { "POST" } else { "PUT" }
+    let path = if base < 0 { "/skills" } else { "/skills/$id/upstream" }
+    let _ = checked(SyncBackend.send(request(method,path,c.session.auth.token,body: body,key: key))?)?
+}
+
+fn plugin_source(id: str, market: str, info: std.json.Value) -> Source fails { Problem } {
+    Source { skill_id: plugin_name(id)?, plugin_id: id.clone(), source_kind: "claude-plugin",
+        source_url: id.clone(), marketplace_source: field(info,"marketplaceSource",market), version: field(info,"version") }
+}
+
+struct Add { raw: str, selector: str, kind: str, market: str, commit: str = "", op: str = "", npx: bool = false }
+
+fn add_source(c: Client, args: Add)
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    if c.session.auth.role != "full" { fail forbidden() }
+    let raw = args.raw
+    let kind = args.kind
+    let item = if kind == "claude-plugin" || kind == "claude_plugin" {
+        let _ = plugin_name(raw)?
+        let info = plugin_info(raw)?
+        if info.is_null() { let _ = plugin("install",raw)? }
+        Fetch { source: plugin_source(raw,args.market,plugin_info(raw)?)? }
+    } else if args.npx && kind == "upstream" {
+        npx_fetch(c.root,raw,args.selector)?
+    } else if kind == "upstream" {
+        fetch(c.root,parse_source(raw,args.selector)?,true)?
+    } else { fail bad("Expected upstream or claude-plugin") }
+    if args.commit != "" && item.source.resolved_commit != args.commit { fail stale() }
+    publish_source(c,item,-1,args.op)?
+    sync(c)?
+    set_enabled(c,item.source.skill_id,true)?
+    send_pending(c)?
+}
+
+@derive(std.Json)
+struct Update { id: str, current: str, candidate: str, available: bool, status: str, error: str = "" }
+
+struct Review { candidate: str = "", op: str = "", npx: bool = false }
+
+fn check_one(c: Client, s: Source, apply: bool, review: Review = Review {}) -> Update
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let id = s.skill_id
+    let rev = load_skill(id)?.rev
+    let current = s.resolved_commit.clone()
+    let candidate = ""
+    let changed = false
+    let item = Fetch { source: s.clone() }
+    let known = true
+    if s.plugin_id != "" {
+        let info = plugin_info(s.plugin_id)?
+        current = field(info,"version",s.version)
+        candidate = field(info,"latestVersion",field(info,"availableVersion",s.version))
+        known = field(info,"latestVersion") != "" || field(info,"availableVersion") != "" || (info.get("updateAvailable") ?? .Null).is_bool()
+        if (!apply || review.candidate != "") && candidate == current {
+            let exe = claude_binary()
+            let data = run_tool(exe,["plugin","list","--available","--json"]) ?? "[]"
+            let listing = decode<std.json.Value>(data) ?? .Null
+            let available = listing.get("available") ?? .Null
+            for i in 0..available.len() {
+                let item = available.at(i) ?? .Null
+                if field(item,"pluginId") == s.plugin_id && field(item,"version") != "" {
+                    candidate = field(item,"version")
+                    known = true
+                }
+            }
+        }
+        changed = candidate != current || ((info.get("updateAvailable") ?? .Null).as_bool() ?? false)
+        if review.candidate != "" && candidate != review.candidate { fail stale() }
+        if apply {
+            if info.is_null() { fail bad("Enable $id before updating") }
+            let _ = plugin("update",s.plugin_id)?
+            candidate = required(plugin_info(s.plugin_id)?,"version")?
+            item.source.version = candidate.clone()
+            changed = candidate != s.version || candidate != current
+        }
+    } else {
+        if review.npx {
+            let raw = if s.track_ref == "" || s.track_ref == "HEAD" { s.source_url.clone() } else { "${s.source_url}@${s.track_ref}" }
+            item = npx_fetch(c.root,raw,id)?
+            changed = item.manifest != load_skill(id)?.manifest
+        } else { item = fetch(c.root,s,apply && c.session.auth.role == "full")? }
+        candidate = item.source.resolved_commit.clone()
+        if review.candidate != "" && candidate != review.candidate { fail stale() }
+        changed = changed || candidate != current || item.source.upstream_folder_hash != s.upstream_folder_hash
+    }
+    let status = if changed { "available" } else if !apply && !known { "unknown" } else { "current" }
+    if apply && changed {
+        publish_source(c,item,rev,review.op)?
+        status = if c.session.auth.role == "full" { "updated" } else { "requested" }
+    }
+    let value = if changed && status != "updated" { candidate.clone() } else { "" }
+    let _ = sql"UPDATE upstream_sources SET last_checked_at=${now()} WHERE skill_id=$id".exec()?
+    let _ = sql"INSERT OR REPLACE INTO candidates VALUES($id,$value,'')".exec()?
+    Update { id: id.clone(), current, candidate, available: changed, status }
+}
+
+fn updates(c: Client, args: Vec<str>)
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let apply = args[0] == "update"
+    let names: Vec<str> = []
+    for i in 1..args.len() { if args[i] != "--json" && args[i] != "--npx" { names.push(args[i].clone()) } }
+    sync(c)?
+    for id in names { if source_for(id)? is .None { fail bad("Unknown upstream skill $id") } }
+    let results: Vec<Update> = []
+    let failed = false
+    for s in sources()? {
+        if names.len() > 0 && !names.contains(s.skill_id) { continue }
+        let result = try { check_one(c,s,apply,Review { npx: args.contains("--npx") })? } catch {
+            Problem { message, .. } => {
+                failed = true
+                let _ = sql"INSERT OR REPLACE INTO candidates VALUES(${s.skill_id},'',$message)".exec()?
+                Update { id: s.skill_id.clone(), current: s.resolved_commit.clone(), candidate: "", available: false, status: "failed", error: message }
+            },
+            _ => ?,
+        }
+        if !args.contains("--json") { print_line("${result.id}  ${result.status}  ${result.candidate} ${result.error}")? }
+        results.push(move result)
+    }
+    if args.contains("--json") { print_line(std.json.encode(results))? }
+    if apply { sync(c)? }
+    if failed { fail bad("Upstream operation failed") }
+}

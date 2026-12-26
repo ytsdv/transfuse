@@ -20,7 +20,7 @@ fails { std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn send_pending(c: Client)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     try { sync(c)? } catch {
         Problem { status: 503, .. } => std.sys.Stdio.eprintln("Hub unavailable. Run sync to retry pending changes."),
@@ -32,7 +32,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 struct Drift { path: str, backup: str }
 
 fn agents_command(c: Client, args: Vec<str>)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process }
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let base = base_text()?
     let path = "${c.root}/AGENTS.local.md"
@@ -183,6 +183,16 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             for i in 1..args.len() { set_enabled(c, args[i], cmd == "enable")? }
             send_pending(c)?
         },
+        "add" => add_source(c,Add { raw: id.clone(), selector: flag(args,"--subpath",flag(args,"--skill")), kind: flag(args,"--kind","upstream"), market: flag(args,"--marketplace-source"), npx: args.contains("--npx") })?,
+        "discover" => {
+            find_discoveries(c)?
+            print_line(std.json.encode_pretty(discoveries()?))?
+        },
+        "adopt" | "dismiss" => {
+            let fingerprint = sql"SELECT fingerprint FROM discoveries WHERE id=$id AND dismissed=0".scalar<str>()?
+            adopt(c,id,flag(args,"--fingerprint",fingerprint),cmd == "dismiss")?
+        },
+        "check" | "update" => updates(c,args)?,
         "publish" | "import" => {
             publish_dir(c, id, flag(args, "--name", std.path.file_name(id) ?? ""))?
             send_pending(c)?

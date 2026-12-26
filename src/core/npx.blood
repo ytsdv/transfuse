@@ -1,0 +1,33 @@
+namespace transfuse
+
+// Stage delegated installs outside the managed home until the hub accepts the snapshot.
+fn npx_fetch(root: str, raw: str, name: str) -> Fetch
+needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process }
+fails { Problem, std.sys.IoError, std.os.Errno } {
+    if !safe_name(name) || name.starts_with("-") || raw.starts_with("-") || raw == "" { fail bad("Specify a source and --skill NAME") }
+    let stage = "$root/npx-${secret()?}"
+    std.sys.Fs.create_dir(stage)?
+    defer std.sys.Fs.remove_tree(stage)?
+    let cmd = std.sys.command(std.sys.Env.var("TRANSFUSE_NPX") ?? "npx")
+    cmd.cwd = stage.clone()
+    cmd.args = ["--yes","skills","add",raw.clone(),"--skill",name.clone(),"-g","--agent","codex","--yes","--json"]
+    let env: Vec<str> = ["HOME=$stage","USERPROFILE=$stage","CODEX_HOME=$stage/.codex","CLAUDE_CONFIG_DIR=$stage/.claude"]
+    for pair in std.sys.Env.vars() {
+        let (key,value) = pair
+        if key == "PATH" || key == "SystemRoot" || key == "TEMP" || key == "TMP" || key == "TMPDIR" { env.push("$key=$value") }
+    }
+    cmd.env = .Some(env)
+    cmd.timeout_ns = 120000000000
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { fail bad("Cannot run npx") }
+    if !(out.status is .Code { code: 0 }) { fail bad("npx skills failed. ${out.stderr.trim()}") }
+    let text = pack(root,"$stage/.agents/skills/$name")?
+    let skills = skill_lock(stage)?.get("skills") ?? .Null
+    let meta = skills.get(name) ?? .Null
+    let folder = field(meta,"skillPath").strip_suffix("/SKILL.md") ?? ""
+    let url = field(meta,"sourceUrl",raw)
+    let normalized = parse_source(url,folder) ?? Source { skill_id: name.clone(), source_kind: "vercel-skills", source_url: url }
+    let source = Source { skill_id: name.clone(), source_kind: normalized.source_kind, source_url: normalized.source_url,
+        track_ref: field(meta,"ref","HEAD"), subpath: folder, resolved_commit: field(meta,"commit"),
+        upstream_folder_hash: field(meta,"skillFolderHash") }
+    Fetch { source, manifest: text }
+}

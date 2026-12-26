@@ -1,6 +1,10 @@
 """Run with python3 tests/e2e.py /path/to/transfuse."""
 import concurrent.futures
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import plistlib
+import xml.etree.ElementTree as ET
+import tarfile
 import json
 import os
 from pathlib import Path
@@ -231,6 +235,375 @@ def edits_and_outbox(root, a, full, test_url):
     assert not json.loads(cli(a, "outbox"))
 
 
+class GitHub(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        rev = self.server.rev
+        if self.path == "/repos/org/repo/commits/main":
+            data = json.dumps(dict(sha=f"commit{rev}", commit=dict(tree=dict(sha="root")))).encode()
+        elif self.path == "/repos/org/repo/git/trees/root?recursive=1":
+            data = json.dumps(dict(tree=[
+                dict(type="tree", path="skills/native", sha=f"folder{rev}"),
+                dict(type="blob", path="skills/native/SKILL.md")])).encode()
+        elif self.path == f"/org/repo/tar.gz/commit{rev}":
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+                for name in ["README", "skills/native/SKILL.md", "skills/native/sub/data"]:
+                    entry = tarfile.TarInfo("repo/" + name)
+                    entry.size = 1
+                    archive.addfile(entry, io.BytesIO(str(rev).encode()))
+                if rev >= 3:
+                    entry = tarfile.TarInfo("repo/skills/native/link" if rev == 3 else "repo/skills/native/../escape")
+                    if rev == 3:
+                        entry.type = tarfile.SYMTYPE
+                        entry.linkname = "SKILL.md"
+                    archive.addfile(entry)
+            data = buf.getvalue()
+        else:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def upstream_tests(root, a, b, full):
+    with ThreadingHTTPServer(("127.0.0.1", 0), GitHub) as gh:
+        gh.rev = 1
+        base = f"http://127.0.0.1:{gh.server_port}"
+        os.environ.update(TRANSFUSE_GITHUB_API=base, TRANSFUSE_GITHUB_CODELOAD=base)
+        threading.Thread(target=gh.serve_forever, daemon=True).start()
+        try:
+            lock = a / ".agents/.skill-lock.json"
+            lock.parent.mkdir(exist_ok=True)
+            lock.write_text(json.dumps({"version": 3, "skills": {"other": {"x": 1}}, "meta": 42}))
+            cli(a, "add", "org/repo@main", "--skill", "native")
+            skill = a / ".agents/skills/native"
+            assert sorted(str(p.relative_to(skill)) for p in skill.rglob("*")) == ["SKILL.md", "sub", "sub/data"]
+            assert (skill / "SKILL.md").read_text() == "1"
+            entry = json.loads(lock.read_text())["skills"]["native"]
+            assert entry["source"] == "org/repo" and entry["skillPath"] == "skills/native/SKILL.md"
+            assert entry["skillFolderHash"] == "folder1"
+            assert not json.loads(cli(a, "check", "--json"))[0]["available"]
+            gh.rev = 2
+            assert json.loads(cli(a, "check", "--json"))[0]["candidate"] == "commit2"
+            assert json.loads(cli(b, "update", "native", "--json"))[0]["status"] == "requested"
+            assert json.load(get("snapshot", full))["requests"][0]["resolved_commit"] == "commit2"
+            cli(a, "update", "native")
+            assert (skill / "SKILL.md").read_text() == "2"
+            entry2 = json.loads(lock.read_text())["skills"]["native"]
+            assert entry2["skillFolderHash"] == "folder2" and entry2["installedAt"] == entry["installedAt"]
+            for gh.rev in [3, 4]:
+                rejected(a, "update", "native")
+                assert (skill / "SKILL.md").read_text() == "2"
+                assert not (skill.parent / "escape").exists()
+                assert json.load(get("snapshot", full))["upstream_sources"][0]["resolved_commit"] == "commit2"
+            cli(a, "disable", "native")
+            assert not skill.exists()
+            assert json.loads(lock.read_text()) == {"version": 3, "skills": {"other": {"x": 1}}, "meta": 42}
+        finally:
+            gh.shutdown()
+
+    repo = root / "repo"
+    (repo / "skills/sparse").mkdir(parents=True)
+    (repo / "skills/sparse/SKILL.md").write_text("git")
+    def git(*args):
+        return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "test")
+    bare = root / "bare.git"
+    git("clone", "-q", "--bare", ".", str(bare))
+    cli(a, "add", bare.as_uri(), "--skill", "sparse")
+    assert (a / ".agents/skills/sparse/SKILL.md").read_text() == "git"
+    assert json.loads(lock.read_text())["skills"]["sparse"]["skillFolderHash"] == git("rev-parse", "HEAD:skills/sparse")
+    cli(a, "disable", "sparse")
+
+    delegate = root / "npx"
+    delegate.write_text("""#!/bin/sh
+set -eu
+[ "$2" = skills ] && [ "$3" = add ] && [ "$6" = delegated ]
+mkdir -p "$HOME/.agents/skills/delegated"
+echo staged > "$HOME/.agents/skills/delegated/SKILL.md"
+echo '{"skills":{"delegated":{"sourceUrl":"org/project","skillPath":"other/delegated/SKILL.md","skillFolderHash":"tree","commit":"id"}}}' > "$HOME/.agents/.skill-lock.json"
+""")
+    delegate.chmod(0o700)
+    os.environ["TRANSFUSE_NPX"] = str(delegate)
+    cli(a, "add", "org/project", "--skill", "delegated", "--npx")
+    assert (a / ".agents/skills/delegated/SKILL.md").read_text() == "staged\n"
+    assert not json.loads(cli(a, "check", "delegated", "--npx", "--json"))[0]["available"]
+    cli(a, "disable", "delegated")
+    assert json.loads(lock.read_text())["skills"] == {"other": {"x": 1}}
+
+    mock = root / "claude"
+    mock.write_text("""#!/usr/bin/env python3
+import sys, json, os
+from pathlib import Path
+assert sys.argv[1] == "plugin"
+if sys.argv[2] == "disable" and sys.argv[-1] == "--json":
+    sys.exit("unknown option '--json'")
+assert sys.argv[2] == "disable" or sys.argv[-1] == "--json"
+p = Path(os.environ["HOME"]) / "plugins.json"
+action = sys.argv[2]
+with (p.parent / "actions").open("a") as out:
+    print(action, file=out)
+items = json.loads(p.read_text()) if p.exists() else []
+if action == "install":
+    items.append(dict(id=sys.argv[3], enabled=False, version="1", latestVersion="2"))
+if action in ("enable", "disable", "update"):
+    item = next(i for i in items if i["id"] == sys.argv[3])
+    if action == "update":
+        item["version"] = "2"
+    else:
+        item["enabled"] = action == "enable"
+if action != "list":
+    p.write_text(json.dumps(items))
+print(json.dumps(items))
+""")
+    mock.chmod(0o700)
+    os.environ["TRANSFUSE_CLAUDE"] = str(mock)
+    cli(a, "add", "rain@local", "--kind", "claude-plugin", "--marketplace-source", "org/market")
+    assert json.loads(cli(a, "check", "rain", "--json"))[0]["available"]
+    cli(a, "update", "rain")
+    cli(a, "disable", "rain")
+    cli(a, "enable", "rain")
+    assert {"list", "install", "enable", "disable", "update"} <= set((a / "actions").read_text().split())
+    assert not (a / ".agents/skills/rain").exists()
+    assert json.loads((a / "plugins.json").read_text())[0]["version"] == "2"
+    external = a / ".agents/skills/from-npx"
+    external.mkdir()
+    (external / "SKILL.md").write_text("external")
+    link = a / ".claude/skills/from-npx"
+    link.symlink_to(os.path.relpath(external, link.parent))
+    data = json.loads(lock.read_text())
+    data["skills"]["from-npx"] = dict(source="org/repo", sourceType="github",
+        sourceUrl="https://github.com/org/repo", ref="main", commit="external-commit",
+        skillPath="skills/from-npx/SKILL.md", skillFolderHash="external-tree",
+        installedAt="2026-01-01T00:00:00Z")
+    lock.write_text(json.dumps(data))
+    d, = json.loads(cli(a, "discover"))
+    assert d["source_kind"] == "vercel-skills"
+    cli(a, "adopt", d["id"])
+    assert link.is_symlink() and (link / "SKILL.md").read_text() == "external"
+    cli(a, "disable", "from-npx")
+    assert not link.is_symlink() and not external.exists()
+    assert "from-npx" not in json.loads(lock.read_text())["skills"]
+
+    path = a / ".agents/skills/unmanaged"
+    path.mkdir()
+    (path / "SKILL.md").write_text("original")
+    d, = json.loads(cli(a, "discover"))
+    (path / "SKILL.md").write_text("changed")
+    rejected(a, "adopt", d["id"], "--fingerprint", d["fingerprint"])
+    d, = json.loads(cli(a, "discover"))
+    cli(a, "adopt", d["id"])
+    assert not json.loads(cli(a, "discover"))
+    cli(a, "disable", "unmanaged")
+    assert not path.exists()
+
+
+
+class Rpc:
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(8)
+        self.sock.connect(str(path))
+        self.stream = self.sock.makefile("rb")
+        self.seq = 0
+        self.notices = []
+
+    def read(self):
+        size = int.from_bytes(self.stream.read(4), "big")
+        assert 0 < size <= 16777216, size
+        return json.loads(self.stream.read(size))
+
+    def call(self, method, expect=None, **params):
+        self.seq += 1
+        body = json.dumps(dict(jsonrpc="2.0", method=method, id=self.seq, params=params)).encode()
+        self.sock.sendall(len(body).to_bytes(4, "big") + body)
+        while True:
+            msg = self.read()
+            if "method" in msg:
+                self.notices.append(msg)
+                continue
+            assert msg["id"] == self.seq, msg
+            if expect:
+                assert msg["error"]["code"] == expect, msg
+                return msg["error"]
+            assert "result" in msg, msg
+            return msg["result"]
+
+    def wait(self, predicate):
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            msg = self.notices.pop(0) if self.notices else self.read()
+            if msg["method"] == "view.changed" and predicate(msg["params"]["replace"]):
+                return msg["params"]
+        raise AssertionError("Missing view change")
+
+    def close(self):
+        self.stream.close()
+        self.sock.close()
+
+
+def daemon_tests(root, a, b, full):
+    sock = a / ".config/transfuse/daemon.sock"
+    daemon = subprocess.Popen([exe, "daemon", "run"], env=environment(a))
+    try:
+        for _ in range(100):
+            if sock.exists():
+                break
+            assert daemon.poll() is None
+            time.sleep(.05)
+        assert sock.stat().st_mode & 0o777 == 0o600
+        assert json.loads(cli(a, "daemon", "status", "--json")) == {"running": True, "pid": daemon.pid}
+        assert "already running" in rejected(a, "daemon", "run")
+        rpc = Rpc(sock)
+        view = rpc.call("view.subscribe", version=1)
+        assert view["version"] == 1 and view["session"]["role"] == "full"
+        assert full not in json.dumps(view) and "poll_secret" not in json.dumps(view)
+        assert json.loads(cli(a, "status", "--json"))["role"] == "full"
+        doc = rpc.call("agents.read")
+        preview = rpc.call("agents.preview", target="codex", base=doc["base"], local="private", generation=3)
+        assert preview["generation"] == 3 and preview["bytes"] == len(preview["text"].encode())
+        assert preview["text"].startswith("<!-- transfuse:managed")
+        save = dict(local_hash=doc["local_hash"], text="private", op_id="private-1")
+        result = rpc.call("agents.saveLocal", **save)
+        assert result["status"] == "applied" and rpc.call("agents.saveLocal", **save) == result
+        assert (a / ".codex/AGENTS.md").read_text() == preview["text"]
+        rpc.call("agents.saveLocal", expect=-32004, local_hash=doc["local_hash"], text="stale", op_id="private-2")
+        assert "private" not in json.load(get("snapshot", full))["text"]
+        compiled = a / ".codex/AGENTS.md"
+        compiled.write_text(preview["text"] + "\ndrift")
+        rpc.call("sync.run", op_id="rescan")
+        state = rpc.call("view.subscribe", version=1)
+        codex = next(x for x in state["targets"] if x["id"] == "codex")
+        assert codex["drift"] and codex["backup"]
+        diff = rpc.call("agents.diff", target="codex", disk_hash=codex["disk_hash"])
+        assert "drift" in diff["additions"] and diff["hunks"]
+        rpc.call("agents.recover", target="codex", disk_hash=codex["disk_hash"],
+                 local_hash=rpc.call("agents.read")["local_hash"], choice="regenerate", op_id="recover")
+        assert compiled.read_text() == preview["text"]
+        inspect = rpc.call("skills.inspect", source=(root / "bare.git").as_uri())
+        assert inspect["commit"] and inspect["candidates"] == [dict(slug="sparse", subpath="skills/sparse")]
+        rpc.call("skills.add", source=(root / "bare.git").as_uri(), slug="sparse", commit="stale",
+                 op_id="add-stale", expect=-32004)
+        rpc.call("skills.setEnabled", id="sparse", enabled=True, op_id="toggle")
+        assert (a / ".agents/skills/sparse/SKILL.md").exists()
+        repo = root / "repo"
+        (repo / "skills/sparse/SKILL.md").write_text("new git")
+        subprocess.check_call(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=t@example.org",
+                               "commit", "-qam", "second"])
+        subprocess.check_call(["git", "-C", repo, "push", "-q", str(root / "bare.git"), "HEAD"])
+        report, = json.loads(cli(b, "update", "sparse", "--json"))
+        assert report["status"] == "requested"
+        rpc.wait(lambda v: any(x["id"] == "sparse" and x["rev"] == 2 for x in v["skills"]))
+        assert (a / ".agents/skills/sparse/SKILL.md").read_text() == "new git"
+        cli(a, "disable", "sparse")
+        assert not (a / ".agents/skills/sparse").exists()
+        pending = post("pair/start", "", {"name": "daemon-pair"})
+        event = rpc.wait(lambda v: any(x["code"] == pending["code"] for x in v["approvals"]))
+        assert event["cursor"] > view["cursor"]
+        pair = next(x for x in event["replace"]["approvals"] if x["code"] == pending["code"])
+        rpc.call("machines.decide", id=pair["id"], decision="approve", role="node", op_id="decide")
+        assert post("pair/poll", "", pending)["role"] == "node"
+        base_rev = doc["base_rev"]
+        post("docs/agents-base/revs", full, dict(base_rev=base_rev, text="theirs"))
+        cid = post("docs/agents-base/revs", full, dict(base_rev=base_rev, text="mine"), 409)["conflict_id"]
+        rpc.wait(lambda v: any(x["id"] == cid for x in v["conflicts"]))
+        details = rpc.call("conflicts.get", id=cid)
+        assert details["ours"] == "mine" and details["theirs"] == "theirs" and details["hunks"]
+        rpc.call("conflicts.resolve", id=cid, choice="theirs", head_rev=base_rev, op_id="stale", expect=-32004)
+        rpc.call("conflicts.resolve", id=cid, choice="ours", head_rev=base_rev + 1, op_id="resolve")
+        staged = root / "temp-skill"
+        staged.mkdir()
+        (staged / "SKILL.md").write_text("watch")
+        staged.rename(a / ".agents/skills/watched")
+        change = rpc.wait(lambda v: any(x["slug"] == "watched" for x in v["discoveries"]))
+        d, = change["replace"]["discoveries"]
+        rpc.call("skills.dismiss", id=d["id"], fingerprint=d["fingerprint"], op_id="dismiss")
+        assert json.loads(cli(a, "discover")) == []
+        (a / ".agents/skills/watched/SKILL.md").write_text("second")
+        change = rpc.wait(lambda v: any(x["slug"] == "watched" for x in v["discoveries"]))
+        d, = change["replace"]["discoveries"]
+        rpc.call("skills.adopt", id=d["id"], fingerprint=d["fingerprint"], op_id="adopt")
+        assert rpc.call("skills.get", id="watched")["placements"]
+        plug = a / "plugins.json"
+        plug.write_text(json.dumps(json.loads(plug.read_text()) + [dict(id="discovered@market", enabled=True, version="1")]))
+        (a / ".claude/plugins/installed_plugins.json").write_text("external")
+        change = rpc.wait(lambda v: any(x["plugin_id"] == "discovered@market" for x in v["discoveries"]))
+        d, = change["replace"]["discoveries"]
+        rpc.call("skills.adopt", id=d["id"], fingerprint=d["fingerprint"], op_id="plugin-adoption")
+        assert rpc.call("skills.get", id="discovered")["plugin_id"] == "discovered@market"
+        assert not (a / ".agents/skills/discovered").exists()
+        folder = root / "rpc-skill"
+        folder.mkdir()
+        (folder / "SKILL.md").write_text("first")
+        rpc.call("skills.publish", path=str(folder), slug="rpc-skill", base_rev=0, op_id="publish")
+        snapshot = json.load(get("snapshot", full))
+        manifest = next(x["manifest"] for x in snapshot["skills"] if x["slug"] == "rpc-skill")
+        (folder / "SKILL.md").write_text("second")
+        rpc.call("skills.publish", path=str(folder), slug="rpc-skill", base_rev=1, op_id="publish2")
+        other = next(x["manifest"] for x in snapshot["skills"] if x["slug"] == "sparse")
+        assert other != manifest
+        conflict = post("skills/rpc-skill/revs", full, dict(base_rev=1, manifest=json.loads(other)), 409)
+        cid = conflict["conflict_id"]
+        index = rpc.call("conflicts.get", id=cid)
+        assert index["paths"] == ["SKILL.md"]
+        content = rpc.call("conflicts.file", id=cid, path="SKILL.md")
+        assert (content["base"], content["ours"], content["theirs"]) == ("first", "new git", "second")
+        rpc.call("conflicts.abandon", id=cid, op_id="abandon")
+        rpc.close()
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=5)
+    assert not json.loads(cli(a, "daemon", "status", "--json"))["running"]
+
+
+
+def login_daemon(root, a, full):
+    home = root / "rpc"
+    sock = home / ".config/transfuse/daemon.sock"
+    daemon = subprocess.Popen([exe, "daemon", "run"], env=environment(home))
+    try:
+        for _ in range(100):
+            if sock.exists():
+                break
+            assert daemon.poll() is None
+            time.sleep(.05)
+        rpc = Rpc(sock)
+        assert rpc.call("view.subscribe", version=1)["session"]["state"] == "signed_out"
+        init = rpc.call("login.start", hub=url, name="cancelled", op_id="first")
+        rpc.call("login.cancel", attempt_id=init["attempt_id"], op_id="second")
+        cli(a, "machines", "deny", init["code"])
+        start = rpc.call("login.start", hub=url, name="paired", op_id="third")
+        assert "poll_secret" not in start
+        cli(a, "machines", "approve", start["code"])
+        msg = rpc.read()
+        assert msg["method"] == "login.progress" and msg["params"]["state"] == "ready", msg
+        assert rpc.read()["method"] == "view.reset"
+        assert rpc.call("view.subscribe", version=1)["session"]["role"] == "node"
+        rpc.call("machines.invite", expect=-32002, role="full", ttl_seconds=300, op_id="deny")
+        rpc.call("agents.saveBase", expect=-32002, base_rev=0, text="forbidden", op_id="bad")
+        rpc.close()
+        invite = post("invites", full, dict(role="full", ttl=60))
+        cli(home, "login", url, "--name", "redeemed", "--code", invite["code"])
+        assert json.loads(cli(home, "status", "--json"))["role"] == "full"
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=5)
+
+    def definition(platform):
+        return cli(home, "daemon", "install", "--print", "--platform", platform)
+    assert 'ExecStart="' + exe + '" daemon run' in definition("linux")
+    assert plistlib.loads(definition("macos").encode())["ProgramArguments"] == [exe, "daemon", "run"]
+    xml = ET.fromstring(definition("windows"))
+    assert xml.findtext(".//{*}Command") == exe and xml.findtext(".//{*}Arguments") == "daemon run"
+
+
+
 def exercise(root, code):
     a, b = root / "a", root / "b"
     cli(a, "login", url, "--name", "a", "--code", code)
@@ -276,6 +649,11 @@ def exercise(root, code):
             edits_and_outbox(root, a, full, test_url)
         finally:
             test_hub.shutdown()
+    cli(b, "sync")
+    seq = json.loads(cli(b, "status", "--json"))["last_seq"]
+    upstream_tests(root, a, b, full)
+    daemon_tests(root, a, b, full)
+    login_daemon(root, a, full)
     cli(b, "sync")
     seq = json.loads(cli(b, "status", "--json"))["last_seq"]
     src = root / "demo"

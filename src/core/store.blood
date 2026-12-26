@@ -9,6 +9,20 @@ CREATE TABLE IF NOT EXISTS account (
 CREATE TABLE IF NOT EXISTS catalog (
   skill_id TEXT PRIMARY KEY, slug TEXT UNIQUE, kind TEXT, rev INTEGER, manifest TEXT
 );
+CREATE TABLE IF NOT EXISTS upstream_sources (
+  skill_id TEXT PRIMARY KEY, source_kind TEXT, source_url TEXT, subpath TEXT, track_ref TEXT,
+  resolved_commit TEXT, upstream_folder_hash TEXT, plugin_id TEXT, marketplace_source TEXT,
+  last_checked_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS plugin_versions (skill_id TEXT PRIMARY KEY, version TEXT);
+CREATE TABLE IF NOT EXISTS discoveries (
+  id TEXT PRIMARY KEY, fingerprint TEXT, path TEXT, source_kind TEXT, source TEXT,
+  plugin_id TEXT, slug TEXT, dismissed INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS candidates (skill_id TEXT PRIMARY KEY, candidate TEXT, error TEXT);
+CREATE TABLE IF NOT EXISTS apply_errors (skill_id TEXT PRIMARY KEY, error TEXT);
+CREATE TABLE IF NOT EXISTS state (name TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, digest TEXT, receipt TEXT);
 CREATE TABLE IF NOT EXISTS cached_revs (
   skill_id TEXT, rev INTEGER, manifest TEXT NOT NULL, PRIMARY KEY (skill_id, rev)
 );

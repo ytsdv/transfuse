@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS upstream_sources (
   last_checked_at INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS plugin_versions (skill_id TEXT PRIMARY KEY, version TEXT);
+CREATE TABLE IF NOT EXISTS update_requests (skill_id TEXT PRIMARY KEY, resolved_commit TEXT, upstream_folder_hash TEXT, version TEXT);
 CREATE TABLE IF NOT EXISTS doc_revs (
   doc_id TEXT NOT NULL, rev INTEGER NOT NULL,
   parents_json TEXT, text_hash TEXT NOT NULL,

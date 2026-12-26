@@ -1,0 +1,89 @@
+namespace transfuse
+
+test "repository refs and skill selection preserve provenance" {
+    let source = parse_source("team/repo@feature/a","review")?
+    choose_folder(mut source,["tools/review/SKILL.md","skills/other/SKILL.md"])?
+    assert source.source_url == "https://github.com/team/repo"
+    assert source.track_ref == "feature/a" && source.subpath == "tools/review"
+    assert source.skill_id == "review"
+    let ssh = parse_source("ssh://git@host/project.git@v1.0","")?
+    assert ssh.source_url == "ssh://git@host/project.git" && ssh.track_ref == "v1.0"
+    assert parse_source("git@host:team/repo.git","")?.source_kind == "git"
+    assert (try parse_source("team/repo","../../secret")) is .Err(_)
+    assert (try parse_source("ext::tool","")) is .Err(_)
+    assert (try parse_source("https://secret@host/repo","")) is .Err(_)
+    assert (try parse_source("team/repo@--upload-pack","")) is .Err(_)
+    let ambiguous = parse_source("team/repo","")?
+    assert (try choose_folder(mut ambiguous,["a/SKILL.md","b/SKILL.md"])) is .Err(_)
+}
+
+test "plugin identity and revision are protected from node writes" {
+    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+        let a = first()?
+        let node = decode<Credentials>(enroll(Device { name: "node", os: "Linux", arch: "arm64" },"node")?.text())?
+        let body = r#"{"slug":"demo","kind":"claude_plugin","plugin_id":"demo@market","version":"1","marketplace_source":"org/repo"}"#
+        assert SyncBackend.send(request("POST","/skills",a.token,body: body))?.status == 200
+        let path = "/skills/demo/upstream"
+        let edit = r#"{"plugin_id":"demo@market","version":"2","base_rev":1}"#
+        assert SyncBackend.send(request("PUT",path,node.token,body: edit.clone()))?.status == 403
+        assert SyncBackend.send(request("PUT",path,node.token,body: "{\"version\":\"2\"}"))?.status == 202
+        assert source_for("demo")?.get()?.version == "1"
+        assert SyncBackend.send(request("PUT",path,a.token,body: edit.clone()))?.status == 200
+        assert SyncBackend.send(request("PUT",path,a.token,body: edit))?.status == 409
+        let s = snapshot("/hub",auth(node.token)?)?
+        assert s.skills[0].rev == 2 && s.skills[0].manifest == "[]"
+        assert (s.upstream_sources ?? [])[0].version == "2"
+        assert (s.requests ?? []).len() == 0
+    }
+}
+
+test "lock update preserves foreign data and rejects corrupt JSON" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let path = "$root/.agents/.skill-lock.json"
+        let original = r#"{"version":3,"notes":["keep"],"skills":{"foreign":{"unknown":true}}}"#
+        write_file(path,original)?
+        let s = parse_source("team/repo","skills/demo")?
+        s.skill_id = "demo"
+        s.upstream_folder_hash = "abc"
+        update_lock(root,s,true)?
+        let before = read_text(path)?
+        update_lock(root,s,true)?
+        assert read_text(path)? == before
+        update_lock(root,s,false)?
+        assert skill_lock(root)? == decode<std.json.Value>(original)?
+        write_file(path,"broken")?
+        let result: Option<()> = try update_lock(root,s,true)
+        assert result is .None && read_text(path)? == "broken"
+        assert !std.sys.Fs.exists("$path.lock")?
+    }
+}
+
+test "framing accepts partial UTF-8 messages and rejects oversized frames" {
+    let p = peer(-1)
+    frame(mut p,"one")?
+    frame(mut p,"é")?
+    assert p.tx.view_of()[3] == 3
+    p.rx.push_bytes(p.tx.view_range(0,5))
+    assert next_frame(mut p.rx)? is .None
+    p.rx.push_bytes(p.tx.view_range(5,p.tx.len()))
+    assert next_frame(mut p.rx)? == .Some("one")
+    assert next_frame(mut p.rx)? == .Some("é")
+    p.rx.push_u32_be(16777217)
+    assert (try next_frame(mut p.rx)) is .Err(_)
+}
+
+test "service definitions quote the executable for each manager" {
+    let linux = service_file("linux","/home/test","/a b/100%")?
+    assert linux.path == "/home/test/.config/systemd/user/transfuse.service"
+    assert linux.body.contains("ExecStart=\"/a b/100%%\" daemon run") && linux.body.contains("WantedBy=default.target")
+    let mac = service_file("macos","/Users/test","/a&b")?
+    assert mac.path.ends_with("/Library/LaunchAgents/dev.transfuse.daemon.plist")
+    assert mac.body.contains("<string>/a&amp;b</string><string>daemon</string><string>run</string>")
+    let windows = service_file("windows","C:/Users/test","C:/a&b/transfuse.exe")?
+    assert windows.body.contains("<Command>C:/a&amp;b/transfuse.exe</Command><Arguments>daemon run</Arguments>")
+    assert windows.body.contains("InteractiveToken") && windows.body.contains("LeastPrivilege")
+    assert (try service_file("linux","/home/test","/x\nExecStart=bad")) is .Err(_)
+}

@@ -103,9 +103,14 @@ needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError,
 fn import_diff(root: str, row: Applied) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     if file_kind(row.path)? is .Some(.Symlink) { fail bad("Cannot import a symbolic link. Use --regenerate") }
     let changed = read_text(row.path)?
+    let local = import_lines(row.content,changed,read_text("$root/AGENTS.local.md")?)
+    write_file("$root/AGENTS.local.md", local)?
+}
+
+fn import_lines(original: str, changed: str, initial: str) -> str {
+    let local = initial.clone()
     let lines = changed.split("\n")
-    let local = read_text("$root/AGENTS.local.md")?
-    for edit in diff.diff_lines(row.content, changed) {
+    for edit in diff.diff_lines(original, changed) {
         if edit.op is .Insert {
             for i in edit.b_start..edit.b_start+edit.b_len {
                 if local != "" && !local.ends_with("\n") { local.push("\n") }
@@ -114,5 +119,5 @@ fn import_diff(root: str, row: Applied) needs { std.sys.Fs } fails { std.sys.IoE
             }
         }
     }
-    write_file("$root/AGENTS.local.md", local)?
+    local
 }

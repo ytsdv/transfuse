@@ -102,7 +102,7 @@ fails { sql.Error, std.sys.IoError, Problem } {
 @derive(sql.Row, std.Json)
 struct Conflict {
     conflict_id: str, entity_kind: str, entity_id: str, base_rev: i64,
-    head_rev_at_detect: i64, incoming_json: str, detail_json: str
+    head_rev_at_detect: i64, incoming_json: str, detail_json: str, author_machine: str, created_seq: i64
 }
 
 fn head_rev(kind: str, id: str) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -137,7 +137,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if kind == "doc" {
         content = sha(incoming)
         save_blob(root, content, incoming)?
-    } else {
+    } else if kind != "plugin" {
         let files = decode<Vec<Entry>>(incoming)?
         content = manifest(files)?
         for f in files { let _ = blob(root, f.hash)? }
@@ -184,14 +184,15 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let status = "abandoned"
     if action == "resolve" {
         let choice = field(j, "choice")
+        let head = head_rev(c.entity_kind, c.entity_id)?
+        if head != number(j,"head_rev",c.head_rev_at_detect) { fail stale() }
         if choice != "theirs" {
-            if head_rev(c.entity_kind, c.entity_id)? != c.head_rev_at_detect { fail Problem { status: 409, message: "Head changed during resolution" } }
             let value = match choice {
                 "ours" => decode<str>(c.incoming_json)?,
                 "edit" => required(j, "content")?,
                 _ => fail bad("Invalid resolution"),
             }
-            let _ = publish(root, m, c.entity_kind, c.entity_id, c.head_rev_at_detect, value)?
+            let _ = publish(root, m, c.entity_kind, c.entity_id, head, value)?
         }
         status = "resolved"
     }

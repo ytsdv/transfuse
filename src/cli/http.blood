@@ -34,7 +34,7 @@ fails { http.ClientError, http.InvalidHeader, Problem } {
 }
 
 fn watch_stream(c: Client, since: i64) -> bool
-needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let connection: Option<http.HttpStream> = try open_stream(c.session.url, request("GET", "/events?since=$since", c.session.auth.token), true)
     let .Some(stream) = move connection else { return false }
@@ -62,7 +62,7 @@ layer HubHttp(url: str): SyncBackend needs { http.Tls, http.HostLookup, std.sys.
 }
 
 fn watch(c: Client)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     while true {
         let since = sql"SELECT last_seq FROM account".scalar<i64>()?

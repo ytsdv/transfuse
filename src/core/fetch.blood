@@ -1,0 +1,237 @@
+namespace transfuse
+
+struct Fetch { source: Source, manifest: str = "[]" }
+
+fn run_tool(program: str, args: Vec<str>, cwd: str = "") -> str
+needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = 120000000000
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { fail bad("Cannot run $program") }
+    if !(out.status is .Code { code: 0 }) { fail bad("$program failed. ${out.stderr.trim()}") }
+    out.stdout.trim()
+}
+
+fn parse_source(raw: str, selector: str, track: str = "") -> Source fails { Problem } {
+    let url = raw.strip_suffix("/") ?? raw.clone()
+    let ref = track.clone()
+    if (try url.rsplit_once("@")) is .Ok(parts) {
+        let prefix = parts.before.split("://")
+        if prefix[prefix.len()-1].contains("/") {
+            url = parts.before
+            ref = parts.after
+        }
+    }
+    if ref == "" { ref = "HEAD" }
+    validate_path(selector)?
+    validate_path(ref)?
+    if ref.starts_with("-") || url.starts_with("-") || url.contains("::") { fail bad("Invalid Git source") }
+    let repo = url.strip_prefix("https://github.com/") ?? url.clone()
+    let name = repo.strip_suffix(".git") ?? repo.clone()
+    let p = name.split("/")
+    if p.len() == 2 && safe_name(p[0]) && safe_name(p[1]) {
+        return Source { skill_id: "", source_kind: "vercel-skills", source_url: "https://github.com/$name", track_ref: ref, subpath: selector.clone() }
+    }
+    if !(url.starts_with("https://") || url.starts_with("ssh://") || url.starts_with("git@") || url.starts_with("file://") || url.starts_with("/") || allow_http(url)) {
+        fail bad("Expected owner/repo or Git URL")
+    }
+    if url.starts_with("https://") && url.contains("@") { fail bad("Use a Git credential helper") }
+    Source { skill_id: "", source_kind: "git", source_url: url, track_ref: ref, subpath: selector.clone() }
+}
+
+fn choose_folder(mut s: Source, paths: Vec<str>) fails { Problem } {
+    let selector = s.subpath.clone()
+    let found: Vec<str> = []
+    for path in paths {
+        let dir = if path == "SKILL.md" { "" } else { path.strip_suffix("/SKILL.md") ?? "" }
+        if (selector != "" && dir == selector) || (s.skill_id != "" && selector == "" && dir == "") { found = [dir.clone()]; break }
+        if selector == "" || dir.ends_with("/$selector") { found.push(dir.clone()) }
+    }
+    if found.len() == 0 && paths.contains("SKILL.md") {
+        let repo = std.path.file_name(s.source_url) ?? ""
+        if selector == (repo.strip_suffix(".git") ?? repo.clone()) { found.push("") }
+    }
+    if found.len() != 1 { fail bad("Select one skill with --skill NAME or --subpath PATH") }
+    s.subpath = found[0].clone()
+    validate_path(s.subpath)?
+    let name = if s.subpath == "" { std.path.file_name(s.source_url) ?? "" } else { std.path.file_name(s.subpath) ?? "" }
+    if s.skill_id == "" { s.skill_id = std.text.lower(name.strip_suffix(".git") ?? name.clone()) }
+    if !safe_name(s.skill_id) { fail bad("Invalid skill slug") }
+}
+
+fn git_tree(dir: str, mut s: Source) -> Vec<str> needs { std.sys.Process } fails { Problem } {
+    let _ = run_tool("git", ["init","-q"], dir)?
+    let _ = run_tool("git", ["remote","add","--","origin",s.source_url.clone()], dir)?
+    let track = if s.track_ref == "" { "HEAD" } else { s.track_ref.clone() }
+    let _ = run_tool("git", ["fetch","--depth=1","--filter=blob:none","--no-tags","--","origin",track], dir)?
+    s.resolved_commit = run_tool("git", ["rev-parse","FETCH_HEAD^{commit}"], dir)?
+    let tree = run_tool("git", ["ls-tree","-r","--name-only",s.resolved_commit.clone()], dir)?
+    let paths: Vec<str> = []
+    for line in tree.lines() { if line == "SKILL.md" || line.ends_with("/SKILL.md") { paths.push(line.clone()) } }
+    paths
+}
+
+fn git_fetch(root: str, source: Source, download: bool) -> Fetch
+needs { std.sys.Process, std.sys.Fs, std.sys.Random }
+fails { Problem, std.sys.IoError, std.os.Errno } {
+    let s = source.clone()
+    let dir = "$root/git-${secret()?}"
+    std.sys.Fs.create_dir(dir)?
+    defer std.sys.Fs.remove_tree(dir)?
+    let paths = git_tree(dir,mut s)?
+    choose_folder(mut s, paths)?
+    s.upstream_folder_hash = run_tool("git", ["rev-parse","${s.resolved_commit}:${s.subpath}"], dir)?
+    if !download { return Fetch { source: s } }
+    if s.subpath != "" {
+        let _ = run_tool("git", ["sparse-checkout","set","--cone","--skip-checks","--",s.subpath.clone()], dir)?
+    }
+    let _ = run_tool("git", ["checkout","--detach",s.resolved_commit.clone()], dir)?
+    std.sys.Fs.remove_tree("$dir/.git")?
+    let path = if s.subpath == "" { dir.clone() } else { "$dir/${s.subpath}" }
+    Fetch { source: s, manifest: pack(root, path)? }
+}
+
+fn download_bytes(url: str) -> Vec<u8>
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { Problem } {
+    let req = http.ClientRequest.new(.Get, url)
+    req = try { req.with_header("User-Agent","transfuse")? } catch { _ => fail bad("Invalid header") }
+    let cfg = http.StreamConfig { allow_http: allow_http(url), allow_private_ips: allow_http(url), max_body_bytes: .Some(67108864) }
+    let .Ok(stream) = (try http.HttpStream.open(req, cfg)) else { fail bad("Cannot fetch $url") }
+    defer stream.close()
+    if stream.status() != 200 { fail Problem { status: stream.status(), message: "Cannot fetch $url" } }
+    try { stream.read_all_bytes()? } catch { _ => fail bad("Incomplete upstream response") }
+}
+
+fn archive(root: str, folder: str, data: [u8]) -> str
+needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let invalid = bad("Unsafe or invalid tar archive")
+    let .Ok(raw) = (try std.compress.gzip.decompress(data, 268435456)) else { fail invalid }
+    let reader = tar.Reader.with_options(tar.Options { max_entry_bytes: 67108864 })
+    reader.push(raw)
+    reader.finish()
+    let top = ""
+    let path = ""
+    let bytes = std.bytes.Bytes.new()
+    let files: Vec<Entry> = []
+    loop {
+        let .Ok(step) = (try reader.next()) else { fail invalid }
+        match step {
+            .Entry { header } => {
+                if !(header.kind is .Regular || header.kind is .Directory) { fail invalid }
+                let first = header.path.split("/")[0].clone()
+                if top == "" { top = first.clone() }
+                if !safe_part(top) || top != first { fail invalid }
+                let prefix = if folder == "" { "$top/" } else { "$top/$folder/" }
+                path = if header.kind is .Regular { header.path.strip_prefix(prefix) ?? "" } else { "" }
+                validate_path(path)?
+                bytes.clear()
+            },
+            .Data { at, len } => {
+                if path != "" { bytes.push_bytes(reader.buffer()[at..at+len]) }
+            },
+            .EntryEnd => {
+                if path != "" {
+                    let hash = sha(bytes.view_of())
+                    put_blob(root, hash, bytes.view_of())?
+                    files.push(Entry { path: path.clone(), hash })
+                }
+            },
+            .End => break,
+            .NeedMore => fail invalid,
+        }
+    }
+    manifest(files)?
+}
+
+fn github_tree(mut s: Source) -> (Vec<str>,std.json.Value)
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env }
+fails { Problem } {
+    let .Ok(repo) = (try s.source_url.strip_prefix("https://github.com/")) else { fail bad("Use --npx for this source") }
+    let api_url = std.sys.Env.var("TRANSFUSE_GITHUB_API") ?? "https://api.github.com"
+    let base = "$api_url/repos/$repo"
+    let ref = if s.track_ref == "" { "HEAD" } else { s.track_ref.replace("%","%25").replace("/","%2F").replace("#","%23") }
+    let commit = decode<std.json.Value>(std.bytes.to_str(download_bytes("$base/commits/$ref")?) ?? "")?
+    s.resolved_commit = required(commit,"sha")?
+    let tree = ((commit.get("commit") ?? .Null).get("tree") ?? .Null)
+    let tree_id = field(tree, "sha", s.resolved_commit)
+    if !safe_name(tree_id) || !safe_name(s.resolved_commit) { fail bad("Invalid upstream commit") }
+    let listing = decode<std.json.Value>(std.bytes.to_str(download_bytes("$base/git/trees/$tree_id?recursive=1")?) ?? "")?
+    if (listing.get("truncated") ?? .Null).as_bool() ?? false { fail bad("GitHub tree is incomplete") }
+    let entries = listing.get("tree") ?? .Null
+    let paths: Vec<str> = []
+    for i in 0..entries.len() {
+        let entry = entries.at(i) ?? .Null
+        let path = field(entry,"path")
+        if path == "SKILL.md" || path.ends_with("/SKILL.md") { paths.push(path.clone()) }
+    }
+    s.upstream_folder_hash = field(listing,"sha",tree_id)
+    (paths,entries)
+}
+
+fn github_fetch(root: str, source: Source, download: bool) -> Fetch
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs }
+fails { Problem, std.sys.IoError } {
+    let s = source.clone()
+    let repo = s.source_url.strip_prefix("https://github.com/") ?? ""
+    let (paths,entries) = github_tree(mut s)?
+    choose_folder(mut s, paths)?
+    if s.subpath != "" { s.upstream_folder_hash = "" }
+    for i in 0..entries.len() {
+        let entry = entries.at(i) ?? .Null
+        if field(entry,"path") == s.subpath && field(entry,"type") == "tree" { s.upstream_folder_hash = required(entry,"sha")? }
+    }
+    if !safe_name(s.upstream_folder_hash) { fail bad("Missing upstream tree SHA") }
+    if !download { return Fetch { source: s } }
+    let host = std.sys.Env.var("TRANSFUSE_GITHUB_CODELOAD") ?? "https://codeload.github.com"
+    let bytes = download_bytes("$host/$repo/tar.gz/${s.resolved_commit}")?
+    let text = archive(root, s.subpath, bytes)?
+    Fetch { source: s, manifest: text }
+}
+
+fn fetch(root: str, s: Source, download: bool) -> Fetch
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+fails { Problem, std.sys.IoError, std.os.Errno } {
+    let _ = parse_source(s.source_url,s.subpath,s.track_ref)?
+    if s.source_kind == "vercel-skills" {
+        return try { github_fetch(root, s, download)? } catch {
+            Problem { status: 401 | 403 | 404, .. } => git_fetch(root,s,download)?,
+            _ => ?,
+        }
+    }
+    git_fetch(root, s, download)?
+}
+
+@derive(std.Json)
+struct Candidate { slug: str, subpath: str }
+
+fn inspect_source(root: str, raw: str) -> str
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+fails { Problem, std.sys.IoError, std.os.Errno } {
+    let source = parse_source(raw,"")?
+    let paths: Vec<str> = []
+    if source.source_kind == "vercel-skills" {
+        paths = try {
+            let (names,_) = github_tree(mut source)?
+            names
+        } catch {
+            Problem { status: 401 | 403 | 404, .. } => { source.source_kind = "git"; [] },
+            _ => ?,
+        }
+    }
+    if source.source_kind == "git" {
+        let dir = "$root/inspect-${secret()?}"
+        std.sys.Fs.create_dir(dir)?
+        defer std.sys.Fs.remove_tree(dir)?
+        paths = git_tree(dir,mut source)?
+    }
+    let candidates: Vec<Candidate> = []
+    for path in paths {
+        let s = source.clone()
+        choose_folder(mut s,[path.clone()])?
+        candidates.push(Candidate { slug: s.skill_id, subpath: s.subpath })
+    }
+    if candidates.len() == 0 { fail bad("No skills in repository") }
+    "{\"candidates\":${std.json.encode(candidates)},\"commit\":${std.json.encode(source.resolved_commit)}}"
+}

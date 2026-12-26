@@ -7,7 +7,19 @@ struct Skill { skill_id: str, slug: str, kind: str, rev: i64, manifest: str, tit
 struct Toggle { skill_id: str, enabled: i64, client_seq: i64 }
 
 @derive(std.Json)
-struct Snapshot { seq: i64, rev: i64, text: str, skills: Vec<Skill>, toggles: Vec<Toggle>, conflicts: Vec<Conflict>, pending_pairs: Vec<PendingPair> }
+struct Snapshot { seq: i64, rev: i64, text: str, skills: Vec<Skill>, toggles: Vec<Toggle>, conflicts: Vec<Conflict>, pending_pairs: Vec<PendingPair>,
+    upstream_sources: Option<Vec<Source>> = .None, requests: Option<Vec<UpdateRequest>> = .None,
+    history: Option<Vec<History>> = .None, machines: Option<Vec<Presence>> = .None, name: Option<str> = .None
+}
+
+@derive(sql.Row, std.Json)
+struct UpdateRequest { skill_id: str, resolved_commit: str, upstream_folder_hash: str, version: str }
+
+@derive(sql.Row, std.Json)
+struct Presence { id: str, name: str, os: str, arch: str, role: str, last_seen: i64, last_seq: i64, revoked_at: Option<i64>, online: bool }
+
+@derive(sql.Row, std.Json)
+struct History { seq: i64, at: i64, actor: str, kind: str, entity_id: str, op: str, rev: Option<i64> }
 
 @derive(sql.Row, std.Json)
 struct Change { seq: i64, entity_kind: str, entity_id: str, op: str, machine_id: str }
@@ -33,7 +45,17 @@ fails { sql.Error, std.sys.IoError, Problem } {
     }
     let rev = head_rev("doc", "agents-base")?
     let text = if rev == 0 { "" } else { std.bytes.to_str(blob(root, revision(root, "doc", "agents-base", rev)?)?) ?? "" }
-    Snapshot { seq: latest()?, rev, text, skills, toggles, conflicts, pending_pairs }
+    let sources = sources()?
+    let machines: Vec<Presence> = []
+    let requests: Vec<UpdateRequest> = []
+    if m.role == "full" {
+        machines = sql"SELECT machine_id AS id,display_name AS name,os,arch,role,last_seen_at AS last_seen,last_seq,revoked_at,(revoked_at IS NULL AND last_seen_at>=${now()-45}) AS online FROM machines ORDER BY created_at".query_as<Presence>()?
+        requests = sql"SELECT * FROM update_requests".query_as<UpdateRequest>()?
+    }
+    let history = sql"SELECT l.seq,l.created_at AS at,machine_id AS actor,entity_kind AS kind,entity_id,op,coalesce(d.rev,r.rev) AS rev FROM change_log l LEFT JOIN doc_revs d ON d.created_seq=l.seq LEFT JOIN skill_revs r ON r.created_seq=l.seq WHERE entity_kind!='pair' ORDER BY l.seq DESC LIMIT 50".query_as<History>()?
+    let name = sql"SELECT display_name FROM machines WHERE machine_id=${m.machine_id}".scalar_opt<str>()?
+    Snapshot { seq: latest()?, rev, text, skills, toggles, conflicts, pending_pairs, name,
+        upstream_sources: .Some(sources), requests: .Some(requests), history: .Some(history), machines: .Some(machines) }
 }
 
 fn param(path: str, key: str) -> i64 {
@@ -60,18 +82,6 @@ fails { sql.Error, Problem } {
     reply(200, "{}")
 }
 
-fn upstream(m: Machine, id: str, j: std.json.Value) -> Reply
-needs { sql.Db, std.sys.Clock }
-fails { sql.Error, Problem } {
-    let source = field(j, "source_url")
-    if source != "" {
-        if m.role != "full" { fail forbidden() }
-        let _ = sql"INSERT OR REPLACE INTO upstream_sources VALUES($id,${field(j,"source_kind","git")},$source,${field(j,"subpath")},${field(j,"track_ref")},${field(j,"resolved_commit")},${field(j,"upstream_folder_hash")},${field(j,"plugin_id")},${field(j,"marketplace_source")},${now()})".exec()?
-    } else if sql"SELECT count(*) FROM upstream_sources WHERE skill_id=$id".scalar<i64>()? == 0 { fail bad("Missing upstream source") }
-    let _ = change(Event { kind: "upstream", id: id.clone(), op: "update", actor: m.machine_id.clone() })?
-    reply(202, "{}")
-}
-
 fn mutate(root: str, m: Machine, r: Call, j: std.json.Value) -> Reply
 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
@@ -86,8 +96,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         return toggle(m, p[4], j)?
     }
     if r.method == "PUT" && p.len() == 4 && p[1] == "skills" && action == "upstream" {
-        let _ = sql"SELECT skill_id FROM skills WHERE skill_id=$id AND kind='upstream'".scalar<str>()?
-        return upstream(m, id, j)?
+        return upstream(root, m, id, j)?
     }
     if m.role != "full" { fail forbidden() }
     if r.method != "POST" { fail bad("Expected POST") }
@@ -104,6 +113,11 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         if !safe_name(slug) || slug != std.text.lower(slug) || !(kind == "custom" || kind == "upstream" || kind == "claude_plugin") { fail bad("Invalid slug or kind") }
         let seq = change(Event { kind: "skill", id: slug.clone(), op: "created", actor: actor.clone() })?
         let _ = sql"INSERT INTO skills VALUES($slug,$slug,$kind,${field(j,"title",slug)},${now()},$seq)".exec()?
+        if kind != "custom" && (j.get_view("upstream") is .Some(_) || field(j,"source_url") != "" || field(j,"plugin_id") != "") {
+            save_source(slug, kind, j)?
+            if kind == "claude_plugin" { return publish(root, m, "plugin", slug, 0, "[]")? }
+        }
+        if kind == "claude_plugin" && j.get_view("manifest") is .Some(_) { fail bad("Expected plugin metadata") }
         if j.get_view("manifest") is .Some(v) { return publish(root, m, "skill", slug, 0, v.encode())? }
         return reply(200, "{\"skill_id\":\"$slug\"}")
     }
@@ -116,7 +130,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         return reply(200, "{}")
     }
     if p[1] == "skills" && action == "revs" {
-        let _ = sql"SELECT skill_id FROM skills WHERE skill_id=$id".scalar<str>()?
+        let _ = sql"SELECT skill_id FROM skills WHERE skill_id=$id AND kind='custom'".scalar<str>()?
         let .Some(v) = j.get_view("manifest") else { fail bad("Missing manifest") }
         return publish(root, m, "skill", id, number(j, "base_rev"), v.encode())?
     }

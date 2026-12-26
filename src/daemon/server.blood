@@ -1,0 +1,244 @@
+namespace transfuse
+
+fn events(session: Session, initial: i64, changes: std.sync.Channel<str>)
+needs { std.tasks.Tasks, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cursor = initial
+    let token = session.auth.token
+    if token == "" { return }
+    while true {
+        let connection: Option<http.HttpStream> = try open_stream(session.url,request("GET","/events?since=$cursor",token),true)
+        if move connection is .Some(stream) {
+            defer stream.close()
+            if stream.status() == 401 { let _ = changes.try_send("revoked"); return }
+            if stream.status() == 200 && (stream.header("Content-Type") ?? "").starts_with("text/event-stream") {
+                let parser = http.SseParser.new()
+                let _ = changes.try_send("sse")
+                while (stream.next_sse(mut parser) ?? .None) is .Some(event) {
+                    cursor = std.num.parse_i64(event.id) ?? cursor
+                    let _ = changes.try_send("sse")
+                }
+            }
+        }
+        let poll: Option<Reply> = try transfer(session.url,request("GET","/sync/changes?since=$cursor&wait=25",token))
+        if poll is .Some(r) {
+            if r.status == 401 { let _ = changes.try_send("revoked"); return }
+            if r.status == 200 {
+                for row in decode<Vec<Change>>(r.text()) ?? [] { cursor = row.seq }
+                let _ = changes.try_send("long_poll")
+                continue
+            }
+        }
+        let _ = changes.try_send("interval")
+        if (try std.tasks.sleep(std.time.seconds(10))) is .Err(_) { return }
+    }
+}
+
+fn poll_login(mut d: Daemon, mut p: Peer)
+needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    if p.attempt == "" { return }
+    let state = "expired"
+    if now() < p.expires {
+        let result: Option<Reply> = try transfer(p.hub,request("POST","/pair/poll","",body: p.poll.clone()))
+        let .Some(r) = result else { return }
+        if r.status == 202 || r.status >= 500 { return }
+        if r.status == 200 {
+            enroll_client(mut d,p.hub,r)?
+            state = "ready"
+        } else if r.status == 403 { state = "denied" }
+    }
+    notify_peer(mut p,"login.progress","{\"attempt_id\":\"${p.attempt}\",\"state\":\"$state\",\"expires_at\":${p.expires},\"reason\":null}")?
+    p.attempt = ""
+    p.poll = ""
+}
+
+fn refresh(mut d: Daemon)
+needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    if d.client.session.auth.token == "" || d.revoked { return }
+    d.client.agents = detected(d.client.home)?
+    let c = d.client
+    provide { HubHttp(c.session.url) } {
+        sync(c)?
+        d.last_ok = .Some(now())
+        d.error = .None
+        for pending in cached_snapshot()?.requests ?? [] {
+            if source_for(pending.skill_id)? is .Some(s) {
+                if s.plugin_id != "" {
+                    if pending.version == "" || plugin_info(s.plugin_id)?.is_null() { continue }
+                    let result = check_one(c,s,true)?
+                    if result.status == "updated" { sync(c)? }
+                    continue
+                }
+                let item = fetch(c.root,s,true)?
+                if pending.resolved_commit != "" && item.source.resolved_commit != pending.resolved_commit { continue }
+                if pending.upstream_folder_hash != "" && item.source.upstream_folder_hash != pending.upstream_folder_hash { continue }
+                let skill = load_skill(s.skill_id)?
+                if item.source.resolved_commit == s.resolved_commit && item.source.upstream_folder_hash == s.upstream_folder_hash {
+                    let _ = api(c,"PUT","/skills/${s.skill_id}/upstream","{\"base_rev\":${skill.rev},\"upstream\":${std.json.encode(s)}}")?
+                } else { publish_source(c,item,skill.rev)? }
+                sync(c)?
+            }
+        }
+    }
+}
+
+fn watch_roots(home: str, mut watcher: watch.Watch)
+needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let claude = claude_home(home)
+    let roots = ["$home/.agents","$home/.agents/skills","$claude/skills","$claude/plugins"]
+    for dir in roots {
+        if dir.starts_with("$home/.agents") || std.sys.Fs.exists(claude)? { std.sys.Fs.make_dir_all(dir)? }
+        if std.sys.Fs.exists(dir)? { let _ = watcher.attach(dir) }
+    }
+}
+
+fn serve_clients(mut d: Daemon, mut peers: Vec<Peer>, mut listener: i64, mut watcher: watch.Watch, changes: std.sync.Channel<str>)
+needs { sql.Db, Transport, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let root = d.client.root.clone()
+    let machine = d.client.session.auth.machine_id.clone()
+    let next_sync = 0i64
+    let next_scan = 0i64
+    let tick = 0i64
+    let dirty = true
+    while d.client.session.auth.machine_id == machine {
+        let events: Vec<watch.Event> = []
+        let overflow: Vec<watch.Overflow> = []
+        if watcher.next_batch(mut events,25)? > 0 || watcher.take_overflow(mut overflow) > 0 { next_scan = 0 }
+        let time = now()
+        while changes.try_recv() is .Ok(mode) {
+            if mode == "revoked" { d.revoked = true }
+            d.transport = mode
+            next_sync = 0
+        }
+        if time >= next_sync {
+            try { refresh(mut d)? } catch {
+                Problem { status, message } => {
+                    d.error = .Some(message)
+                    if status == 401 { d.revoked = true }
+                },
+                _ => { std.sys.Stdio.eprintln("Cannot apply snapshot"); d.error = .Some("Cannot apply snapshot") },
+            }
+            next_sync = time + if d.error is .Some(_) { 10 } else { 60 }
+            dirty = true
+        }
+        if time >= next_scan {
+            try { find_discoveries(d.client)? } catch {
+                Problem { message, .. } => std.sys.Stdio.eprintln(message),
+                _ => std.sys.Stdio.eprintln("Cannot scan skills"),
+            }
+            next_scan = time+30
+            dirty = true
+        }
+        if peers.len() < 64 {
+            let fd = Transport.accept(listener)
+            if fd >= 0 {
+                peers.push(peer(fd))
+                if std.os.target() is .Windows {
+                    listener = Transport.listen(endpoint(root),0)
+                    if listener < 0 { fail bad("Cannot create named pipe") }
+                }
+            }
+        }
+        for p in mut peers {
+            try {
+                pump(mut p)?
+                while next_frame(mut p.rx)? is .Some(text) {
+                    process_rpc(mut d,mut p,text)?
+                    dirty = true
+                    if d.client.session.auth.machine_id != machine { break }
+                }
+                if p.pending.len() > 0 { finish_operations(mut p)? }
+                if tick != time { poll_login(mut d,mut p)? }
+            } catch {
+                Problem { message, .. } => {
+                    if message != "Disconnected" { std.sys.Stdio.eprintln(message) }
+                    Transport.close(p.fd)
+                    p.fd = -1
+                },
+                _ => ?,
+            }
+            if d.client.session.auth.machine_id != machine { break }
+        }
+        peers.retain { p => p.fd >= 0 }
+        if d.client.session.auth.machine_id != machine {
+            for p in mut peers {
+                if p.subscribed { notify_peer(mut p,"view.reset","{}")? }
+                p.subscribed = false
+                p.attempt = ""
+                p.poll = ""
+            }
+            return
+        }
+        if dirty || tick != time {
+            let view = view_state(d)?
+            let hash = sha(view)
+            for p in mut peers {
+                if !p.subscribed || p.last == hash { continue }
+                p.cursor += 1
+                p.last = hash.clone()
+                if (try notify_peer(mut p,"view.changed","{\"cursor\":${p.cursor},\"replace\":$view}")) is .Err(_) {
+                    Transport.close(p.fd)
+                    p.fd = -1
+                }
+            }
+            peers.retain { p => p.fd >= 0 }
+            dirty = false
+        }
+        tick = time
+    }
+}
+
+fn daemon(home: str, root: str)
+needs { sql.Db, std.tasks.Tasks, Transport, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let path = endpoint(root)
+    if !(std.os.target() is .Windows) {
+        if file_kind(path)? is .Some(.Other) { std.sys.Fs.remove(path)? }
+    }
+    let listener = Transport.listen(path,1)
+    if listener < 0 { fail bad("Cannot listen at $path") }
+    defer { Transport.close(listener) }
+    let peers: Vec<Peer> = []
+    defer close_peers(peers)
+    let raw = read_text("$root/credentials")?
+    let session = if raw == "" { Session { url: "", auth: Credentials { machine_id: "", token: "", role: "" } } } else { decode<Session>(raw)? }
+    let c = Client { home: home.clone(), root: root.clone(), session, agents: detected(home)? }
+    local_schema()?
+    if c.session.auth.token != "" { use_account(c)? }
+    let d = Daemon { client: c }
+    let watcher = watch.Watch.open(watch.Config { ignore: [".skill-lock.json.lock",".git"], coalesce_ms: 100, gitignore: false })?
+    defer watcher.close()
+    watch_roots(home,mut watcher)?
+    while true {
+        let channel = std.sync.Channel.new<str>(16)
+        defer channel.release()
+        let current = d.client.session.clone()
+        let since = cached_snapshot()?.seq
+        scope {
+            let worker = fork { events(current,since,channel) }
+            defer std.tasks.Task.cancel(move worker)
+            serve_clients(mut d,mut peers,mut listener,mut watcher,channel)?
+        }
+    }
+}
+
+fn close_peers(peers: Vec<Peer>) needs { Transport } {
+    for p in peers { Transport.close(p.fd) }
+}
+
+fn finish_operations(mut p: Peer) needs { sql.Db } fails { sql.Error, Problem } {
+    let pending: Vec<PendingOp> = []
+    for op in p.pending {
+        let error = sql"SELECT error FROM outbox WHERE idem=${op.id}".scalar_opt<str>()?
+        if error == .Some("") { pending.push(op.clone()); continue }
+        let conflict = sql"SELECT value FROM state WHERE name=${"conflict:${op.id}"}".scalar_opt<str>()?
+        let status = if conflict is .Some(_) || error is .Some(_) { "failed" } else { "applied" }
+        let receipt = std.json.encode(Receipt { op_id: op.id.clone(), status: status.clone() })
+        let _ = sql"UPDATE operations SET receipt=$receipt WHERE id=${op.id}".exec()?
+        let data = "{\"op_id\":${std.json.encode(op.id)},\"entity_id\":${std.json.encode(op.entity)},\"status\":\"$status\",\"error\":${std.json.encode(error ?? conflict ?? "")}}"
+        notify_peer(mut p,"operation.finished",data)?
+    }
+    p.pending = pending
+}

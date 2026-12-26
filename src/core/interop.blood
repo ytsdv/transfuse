@@ -1,0 +1,133 @@
+namespace transfuse
+
+fn sources() -> Vec<Source> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT u.*,coalesce(v.version,'') AS version FROM upstream_sources u LEFT JOIN plugin_versions v ON v.skill_id=u.skill_id ORDER BY u.skill_id".query_as<Source>()?
+}
+
+fn source_for(id: str) -> Option<Source> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT u.*,coalesce(v.version,'') AS version FROM upstream_sources u LEFT JOIN plugin_versions v ON v.skill_id=u.skill_id WHERE u.skill_id=$id".query_opt<Source>()?
+}
+
+fn replace_field(j: std.json.Value, key: str, value: std.json.Value) -> std.json.Value fails { Problem } {
+    let o = std.json.object()
+    if j is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != key { o.push(keys[i], values[i]) } }
+    } else { fail bad("Expected a JSON object") }
+    if !value.is_null() { o.push(key, value) }
+    o.finish()
+}
+
+@derive(std.Json)
+struct LockEntry {
+    source: str, sourceType: str, sourceUrl: str, skillPath: str, skillFolderHash: str,
+    installedAt: str, updatedAt: str, ref: str, commit: str
+}
+
+fn skill_lock(home: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let path = "$home/.agents/.skill-lock.json"
+    if file_kind(path)? is .None { return decode<std.json.Value>("{\"version\":3,\"skills\":{}}")? }
+    if !(file_kind(path)? is .Some(.File)) { fail bad("Expected a regular skill lockfile") }
+    decode<std.json.Value>(read_text(path)?)?
+}
+
+fn update_lock(home: str, s: Source, enabled: bool)
+needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let path = "$home/.agents/.skill-lock.json"
+    let mutex = "$path.lock"
+    let until = std.sys.Clock.now() + 3000000000
+    loop {
+        try {
+            let fd = std.sys.Fs.open(mutex, .CreateNew)?
+            std.sys.Fs.close_quiet(move fd)
+            break
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                if std.sys.Clock.now() >= until { fail bad("Skill lockfile is busy") }
+                std.sys.Clock.sleep(std.time.millis(40))
+            },
+            _ => ?,
+        }
+    }
+    defer std.sys.Fs.remove(mutex)?
+    let lock = skill_lock(home)?
+    let skills = lock.get("skills") ?? std.json.object().finish()
+    let old = skills.get(s.skill_id) ?? .Null
+    if !enabled && old.is_null() { return }
+    let entry = std.json.Value.Null
+    if enabled {
+        let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+        let source = s.source_url.strip_prefix("https://github.com/") ?? s.source_url.clone()
+        let kind = if s.source_kind == "vercel-skills" { "github" } else { "git" }
+        let file = if s.subpath == "" { "SKILL.md" } else { "${s.subpath}/SKILL.md" }
+        if field(old,"skillFolderHash") == s.upstream_folder_hash && field(old,"sourceUrl") == s.source_url && field(old,"skillPath") == file && field(old,"sourceType") == kind && field(old,"source") == source && field(old,"ref") == s.track_ref && field(old,"commit") == s.resolved_commit { return }
+        entry = decode<std.json.Value>(std.json.encode(LockEntry { source, sourceType: kind, sourceUrl: s.source_url.clone(),
+            skillPath: file, skillFolderHash: s.upstream_folder_hash.clone(), installedAt: field(old,"installedAt",stamp), updatedAt: stamp,
+            ref: s.track_ref.clone(), commit: s.resolved_commit.clone() }))?
+    }
+    write_file(path, std.json.encode_pretty(replace_field(lock,"skills",replace_field(skills,s.skill_id,entry)?)?))?
+}
+
+service PluginAdapter {
+    fn invoke(action: str, id: str) -> str fails { Problem }
+}
+
+layer Claude(exe: str): PluginAdapter needs { std.sys.Process } {
+    fn invoke(action: str, id: str) -> str fails { Problem } {
+        let args: Vec<str> = ["plugin",action.clone()]
+        if id != "" {
+            let _ = plugin_name(id)?
+            args.push(id.clone())
+        }
+        let json_args = args.clone()
+        json_args.push("--json")
+        try { run_tool(exe,json_args)? } catch {
+            Problem { message, .. } => {
+                if action == "list" || !message.contains("--json") || !message.contains("unknown option") { fail bad(message) }
+                run_tool(exe,args)?
+            },
+        }
+    }
+}
+
+fn claude_binary() -> str needs { std.sys.Env } {
+    std.sys.Env.var("TRANSFUSE_CLAUDE") ?? "claude"
+}
+
+fn plugin(action: str, id: str = "") -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let exe = claude_binary()
+    provide { Claude(exe) } { PluginAdapter.invoke(action,id)? }
+}
+
+fn plugins() -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let j = decode<std.json.Value>(plugin("list")?)?
+    let items = decode<Vec<std.json.Value>>((j.get("installed") ?? j.get("plugins") ?? j.clone()).encode())?
+    items.retain { item => field(item,"scope","user") == "user" }
+    items
+}
+
+fn plugin_info(id: str) -> std.json.Value needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    for item in plugins()? { if field(item,"id") == id { return item.clone() } }
+    .Null
+}
+
+fn apply_plugin(s: Source, enabled: bool)
+needs { sql.Db, std.sys.Env, std.sys.Process } fails { sql.Error, Problem } {
+    let id = s.plugin_id
+    let info = plugin_info(id)?
+    let key = "plugin:$id"
+    let applied = sql"SELECT value FROM state WHERE name=$key".scalar_opt<str>()? ?? ""
+    if enabled && !info.is_null() && s.version != "" && applied != s.version && field(info,"version") != s.version {
+        let _ = plugin("update",id)?
+        info = plugin_info(id)?
+    }
+    if info.is_null() {
+        if !enabled { return }
+        let _ = plugin("install",id)?
+        info = plugin_info(id)?
+        if info.is_null() { fail bad("Claude did not install $id") }
+    }
+    if enabled != ((info.get("enabled") ?? .Null).as_bool() ?? false) {
+        let _ = plugin(if enabled { "enable" } else { "disable" },id)?
+    }
+    if enabled { let _ = sql"INSERT OR REPLACE INTO state VALUES($key,${s.version})".exec()? }
+}

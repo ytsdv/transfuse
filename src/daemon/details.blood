@@ -1,0 +1,118 @@
+namespace transfuse
+
+@derive(std.Json)
+struct Hunk { op: str, a_start: u64, a_len: u64, b_start: u64, b_len: u64 }
+
+fn hunks(a: str, b: str) -> Vec<Hunk> {
+    let rows: Vec<Hunk> = []
+    for edit in diff.diff_lines(a,b) {
+        let op = match edit.op { .Insert => "insert", .Delete => "delete", _ => continue }
+        rows.push(Hunk { op, a_start: edit.a_start, a_len: edit.a_len, b_start: edit.b_start, b_len: edit.b_len })
+    }
+    rows
+}
+
+fn agents_rpc(c: Client, method: str, j: std.json.Value) -> str
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let path = "${c.root}/AGENTS.local.md"
+    let local = read_text(path)?
+    let hash = sha(local)
+    let rev = sql"SELECT max(rev) FROM docs".scalar_opt<i64>()? ?? 0
+    if method == "agents.read" {
+        return "{\"base\":${std.json.encode(base_text()?)},\"base_rev\":$rev,\"local\":${std.json.encode(local)},\"local_hash\":\"$hash\"}"
+    }
+    if method == "agents.saveBase" {
+        if c.session.auth.role != "full" { fail forbidden() }
+        if number(j,"base_rev") != rev { fail stale() }
+        queue_base(rev,required(j,"text")?,field(j,"op_id"))?
+        apply_docs(c)?
+        send_pending(c)?
+        return ""
+    }
+    if method == "agents.saveLocal" {
+        if required(j,"local_hash")? != hash { fail stale() }
+        write_file(path,required(j,"text")?)?
+        apply_docs(c)?
+        return ""
+    }
+    let id = required(j,"target")?
+    for a in registry(c.home,claude_home(c.home),std.sys.Env.var("CODEX_HOME") ?? "") {
+        if a.id != id { continue }
+        let row = target_row(a,true)?
+        if method == "agents.preview" {
+            let text = compile_instructions(a,required(j,"base")?,required(j,"local")?)
+            return "{\"target\":\"$id\",\"generation\":${number(j,"generation")},\"text\":${std.json.encode(text)},\"bytes\":${text.len()},\"max_bytes\":${row.max_bytes},\"shadow\":${row.shadow}}"
+        }
+        if required(j,"disk_hash")? != row.disk_hash { fail stale() }
+        let old = sql"SELECT * FROM applied WHERE path=${a.instruction_path} AND backup!=''".query_one<Applied>()?
+        if method == "agents.diff" {
+            let changed = if file_kind(old.path)? is .Some(.Symlink) { std.sys.Fs.read_link(old.path)? } else { read_text(old.path)? }
+            let additions = import_lines(old.content,changed,"")
+            return "{\"backup\":${std.json.encode(old.backup)},\"hunks\":${std.json.encode(hunks(old.content,changed))},\"additions\":${std.json.encode(additions)},\"before\":${std.json.encode(old.content)},\"after\":${std.json.encode(changed)}}"
+        }
+        if method != "agents.recover" { fail bad("Unknown operation") }
+        if required(j,"local_hash")? != hash { fail stale() }
+        let choice = required(j,"choice")?
+        if choice == "import" { import_diff(c.root,old)? }
+        else if choice != "regenerate" { fail bad("Invalid recovery choice") }
+        apply_docs(c,id)?
+        return ""
+    }
+    fail bad("Unknown target")
+}
+
+fn conflict_details(c: Client, j: std.json.Value, file: bool) -> str
+needs { SyncBackend } fails { Problem } {
+    let id = required(j,"id")?
+    let s = decode<Snapshot>(api(c,"GET","/snapshot")?.text())?
+    for conflict in s.conflicts {
+        if conflict.conflict_id != id { continue }
+        let incoming = decode<str>(conflict.incoming_json)?
+        let rev = s.rev
+        let base = ""
+        let ours = incoming.clone()
+        let theirs = s.text.clone()
+        if conflict.entity_kind == "doc" {
+            base = decode<DocConflict>(conflict.detail_json)?.base_text
+        } else {
+            let detail = decode<SkillConflict>(conflict.detail_json)?
+            let head: Vec<Entry> = []
+            for skill in s.skills {
+                if skill.skill_id == conflict.entity_id {
+                    rev = skill.rev
+                    head = decode<Vec<Entry>>(skill.manifest)?
+                }
+            }
+            let proposed = decode<Vec<Entry>>(incoming)?
+            let index: Vec<str> = []
+            for list in [detail.base_manifest.clone(),proposed.clone(),head.clone()] {
+                for f in list { if !index.contains(f.path) { index.push(f.path.clone()) } }
+            }
+            if !file {
+                return "{\"base_rev\":${conflict.base_rev},\"head_rev\":$rev,\"paths\":${std.json.encode(index)},\"conflicting_paths\":${std.json.encode(detail.conflicting_paths)},\"base\":${std.json.encode(detail.base_manifest)},\"ours\":$incoming,\"theirs\":${std.json.encode(head)}}"
+            }
+            let path = required(j,"path")?
+            if !index.contains(path) { fail bad("Unknown file") }
+            let hashes: Vec<str> = [lookup(detail.base_manifest,path),lookup(proposed,path),lookup(head,path)]
+            let contents: Vec<str> = []
+            for hash in hashes {
+                if hash == "" { contents.push(""); continue }
+                if !valid_hash(hash) { fail bad("Invalid blob") }
+                let bytes = api(c,"GET","/blobs/$hash")?.body
+                if sha(bytes) != hash { fail bad("Corrupt blob") }
+                if bytes.contains(0u8) || (try std.bytes.to_str(bytes)) is .Err(_) {
+                    return "{\"binary\":true,\"hashes\":${std.json.encode(hashes)},\"head_rev\":$rev}"
+                }
+                contents.push(std.bytes.to_str(bytes) ?? "")
+            }
+            base = contents[0].clone()
+            ours = contents[1].clone()
+            theirs = contents[2].clone()
+        }
+        let merge = diff.merge_lines_3way(base,ours,theirs,.{ style: .Diff3, ours_label: "ours", base_label: "base", theirs_label: "theirs" })
+        let draft = std.bytes.to_str(merge.bytes) ?? ""
+        return "{\"head_rev\":$rev,\"base_rev\":${conflict.base_rev},\"base\":${std.json.encode(base)},\"ours\":${std.json.encode(ours)},\"theirs\":${std.json.encode(theirs)},\"draft\":${std.json.encode(draft)},\"hunks\":${std.json.encode(hunks(theirs,draft))}}"
+    }
+    fail bad("Unknown conflict")
+}

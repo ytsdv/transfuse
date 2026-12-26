@@ -17,15 +17,15 @@ fn api(c: Client, method: str, path: str, data: str = "{}") -> Reply needs { Syn
 @derive(sql.Row, std.Json)
 struct Pending { position: i64, idem: str, method: str, path: str, body: str, error: str }
 
-fn queue(method: str, path: str, body: str, replace: bool = false)
+fn queue(method: str, path: str, body: str, replace: bool = false, op: str = "")
 needs { sql.Db, std.sys.Random }
 fails { sql.Error, std.os.Errno } {
-    let key = secret()?
+    let key = if op == "" { secret()? } else { op.clone() }
     if replace && sql"UPDATE outbox SET idem=$key,body=$body WHERE method=$method AND path=$path AND error=''".exec()? > 0 { return }
     let _ = sql"INSERT INTO outbox(idem,method,path,body) VALUES($key,$method,$path,$body)".exec()?
 }
 
-fn queue_base(rev: i64, text: str)
+fn queue_base(rev: i64, text: str, op: str = "")
 needs { sql.Db, std.sys.Random }
 fails { sql.Error, std.os.Errno, Problem } {
     let path = "/docs/agents-base/revs"
@@ -35,7 +35,7 @@ fails { sql.Error, std.os.Errno, Problem } {
             if sql"SELECT body FROM outbox WHERE path=$path AND error=''".scalar_opt<str>()? is .Some(body) {
                 base = number(decode<std.json.Value>(body)?, "base_rev")
             }
-            queue("POST", path, "{\"base_rev\":$base,\"text\":${std.json.encode(text)}}", true)?
+            queue("POST", path, "{\"base_rev\":$base,\"text\":${std.json.encode(text)}}", true, op)?
         }
     })?
 }
@@ -49,6 +49,8 @@ fails { sql.Error, std.sys.IoError, Problem } {
         if row.path.starts_with("/blobs/") { r.body = blob(c.root, row.body)? }
         let result = SyncBackend.send(r)?
         if result.status == 409 && result.text().contains("conflict_id") {
+            let conflict = required(decode<std.json.Value>(result.text())?,"conflict_id")?
+            let _ = sql"INSERT OR REPLACE INTO state VALUES(${"conflict:${row.idem}"},$conflict)".exec()?
             std.sys.Stdio.eprintln("Conflict ${result.text()}")
         } else if result.status >= 400 {
             let status = result.status
@@ -76,8 +78,8 @@ fn load_skill(name: str) -> Skill needs { sql.Db } fails { sql.Error } {
     sql"SELECT * FROM catalog WHERE slug=$name".query_one<Skill>()?
 }
 
-fn set_enabled(c: Client, name: str, enabled: bool)
-needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock }
+fn set_enabled(c: Client, name: str, enabled: bool, op: str = "")
+needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let skill = load_skill(name)?
     let id = skill.skill_id
@@ -89,10 +91,17 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             let n = std.num.max(std.sys.Clock.wall().ns/1000000, last + 1)
             let _ = sql"UPDATE account SET client_seq=$n".exec()?
             let _ = sql"INSERT OR REPLACE INTO toggles VALUES($id,$enabled,$n)".exec()?
-            queue("PUT", "/machines/$mid/skills/$id", "{\"enabled\":$enabled,\"client_seq\":$n}", true)?
+            queue("PUT", "/machines/$mid/skills/$id", "{\"enabled\":$enabled,\"client_seq\":$n}", true, op)?
         }
     })?
-    materialize(c.home, c.root, c.agents, skill, enabled)?
+    let _ = sql"DELETE FROM apply_errors WHERE skill_id=$id".exec()?
+    try { materialize(c.home, c.root, c.agents, skill, enabled)? } catch {
+        Problem { status, message } => {
+            let _ = sql"INSERT OR REPLACE INTO apply_errors VALUES($id,$message)".exec()?
+            fail Problem { status, message }
+        },
+        _ => ?,
+    }
 }
 
 fn apply_docs(c: Client, force: str = "")
@@ -111,7 +120,7 @@ needs { sql.Db, SyncBackend, std.sys.Fs }
 fails { sql.Error, std.sys.IoError, Problem } {
     for skill in s.skills {
         if !safe_name(skill.slug) || skill.skill_id != skill.slug { fail bad("Invalid skill") }
-        if skill.rev == 0 { continue }
+        if skill.rev == 0 || skill.kind == "claude_plugin" { continue }
         let files = decode<Vec<Entry>>(skill.manifest)?
         let _ = manifest(files)?
         for f in files {
@@ -123,6 +132,12 @@ fails { sql.Error, std.sys.IoError, Problem } {
     }
     sql.tx_write(|mut tx: sql.Tx| {
         let _ = tx.exec(sql"INSERT OR REPLACE INTO docs VALUES(${s.rev},${s.text})")?
+        let _ = tx.exec(sql"INSERT OR REPLACE INTO state VALUES('snapshot',${std.json.encode(s)})")?
+        let _ = tx.exec(sql"DELETE FROM upstream_sources")?
+        let _ = tx.exec(sql"DELETE FROM plugin_versions")?
+        provide { sql.InTx(tx.id()) } {
+            for source in s.upstream_sources ?? [] { store_source(source)? }
+        }
         let _ = tx.exec(sql"DELETE FROM catalog")?
         let _ = tx.exec(sql"DELETE FROM toggles")?
         for skill in s.skills {
@@ -140,7 +155,7 @@ fails { sql.Error, std.sys.IoError, Problem } {
 }
 
 fn sync(c: Client)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     flush(c)?
     let s = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?
@@ -148,14 +163,18 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     apply_docs(c)?
     for skill in s.skills {
         let enabled = sql"SELECT enabled FROM toggles WHERE skill_id=${skill.skill_id}".scalar_opt<i64>()? ?? 0
+        let _ = sql"DELETE FROM apply_errors WHERE skill_id=${skill.skill_id}".exec()?
         try { materialize(c.home, c.root, c.agents, skill, enabled == 1)? } catch {
-            Problem { message, .. } => std.sys.Stdio.eprintln(message),
+            Problem { message, .. } => {
+                let _ = sql"INSERT OR REPLACE INTO apply_errors VALUES(${skill.skill_id},$message)".exec()?
+                std.sys.Stdio.eprintln(message)
+            },
             _ => ?,
         }
     }
 }
 
-fn publish_dir(c: Client, dir: str, name: str)
+fn publish_dir(c: Client, dir: str, name: str, op: str = "")
 needs { sql.Db, std.sys.Fs, std.sys.Random }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if c.session.auth.role != "full" { fail forbidden() }
@@ -168,7 +187,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         provide { sql.InTx(tx.id()) } {
             for f in files { queue("PUT", "/blobs/${f.hash}", f.hash)? }
             let path = if known is .None { "/skills" } else { "/skills/$name/revs" }
-            queue("POST", path, "{\"slug\":\"$name\",\"manifest\":$text,\"base_rev\":$base}")?
+            queue("POST", path, "{\"slug\":\"$name\",\"manifest\":$text,\"base_rev\":$base}",false,op)?
         }
     })?
 }

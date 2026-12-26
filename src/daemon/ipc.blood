@@ -1,0 +1,116 @@
+namespace transfuse
+
+extern service Transport {
+    fn listen(path: [u8], first: i32) -> i64 = "tf_listen"
+    fn connect(path: [u8]) -> i64 = "tf_connect"
+    fn accept(fd: i64) -> i64 = "tf_accept"
+    fn read(fd: i64, mut bytes: [u8]) -> i64 = "tf_read"
+    fn write(fd: i64, bytes: [u8]) -> i64 = "tf_write"
+    fn close(fd: i64) = "tf_close"
+}
+
+const FRAME_LIMIT: u64 = 16777216
+
+fn endpoint(root: str) -> str {
+    if std.os.target() is .Windows { "\\\\.\\pipe\\transfuse-${sha(root)}" } else { "$root/daemon.sock" }
+}
+
+struct PendingOp { id: str, entity: str }
+
+struct Peer {
+    pending: Vec<PendingOp> = [],
+    fd: i64, rx: std.bytes.Bytes, tx: std.bytes.Bytes, subscribed: bool = false,
+    cursor: i64 = 0, last: str = "", attempt: str = "", hub: str = "", poll: str = "", expires: i64 = 0
+}
+
+fn peer(fd: i64) -> Peer { Peer { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }
+
+fn frame(mut p: Peer, text: str) fails { Problem } {
+    if text.len() > FRAME_LIMIT || p.tx.len() > FRAME_LIMIT * 2 { fail bad("IPC output limit exceeded") }
+    p.tx.push_u32_be(text.len().to_u32())
+    p.tx.push_str(text)
+}
+
+fn next_frame(mut rx: std.bytes.Bytes) -> Option<str> fails { Problem } {
+    if rx.len() < 4 { return .None }
+    let size = std.bytes.load_u32_be(rx.view_of(),0).to_u64()
+    if size > FRAME_LIMIT { fail bad("IPC message too large") }
+    if rx.len() < size+4 { return .None }
+    let .Ok(text) = (try std.bytes.to_str(rx.view_range(4,size+4))) else { fail bad("Invalid IPC text") }
+    rx.consume(size+4)
+    .Some(text)
+}
+
+fn pump(mut p: Peer) needs { Transport } fails { Problem } {
+    if p.tx.len() > 0 {
+        let n = Transport.write(p.fd,p.tx.view_of())
+        if n < 0 { fail bad("Disconnected") }
+        p.tx.consume(n.to_u64())
+    }
+    let start = p.rx.len()
+    p.rx.resize(start+65536,0)
+    let count = Transport.read(p.fd,mut p.rx.slice_mut(start,start+65536))
+    if count < 0 { fail bad("Disconnected") }
+    p.rx.truncate(start+count.to_u64())
+}
+
+fn notify_peer(mut p: Peer, method: str, data: str) fails { Problem } {
+    frame(mut p,"{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$data}")?
+}
+
+fn local_call(root: str, method: str, params: std.json.Value) -> std.json.Value
+needs { Transport, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let fd = Transport.connect(endpoint(root))
+    if fd < 0 { fail bad("Daemon is offline") }
+    defer Transport.close(fd)
+    let p = peer(fd)
+    let client = jsonrpc.Client.new()
+    let .Ok((_,body)) = (try client.call(method,params)) else { fail bad("Invalid RPC request") }
+    frame(mut p,body)?
+    let deadline = std.sys.Clock.now() + if method == "daemon.status" { 3000000000u64 } else { 310000000000u64 }
+    while std.sys.Clock.now() < deadline {
+        pump(mut p)?
+        while next_frame(mut p.rx)? is .Some(text) {
+            if (try jsonrpc.parse_message(text)) is .Ok(.Notification { notification }) {
+                if notification.method == "login.progress" {
+                    let info = decode<std.json.Value>(notification.params ?? "{}")?
+                    if field(info,"state") == "ready" { return info }
+                    fail bad("Pairing failed")
+                }
+                continue
+            }
+            let .Ok(responses) = (try client.receive(text)) else { fail bad("Invalid RPC response") }
+            if responses.len() != 1 { fail bad("Missing RPC response") }
+            if responses[0].error() is .Some(err) { fail bad(err.message) }
+            let .Ok(value) = (try responses[0].decode_result<std.json.Value>()) else { fail bad("Invalid RPC result") }
+            if method == "login.start" {
+                print_line("Pairing code ${field(value,"code")}")?
+                continue
+            }
+            return value
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail bad("Daemon timeout")
+}
+
+struct RpcReply { result: str, error: Option<jsonrpc.RpcError> = .None }
+
+impl jsonrpc.Handler for RpcReply {
+    fn call(mut h: RpcReply, _req: jsonrpc.RequestView, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+        if h.error is .Some(e) { fail e.clone() }
+        try { out.raw(h.result)? } catch { _ => fail jsonrpc.RpcError.internal_error("Invalid result") }
+    }
+    fn notify(mut _h: RpcReply, _req: jsonrpc.RequestView) {}
+}
+
+fn rpc_error(status: u16, message: str) -> RpcReply {
+    let (code,kind): (i32,str) = match status {
+        401 => (-32001,"unauthorized"), 403 => (-32002,"forbidden"), 503 => (-32003,"offline"),
+        409 => (-32004,"stale"), 410 => (-32005,"expired"), 422 => (-32006,"conflict"),
+        404 => (-32601,"method"), 500 => (-32603,"internal"), _ => (-32602,"invalid"),
+    }
+    let data = "{\"kind\":\"$kind\",\"retryable\":${status == 503}}"
+    if status == 422 { data = "{\"kind\":\"conflict\",\"retryable\":false,\"conflict_id\":${std.json.encode(message)}}" }
+    RpcReply { result: "", error: .Some(jsonrpc.RpcError { code, message: message.clone(), data: .Some(data) }) }
+}

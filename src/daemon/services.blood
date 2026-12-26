@@ -1,0 +1,58 @@
+namespace transfuse
+
+struct ServiceFile { path: str, body: str }
+
+fn xml_text(text: str) -> str {
+    text.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+}
+
+fn service_file(os: str, home: str, exe: str) -> ServiceFile fails { Problem } {
+    if exe.contains("\n") || exe.contains("\r") { fail bad("Invalid executable path") }
+    let xml = xml_text(exe)
+    let user_home = xml_text(home)
+    match os {
+        "linux" => {
+            let path = exe.replace("\\","\\\\").replace("\"","\\\"").replace("%","%%").replace("$","$$")
+            ServiceFile { path: "$home/.config/systemd/user/transfuse.service",
+                body: "[Unit]\nDescription=Transfuse daemon\n\n[Service]\nExecStart=\"$path\" daemon run\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n" }
+        },
+        "macos" => ServiceFile { path: "$home/Library/LaunchAgents/dev.transfuse.daemon.plist",
+            body: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>
+<key>Label</key><string>dev.transfuse.daemon</string>
+<key>ProgramArguments</key><array><string>$xml</string><string>daemon</string><string>run</string></array>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>$user_home/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>\n" },
+        "windows" => ServiceFile { path: "$home/.config/transfuse/task.xml",
+            body: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">
+<Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
+<Principals><Principal id=\"User\"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>
+<Actions Context=\"User\"><Exec><Command>$xml</Command><Arguments>daemon run</Arguments></Exec></Actions></Task>\n" },
+        _ => fail bad("Unsupported service manager"),
+    }
+}
+
+fn install_service(home: str, install: bool)
+needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { Problem, std.os.Errno, std.sys.IoError } {
+    let os = match std.os.target() { .MacOs => "macos", .Linux => "linux", .Windows => "windows", _ => fail bad("Unsupported OS") }
+    let file = service_file(os,home,std.os.self_path()?)?
+    if install { write_file(file.path,file.body)? }
+    if os == "linux" {
+        if install { let _ = run_tool("systemctl",["--user","daemon-reload"])? }
+        let _ = run_tool("systemctl",["--user",if install { "enable" } else { "disable" },"--now","transfuse.service"])?
+    } else if os == "macos" {
+        let domain = "gui/${std.os.current_euid() ?? 0}"
+        let _ = run_tool("launchctl",[if install { "bootstrap" } else { "bootout" },domain,file.path.clone()])?
+    } else if install {
+        let _ = run_tool("schtasks",["/Create","/TN","Transfuse","/XML",file.path.clone(),"/F"])?
+        let _ = run_tool("schtasks",["/Run","/TN","Transfuse"])?
+    } else {
+        let _ = run_tool("schtasks",["/End","/TN","Transfuse"]) ?? "Already stopped"
+        let _ = run_tool("schtasks",["/Delete","/TN","Transfuse","/F"])?
+    }
+    if !install {
+        if std.sys.Fs.exists(file.path)? { std.sys.Fs.remove(file.path)? }
+        if os == "linux" { let _ = run_tool("systemctl",["--user","daemon-reload"])? }
+    }
+}

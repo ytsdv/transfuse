@@ -1,0 +1,206 @@
+namespace transfuse
+
+layer Capture(output: std.sync.Shared<std.sync.Mutex<str>>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) {
+        std.sync.Shared.with_mutex(output, |mut text: str| { text.push(std.bytes.to_str(bytes) ?? "") })
+    }
+    ..
+}
+
+fn admin(c: Client, method: str, j: std.json.Value, op: str) -> str
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    if c.session.auth.role != "full" { fail forbidden() }
+    let id = field(j,"id")
+    if method != "machines.invite" && !safe_name(id) { fail bad("Invalid ID") }
+    if method == "conflicts.get" || method == "conflicts.file" { return conflict_details(c,j,method == "conflicts.file")? }
+    let body = "{}"
+    let path = match method {
+        "machines.invite" => {
+            let role = required(j,"role")?
+            role_check(role)?
+            body = "{\"role\":\"$role\",\"ttl\":${number(j,"ttl_seconds",600)}}"
+            "/invites"
+        },
+        "machines.revoke" => "/machines/$id/revoke",
+        "machines.decide" => {
+            let decision = required(j,"decision")?
+            if decision != "approve" && decision != "deny" { fail bad("Expected approve or deny") }
+            let code = ""
+            for pair in cached_snapshot()?.pending_pairs { if pair.pair_id == id && pair.expires_at > now() { code = pair.code.clone() } }
+            if code == "" { fail Problem { status: 410, message: "Request expired" } }
+            let role = field(j,"role","node")
+            role_check(role)?
+            body = "{\"role\":\"$role\"}"
+            "/pair/$code/$decision"
+        },
+        "conflicts.resolve" => {
+            if number(j,"head_rev") < 0 { fail bad("Expected head revision") }
+            body = j.encode()
+            if (j.get("content") ?? .Null).is_array() {
+                let content = manifest(decode<Vec<Entry>>((j.get("content") ?? .Null).encode())?)?
+                body = replace_field(j,"content",.Str { value: content })?.encode()
+            }
+            "/conflicts/$id/resolve"
+        },
+        "conflicts.abandon" => "/conflicts/$id/abandon",
+        _ => fail Problem { status: 404, message: "Unknown method" },
+    }
+    let result = checked(SyncBackend.send(request("POST",path,c.session.auth.token,body: body,key: op.clone()))?)?
+    if method == "machines.invite" {
+        return replace_field(decode<std.json.Value>(result.text())?,"expires_at",.from_i64(now()+number(j,"ttl_seconds",600)))?.encode()
+    }
+    sync(c)?
+    ""
+}
+
+fn operation(c: Client, method: str, j: std.json.Value, op: str) -> str
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let id = field(j,"id")
+    if method.starts_with("agents.") { return agents_rpc(c,method,j)? }
+    if method.starts_with("machines.") || method.starts_with("conflicts.") { return admin(c,method,j,op)? }
+    match method {
+        "cli.run" => {
+            let args = decode<Vec<str>>((j.get("args") ?? .Null).encode())?
+            if args.contains("--watch") || arg(args,0) == "login" { fail bad("Use the daemon subscription") }
+            let out = std.sync.Shared.new_mutex<str>("")
+            defer out.release_mutex()
+            provide { Capture(out) } { commands(c,args)? }
+            return std.json.encode(std.sync.Shared.with_mutex(out, |mut text: str| { text.clone() }))
+        },
+        "sync.run" => sync(c)?,
+        "skills.get" => return skill_details(c,id)?,
+        "skills.setEnabled" => {
+            let .Some(on) = (j.get("enabled") ?? .Null).as_bool() else { fail bad("Expected enabled") }
+            set_enabled(c,id,on,op)?
+            send_pending(c)?
+        },
+        "skills.inspect" => {
+            let raw = required(j,"source")?
+            if field(j,"kind") == "claude-plugin" {
+                return std.json.encode(plugin_source(raw,field(j,"marketplace_source"),plugin_info(raw)?)?)
+            }
+            return inspect_source(c.root,raw)?
+        },
+        "skills.add" => add_source(c,Add { raw: required(j,"source")?, selector: required(j,"slug")?, kind: field(j,"kind","upstream"),
+            market: field(j,"marketplace_source"), commit: required(j,"commit")?, op: op.clone() })?,
+        "skills.publish" => {
+            let slug = required(j,"slug")?
+            if (sql"SELECT rev FROM catalog WHERE slug=$slug".scalar_opt<i64>()? ?? 0) != number(j,"base_rev") { fail stale() }
+            publish_dir(c,required(j,"path")?,slug,op)?
+            send_pending(c)?
+        },
+        "skills.update" => {
+            if load_skill(id)?.rev != number(j,"rev") { fail stale() }
+            let .Some(s) = source_for(id)? else { fail bad("No upstream source") }
+            let _ = check_one(c,s,true,Review { candidate: required(j,"candidate")?, op: op.clone() })?
+            sync(c)?
+        },
+        "skills.adopt" | "skills.dismiss" => adopt(c,id,required(j,"fingerprint")?,method == "skills.dismiss")?,
+        _ => fail Problem { status: 404, message: "Unknown method" },
+    }
+    ""
+}
+
+fn login_rpc(mut d: Daemon, mut p: Peer, method: str, j: std.json.Value) -> str
+needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    if method == "login.cancel" {
+        if p.attempt == "" || p.attempt != required(j,"attempt_id")? { fail stale() }
+        p.attempt = ""
+        p.poll = ""
+        return ""
+    }
+    if method != "login.start" && method != "login.redeem" { fail bad("Unknown login method") }
+    if sql"SELECT count(*) FROM outbox".scalar<i64>()? != 0 { fail bad("Sync pending edits before login") }
+    let raw = required(j,"hub")?
+    let hub = raw.strip_suffix("/") ?? raw.clone()
+    let .Ok(parsed) = (try http.parse_url(hub)) else { fail bad("Invalid hub URL") }
+    if hub.contains("@") || (parsed.scheme is .Http && !allow_http(hub)) { fail bad("Use HTTPS or loopback") }
+    let path = if method == "login.start" { "/pair/start" } else { "/pair/redeem" }
+    let data = enrollment_data(required(j,"name")?,field(j,"code"))
+    let result = provide { HubHttp(hub) } { checked(SyncBackend.send(request("POST",path,"",body: data))?)? }
+    if method == "login.start" {
+        p.attempt = secret()?
+        p.hub = hub
+        p.poll = result.text()
+        p.expires = now()+300
+        let code = required(decode<std.json.Value>(p.poll)?,"code")?
+        return "{\"attempt_id\":\"${p.attempt}\",\"code\":${std.json.encode(code)},\"expires_at\":${p.expires}}"
+    }
+    enroll_client(mut d,hub,result)?
+    ""
+}
+
+fn enroll_client(mut d: Daemon, hub: str, result: Reply)
+needs { sql.Db, std.sys.Fs, std.sys.Random }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let updated = d.client.clone()
+    updated.session = Session { url: hub.clone(), auth: decode<Credentials>(result.text())? }
+    use_account(updated)?
+    save_session(updated.root,updated.session)?
+    d.client = updated
+    d.revoked = false
+    d.error = .None
+    d.last_ok = .None
+}
+
+fn dispatch_rpc(mut d: Daemon, mut p: Peer, req: jsonrpc.Request) -> str
+needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let method = req.method
+    let j = decode<std.json.Value>(req.params ?? "{}")?
+    if !j.is_object() { fail bad("Expected object parameters") }
+    if method == "daemon.status" { return "{\"running\":true,\"pid\":${std.sys.Process.pid()}}" }
+    if method == "view.subscribe" {
+        if number(j,"version") != 1 { fail bad("Unsupported view version") }
+        let state = view_state(d)?
+        p.subscribed = true
+        p.last = sha(state)
+        return "{\"version\":1,\"cursor\":${p.cursor},${state[1..state.len()]}"
+    }
+    let op = field(j,"op_id")
+    let digest = sha("$method:${j.encode()}")
+    if op != "" {
+        if sql"SELECT digest FROM operations WHERE id=$op".scalar_opt<str>()? is .Some(prev) {
+            if digest != prev { fail stale() }
+            return sql"SELECT receipt FROM operations WHERE id=$op".scalar<str>()?
+        }
+    }
+    let result = if method.starts_with("login.") { login_rpc(mut d,mut p,method,j)? } else {
+        if d.client.session.auth.token == "" || d.revoked { fail unauthorized() }
+        provide { HubHttp(d.client.session.url) } { operation(d.client,method,j,op)? }
+    }
+    if sql"SELECT value FROM state WHERE name=${"conflict:$op"}".scalar_opt<str>()? is .Some(cid) {
+        fail Problem { status: 422, message: cid.clone() }
+    }
+    let queued = sql"SELECT count(*) FROM outbox WHERE error='' AND idem=$op".scalar<i64>()? > 0
+    let status = if queued { "queued" } else { "applied" }
+    let receipt = std.json.encode(Receipt { op_id: op.clone(), status })
+    if queued { p.pending.push(PendingOp { id: op.clone(), entity: field(j,"id",field(j,"slug")) }) }
+    if op != "" && (result == "" || method == "machines.invite") {
+        let _ = sql"INSERT INTO operations VALUES($op,$digest,$receipt)".exec()?
+    }
+    if result == "" { receipt } else { result }
+}
+
+@derive(std.Json)
+struct Receipt { op_id: str, status: str }
+
+fn process_rpc(mut d: Daemon, mut p: Peer, text: str)
+needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { Problem } {
+    let response = RpcReply { result: "", error: .Some(jsonrpc.RpcError.invalid_request()) }
+    if (try jsonrpc.parse_message(text)) is .Ok(.Request { request }) {
+        response = try { RpcReply { result: dispatch_rpc(mut d,mut p,request)? } } catch {
+            Problem { status, message } => rpc_error(status,message),
+            sql.Error.NotFound => rpc_error(400,"Unknown record"),
+            std.sys.IoError { path, .. } => rpc_error(500,"I/O error at $path"),
+            std.os.Errno { .. } => rpc_error(500,"Operating system error"),
+            err => rpc_error(500,"Database error $err"),
+        }
+    }
+    let server = jsonrpc.Server.new(move response)
+    if server.handle_bytes(text) is .Some(bytes) { frame(mut p,bytes.to_str() ?? "")? }
+}

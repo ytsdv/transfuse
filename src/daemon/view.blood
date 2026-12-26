@@ -1,0 +1,149 @@
+namespace transfuse
+
+struct Daemon { client: Client, transport: str = "interval", last_ok: Option<i64> = .None, error: Option<str> = .None, revoked: bool = false }
+
+fn cached_snapshot() -> Snapshot needs { sql.Db } fails { sql.Error, Problem } {
+    let raw = sql"SELECT value FROM state WHERE name='snapshot'".scalar_opt<str>()?
+    if raw is .Some(text) { return decode<Snapshot>(text)? }
+    Snapshot { seq: 0, rev: 0, text: "", skills: [], toggles: [], conflicts: [], pending_pairs: [] }
+}
+
+@derive(std.Json)
+struct TargetRow {
+    id: str, name: str, detected: bool, path: str, format: str, max_bytes: u64,
+    shadow: bool, drift: bool, backup: Option<str>, disk_hash: str
+}
+
+fn target_row(a: AgentSpec, active: bool) -> TargetRow
+needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let path = a.instruction_path
+    let backup = sql"SELECT backup FROM applied WHERE path=$path AND backup!=''".scalar_opt<str>()?
+    let shadow = false
+    for name in a.shadow_paths { if std.sys.Fs.exists(name)? { shadow = true } }
+    let disk = match file_kind(path)? {
+        .Some(.File) => sha(std.sys.Fs.read(path)?),
+        .Some(.Symlink) => sha(std.sys.Fs.read_link(path)?),
+        _ => "",
+    }
+    TargetRow { id: a.id.clone(), name: a.display_name.clone(), detected: active, path: path.clone(),
+        format: if a.instruction_format is .Markdown { "markdown" } else { "mdc" }, max_bytes: a.max_instruction_bytes,
+        shadow, drift: backup is .Some(_), backup, disk_hash: disk }
+}
+
+@derive(std.Json)
+struct SkillRow {
+    id: str, slug: str, title: str, kind: str, source_kind: Option<str>, version: Option<str>,
+    rev: i64, enabled: bool, applied: bool, update: Option<str>, error: Option<str>
+}
+
+fn optional_text(s: str) -> Option<str> { if s == "" { .None } else { .Some(s.clone()) } }
+
+fn skill_row(c: Client, s: Skill) -> SkillRow needs { sql.Db } fails { sql.Error } {
+    let id = s.skill_id
+    let enabled = (sql"SELECT enabled FROM toggles WHERE skill_id=$id".scalar_opt<i64>()? ?? 0) == 1
+    let error = sql"SELECT error FROM apply_errors WHERE skill_id=$id".scalar_opt<str>()?
+    let path = "${c.home}/.agents/skills/$id"
+    let hash = sql"SELECT hash FROM installed WHERE path=$path".scalar_opt<str>()? ?? ""
+    let applied = error is .None && (if s.kind == "claude_plugin" { s.rev > 0 } else if enabled { hash == sha(s.manifest) } else { hash == "" })
+    let kind: Option<str> = .None
+    let version: Option<str> = .None
+    if source_for(id)? is .Some(source) {
+        kind = .Some(source.source_kind.clone())
+        version = optional_text(if s.kind == "claude_plugin" { source.version } else { source.resolved_commit })
+    }
+    let candidate = sql"SELECT candidate FROM candidates WHERE skill_id=$id AND candidate!=''".scalar_opt<str>()?
+    if error is .None { error = sql"SELECT error FROM candidates WHERE skill_id=$id AND error!=''".scalar_opt<str>()? }
+    SkillRow { id: id.clone(), slug: s.slug.clone(), title: s.title.clone(), kind: s.kind.clone(), source_kind: kind,
+        version, rev: s.rev, enabled, applied, update: candidate, error }
+}
+
+@derive(std.Json)
+struct Placement { agent: str, path: str, method: str, state: str, error: Option<str> }
+
+fn skill_details(c: Client, id: str) -> str needs { sql.Db } fails { sql.Error, Problem } {
+    let s = load_skill(id)?
+    let row = skill_row(c,s)?
+    let source = source_for(id)?
+    let placements: Vec<Placement> = []
+    for a in c.agents {
+        if a.reserved_entries.contains(id) { continue }
+        let method = "canonical"
+        let path = "${c.home}/.agents/skills/$id"
+        if s.kind == "claude_plugin" {
+            if a.plugin_adapter == "" { continue }
+            method = "plugin"
+            path = ""
+        } else if !(a.skill_placement is .ReadsCanonical) {
+            path = "${a.skill_root}/$id"
+            method = if a.skill_placement is .SymlinkToCanonical && !(std.os.target() is .Windows) { "symlink" } else { "copy" }
+        }
+        let state = if !row.applied { "pending" } else if row.enabled { "enabled" } else { "disabled" }
+        placements.push(Placement { agent: a.id.clone(), path, method, state, error: row.error.clone() })
+    }
+    let data = decode<std.json.Value>(std.json.encode(source))?
+    let obj = if data.is_null() { std.json.object().finish() } else { data }
+    let detail = replace_field(obj,"placements",decode<std.json.Value>(std.json.encode(placements))?)?
+    if s.kind != "claude_plugin" { detail = replace_field(detail,"bundle_hash",.Str { value: sha(s.manifest) })? }
+    detail = replace_field(detail,"id",.Str { value: id.clone() })?
+    replace_field(detail,"rev",.from_i64(s.rev))?.encode()
+}
+
+@derive(std.Json)
+struct Approval { id: str, code: str, name: str, os: str, arch: str, expires_at: i64 }
+
+@derive(std.Json)
+struct ConflictRow { id: str, kind: str, entity_id: str, base_rev: i64, head_rev_at_detect: i64, author: str, created_seq: i64 }
+
+@derive(std.Json)
+struct OutboxRow { op_id: str, subject: str, action: str, state: str, attempts: Option<i64>, next_retry: Option<i64>, error: Option<str> }
+
+@derive(std.Json)
+struct SessionRow { state: str, hub: str, machine_id: str, name: Option<str>, role: str }
+
+@derive(std.Json)
+struct SyncRow { transport: str, seq: i64, last_ok: Option<i64>, running: bool, error: Option<str> }
+
+@derive(std.Json)
+struct ViewState {
+    session: SessionRow, sync: SyncRow, skills: Vec<SkillRow> = [], targets: Vec<TargetRow> = [],
+    discoveries: Vec<Discovery> = [], machines: Vec<Presence> = [], approvals: Vec<Approval> = [],
+    outbox: Vec<OutboxRow> = [], changes: Vec<History> = [], conflicts: Vec<ConflictRow> = []
+}
+
+fn view_state(d: Daemon) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env }
+fails { sql.Error, std.sys.IoError, Problem } {
+    let c = d.client
+    let auth = c.session.auth
+    let s = cached_snapshot()?
+    let state = if d.revoked { "revoked" } else if auth.token == "" { "signed_out" } else { "ready" }
+    let result = ViewState {
+        session: SessionRow { state: state.clone(), hub: c.session.url.clone(), machine_id: auth.machine_id.clone(), name: s.name.clone(), role: auth.role.clone() },
+        sync: SyncRow { transport: d.transport.clone(), seq: s.seq, last_ok: d.last_ok, running: false, error: d.error.clone() }
+    }
+    if state != "ready" { return std.json.encode(result) }
+    for skill in s.skills { result.skills.push(skill_row(c,skill)?) }
+    for a in registry(c.home,claude_home(c.home),std.sys.Env.var("CODEX_HOME") ?? "") {
+        let active = false
+        for spec in c.agents { if spec.id == a.id { active = true } }
+        result.targets.push(target_row(a,active)?)
+    }
+    result.discoveries = discoveries()?
+    result.changes = s.history ?? []
+    if auth.role == "full" {
+        result.machines = s.machines ?? []
+        for p in s.pending_pairs {
+            if p.expires_at <= now() { continue }
+            result.approvals.push(Approval { id: p.pair_id.clone(), code: p.code.clone(), name: p.display_name.clone(),
+                os: p.os.clone(), arch: p.arch.clone(), expires_at: p.expires_at })
+        }
+        for item in s.conflicts {
+            result.conflicts.push(ConflictRow { id: item.conflict_id.clone(), kind: item.entity_kind.clone(), entity_id: item.entity_id.clone(),
+                base_rev: item.base_rev, head_rev_at_detect: item.head_rev_at_detect, author: item.author_machine.clone(), created_seq: item.created_seq })
+        }
+    }
+    for row in sql"SELECT * FROM outbox ORDER BY position".query_as<Pending>()? {
+        result.outbox.push(OutboxRow { op_id: row.idem.clone(), subject: row.path.clone(), action: row.method.clone(),
+            state: if row.error == "" { "queued" } else { "failed" }, attempts: .None, next_retry: .None, error: optional_text(row.error) })
+    }
+    std.json.encode(result)
+}

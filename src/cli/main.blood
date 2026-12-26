@@ -29,9 +29,7 @@ needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, SyncBackend }
 fails { std.sys.IoError, std.os.Errno, Problem } {
     let name = flag(args, "--name", std.sys.Env.var("HOSTNAME") ?? "machine")
     let code = flag(args, "--code")
-    let os = match std.os.target() { .MacOs => "macos", .Linux => "linux", .Windows => "windows", _ => "other" }
-    let arch = match std.os.host_arch() { .Some(.Aarch64) => "arm64", .Some(.X86_64) => "x86_64", _ => "unknown" }
-    let data = "{\"code\":${std.json.encode(code)},\"name\":${std.json.encode(name)},\"os\":\"$os\",\"arch\":\"$arch\"}"
+    let data = enrollment_data(name,code)
     let path = if code == "" { "/pair/start" } else { "/pair/redeem" }
     let result = checked(SyncBackend.send(request("POST", path, "", body: data))?)?
     if code == "" {
@@ -65,12 +63,12 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
 }
 
 fn run_cli(args: Vec<str>)
-needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Tls, http.HostLookup }
+needs { Transport, std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Tls, http.HostLookup }
 fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } {
     let cmd = arg(args, 0)
     if cmd == "serve" { serve(args)?; return }
     if cmd == "" || cmd == "--help" || cmd == "help" {
-        print_line("transfuse serve | login | status | list | publish | import | enable | disable | agents | edit-local | outbox [list|clear] | sync [--watch] | conflicts | resolve | machines")?
+        print_line("transfuse serve | login | status | list | add | check | update | discover | adopt | dismiss | daemon | publish | import | enable | disable | agents | edit-local | outbox [list|clear] | sync [--watch] | conflicts | resolve | machines")?
         return
     }
     let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
@@ -78,6 +76,62 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
     let root = "$home/.config/transfuse"
     std.sys.Fs.make_dir_all("$home/.config")?
     if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 448)? }
+    if cmd == "daemon" {
+        match arg(args,1) {
+            "status" => {
+                let status = local_call(root,"daemon.status",std.json.object().finish()) ?? decode<std.json.Value>("{\"running\":false,\"pid\":null}")?
+                print_line(status.encode())?
+                return
+            },
+            "install" | "uninstall" => {
+                if args.contains("--print") {
+                    let file = service_file(flag(args,"--platform"),home,std.os.self_path()?)?
+                    print_line(file.body)?
+                } else { install_service(home,args[1] == "install")? }
+                return
+            },
+            "run" => {},
+            _ => fail bad("Use daemon run, status, install or uninstall"),
+        }
+    }
+    let .Some(owner) = std.sys.Fs.try_lock_path("$root/owner")? else {
+        if cmd == "daemon" { fail bad("Daemon already running") }
+        if cmd == "login" {
+            let code = flag(args,"--code")
+            let name = flag(args,"--name",std.sys.Env.var("HOSTNAME") ?? "machine")
+            let method = if code == "" { "login.start" } else { "login.redeem" }
+            let params = decode<std.json.Value>("{\"hub\":${std.json.encode(arg(args,1))},\"name\":${std.json.encode(name)},\"code\":${std.json.encode(code)},\"op_id\":\"${secret()?}\"}")?
+            let _ = local_call(root,method,params)?
+            return
+        }
+        let action = if cmd == "agents" { arg(args,1) } else { cmd.clone() }
+        if action == "edit-local" || action == "edit-base" {
+            let inputs = local_call(root,"agents.read",std.json.object().finish())?
+            let local = action == "edit-local"
+            let key = if local { "local" } else { "base" }
+            let initial = required(inputs,key)?
+            let text = edit(root,initial)?
+            if text == initial { return }
+            let method = if local { "agents.saveLocal" } else { "agents.saveBase" }
+            let params = decode<std.json.Value>("{\"op_id\":\"${secret()?}\",\"base_rev\":${number(inputs,"base_rev")},\"local_hash\":${std.json.encode(field(inputs,"local_hash"))},\"text\":${std.json.encode(text)}}")?
+            let _ = local_call(root,method,params)?
+            return
+        }
+        let forwarded = args.clone()
+        if (cmd == "publish" || cmd == "import") && args.len() > 1 {
+            if !(file_kind(args[1])? is .Some(.Dir)) { fail bad("Expected a skill directory") }
+            forwarded[1] = std.path.resolve(args[1])?
+        }
+        let params = decode<std.json.Value>("{\"args\":${std.json.encode(forwarded)}}")?
+        let out = local_call(root,"cli.run",params)?
+        std.sys.Stdio.write_out(out.as_str() ?? "")?
+        return
+    }
+    defer owner.release()
+    if cmd == "daemon" {
+        provide { sql.sqlite.Open("$root/client.db", .{}) } { daemon(home,root)? }
+        return
+    }
     let credentials = "$root/credentials"
     let session = if cmd == "login" {
         let raw = arg(args, 1)
@@ -98,20 +152,15 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
         decode<Session>(read_text(credentials)?)?
     }
     let c = Client { home: home.clone(), agents: detected(home)?, root: root.clone(), session }
-    let a = c.session.auth
     provide { sql.sqlite.Open("$root/client.db", .{}), HubHttp(c.session.url) } {
         local_schema()?
-        if sql"SELECT count(*) FROM account WHERE machine_id=${a.machine_id}".scalar<i64>()? == 0 {
-            if sql"SELECT count(*) FROM outbox".scalar<i64>()? != 0 { fail bad("Pending edits belong to another machine") }
-            sql.exec_script("DELETE FROM account; DELETE FROM catalog; DELETE FROM cached_revs; DELETE FROM docs; DELETE FROM toggles;")?
-            let _ = sql"INSERT INTO account(machine_id,hub,role) VALUES(${a.machine_id},${c.session.url},${a.role})".exec()?
-        }
+        use_account(c)?
         commands(c, args)?
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.tls.Live, http.DnsLookup } {
+    provide { std.sys.Host, Transport, std.os.Libc, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup } {
         std.sys.Process.ignore_sigpipe()
         try {
             run_cli(std.os.args())?
@@ -123,4 +172,19 @@ pub fn main() -> u8 {
             _ => { std.sys.Stdio.eprintln("Cannot complete operation. Check database and system access."); 1 },
         }
     }
+}
+
+fn use_account(c: Client) needs { sql.Db } fails { sql.Error, Problem } {
+    let a = c.session.auth
+    if sql"SELECT count(*) FROM account WHERE machine_id=${a.machine_id}".scalar<i64>()? == 0 {
+        if sql"SELECT count(*) FROM outbox".scalar<i64>()? != 0 { fail bad("Pending edits belong to another machine") }
+        sql.exec_script("DELETE FROM state; DELETE FROM candidates; DELETE FROM apply_errors; DELETE FROM upstream_sources; DELETE FROM operations; DELETE FROM account; DELETE FROM catalog; DELETE FROM cached_revs; DELETE FROM docs; DELETE FROM toggles;")?
+        let _ = sql"INSERT INTO account(machine_id,hub,role) VALUES(${a.machine_id},${c.session.url},${a.role})".exec()?
+    }
+}
+
+fn enrollment_data(name: str, code: str) -> str needs { std.sys.Env } {
+    let os = match std.os.target() { .MacOs => "macos", .Linux => "linux", .Windows => "windows", _ => "other" }
+    let arch = match std.os.host_arch() { .Some(.Aarch64) => "arm64", .Some(.X86_64) => "x86_64", _ => "unknown" }
+    "{\"code\":${std.json.encode(code)},\"name\":${std.json.encode(name)},\"os\":\"$os\",\"arch\":\"$arch\"}"
 }

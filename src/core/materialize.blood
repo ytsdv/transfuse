@@ -41,12 +41,22 @@ needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError,
 }
 
 fn materialize(home: str, root: str, specs: Vec<AgentSpec>, skill: Skill, enabled: bool)
-needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env } fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let name = skill.slug
     if !safe_name(name) { fail bad("Invalid skill name") }
-    if skill.rev == 0 || skill.kind == "claude_plugin" { return }
+    if skill.rev == 0 { return }
+    if skill.kind == "claude_plugin" {
+        if sql"SELECT count(*) FROM toggles WHERE skill_id=$name".scalar<i64>()? > 0 {
+            if source_for(name)? is .Some(s) { apply_plugin(s,enabled)? }
+        }
+        return
+    }
     let canonical = "$home/.agents/skills/$name"
+    let owned = sql"SELECT count(*) FROM installed WHERE path=$canonical".scalar<i64>()? > 0
     if enabled { place(root, canonical, skill, "", true)? }
+    if skill.kind == "upstream" && (owned || enabled) {
+        if source_for(name)? is .Some(s) { update_lock(home,s,enabled)? }
+    }
     for a in specs {
         if a.skill_placement is .ReadsCanonical || a.reserved_entries.contains(name) { continue }
         let link = if a.skill_placement is .SymlinkToCanonical && !(std.os.target() is .Windows) {

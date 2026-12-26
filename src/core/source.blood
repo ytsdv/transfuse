@@ -1,0 +1,31 @@
+namespace transfuse
+
+@derive(sql.Row, std.Json)
+struct Source {
+    skill_id: str, source_kind: str, source_url: str,
+    subpath: str = "", track_ref: str = "", resolved_commit: str = "",
+    upstream_folder_hash: str = "", plugin_id: str = "", marketplace_source: str = "",
+    last_checked_at: i64 = 0, version: str = ""
+}
+
+fn store_source(s: Source) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO upstream_sources(skill_id,source_kind,source_url,subpath,track_ref,resolved_commit,upstream_folder_hash,plugin_id,marketplace_source,last_checked_at) VALUES(${s.skill_id},${s.source_kind},${s.source_url},${s.subpath},${s.track_ref},${s.resolved_commit},${s.upstream_folder_hash},${s.plugin_id},${s.marketplace_source},${s.last_checked_at})".exec()?
+    let _ = sql"INSERT OR REPLACE INTO plugin_versions VALUES(${s.skill_id},${s.version})".exec()?
+}
+
+fn plugin_name(id: str) -> str fails { Problem } {
+    let parts = id.split("@")
+    if parts.len() != 2 || !safe_name(parts[0]) || !safe_name(parts[1]) || id.starts_with("-") {
+        fail bad("Expected plugin@marketplace")
+    }
+    parts[0].clone()
+}
+
+fn validate_path(path: str) fails { Problem } {
+    if path == "" { return }
+    for part in path.split("/") {
+        if !safe_part(part) || std.text.lower(part) == ".git" { fail bad("Unsafe skill path") }
+    }
+}
+
+fn stale() -> Problem { Problem { status: 409, message: "The revision or hash changed" } }
