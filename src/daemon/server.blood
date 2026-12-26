@@ -33,14 +33,32 @@ needs { std.tasks.Tasks, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, s
     }
 }
 
-fn poll_login(mut d: Daemon, mut p: Peer)
-needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+struct LoginPoll { attempt: str, hub: str, body: str }
+struct LoginResult { attempt: str, response: Option<Reply> }
+
+fn login_worker(polls: std.sync.Channel<LoginPoll>, results: std.sync.Channel<LoginResult>)
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while (try polls.recv()) is .Ok(job) {
+        let response: Option<Reply> = try transfer(job.hub,request("POST","/pair/poll","",body: job.body.clone()))
+        if results.send(LoginResult { attempt: job.attempt.clone(), response }) is .Err(_) { return }
+    }
+}
+
+fn poll_login(mut d: Daemon, mut p: Peer, polls: std.sync.Channel<LoginPoll>, result: Option<LoginResult>)
+needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if p.attempt == "" { return }
     let state = "expired"
     if now() < p.expires {
-        let result: Option<Reply> = try transfer(p.hub,request("POST","/pair/poll","",body: p.poll.clone()))
-        let .Some(r) = result else { return }
+        let time = std.sys.Clock.now()
+        if time >= p.next_poll {
+            let job = LoginPoll { attempt: p.attempt.clone(), hub: p.hub.clone(), body: p.poll.clone() }
+            if polls.try_send(move job) is .Ok(_) { p.next_poll = std.u64.MAX }
+        }
+        let .Some(done) = result else { return }
+        if done.attempt != p.attempt { return }
+        p.next_poll = time + 2000000000
+        let .Some(r) = done.response else { return }
         if r.status == 202 || r.status >= 500 { return }
         if r.status == 200 {
             enroll_client(mut d,p.hub,r)?
@@ -62,12 +80,15 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         sync(c)?
         d.last_ok = .Some(now())
         d.error = .None
+        let updated = false
         for pending in cached_snapshot()?.requests ?? [] {
-            if source_for(pending.skill_id)? is .Some(s) {
+            let id = pending.skill_id
+            let .Some(s) = source_for(id)? else { continue }
+            let error = try {
                 if s.plugin_id != "" {
                     if pending.version == "" || plugin_info(s.plugin_id)?.is_null() { continue }
                     let result = check_one(c,s,true)?
-                    if result.status == "updated" { sync(c)? }
+                    if result.status == "updated" { updated = true }
                     continue
                 }
                 let item = fetch(c.root,s,true)?
@@ -77,9 +98,18 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                 if item.source.resolved_commit == s.resolved_commit && item.source.upstream_folder_hash == s.upstream_folder_hash {
                     let _ = api(c,"PUT","/skills/${s.skill_id}/upstream","{\"base_rev\":${skill.rev},\"upstream\":${std.json.encode(s)}}")?
                 } else { publish_source(c,item,skill.rev)? }
-                sync(c)?
+                updated = true
+                let _ = sql"DELETE FROM candidates WHERE skill_id=$id".exec()?
+                continue
+            } catch {
+                Problem { message, .. } => message,
+                std.sys.IoError { path, .. } => "I/O error at $path",
+                std.os.Errno { .. } => "Operating system error",
+                _ => ?,
             }
+            let _ = sql"INSERT OR REPLACE INTO candidates VALUES($id,'',$error)".exec()?
         }
+        if updated { sync(c)? }
     }
 }
 
@@ -93,19 +123,30 @@ needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     }
 }
 
-fn serve_clients(mut d: Daemon, mut peers: Vec<Peer>, mut listener: i64, mut watcher: watch.Watch, changes: std.sync.Channel<str>)
-needs { sql.Db, Transport, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fn serve_clients(mut d: Daemon, mut peers: Vec<Peer>, mut listener: i64, mut watcher: watch.Watch,
+    signals: std.sys.SignalWatcher, changes: std.sync.Channel<str>, polls: std.sync.Channel<LoginPoll>, results: std.sync.Channel<LoginResult>)
+needs { sql.Db, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let root = d.client.root.clone()
     let machine = d.client.session.auth.machine_id.clone()
     let next_sync = 0i64
     let next_scan = 0i64
+    let plugin_dir = "${claude_home(d.client.home)}/plugins"
+    let plugin_file: Option<std.sys.Stat> = .None
+    let scan_plugins = true
     let tick = 0i64
     let dirty = true
     while d.client.session.auth.machine_id == machine {
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
         let events: Vec<watch.Event> = []
         let overflow: Vec<watch.Overflow> = []
-        if watcher.next_batch(mut events,25)? > 0 || watcher.take_overflow(mut overflow) > 0 { next_scan = 0 }
+        if watcher.next_batch(mut events,25)? > 0 {
+            next_scan = 0
+            for event in events {
+                if event.path == plugin_dir || event.path.starts_with("$plugin_dir/") { scan_plugins = true }
+            }
+        }
+        if watcher.take_overflow(mut overflow) > 0 { next_scan = 0; scan_plugins = true }
         let time = now()
         while changes.try_recv() is .Ok(mode) {
             if mode == "revoked" { d.revoked = true }
@@ -124,7 +165,12 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             dirty = true
         }
         if time >= next_scan {
-            try { find_discoveries(d.client)? } catch {
+            let installed: Option<std.sys.Stat> = try std.sys.Fs.lstat("$plugin_dir/installed_plugins.json")
+            try {
+                find_discoveries(d.client,scan_plugins || installed != plugin_file)?
+                plugin_file = installed
+                scan_plugins = false
+            } catch {
                 Problem { message, .. } => std.sys.Stdio.eprintln(message),
                 _ => std.sys.Stdio.eprintln("Cannot scan skills"),
             }
@@ -141,6 +187,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                 }
             }
         }
+        let result: Option<LoginResult> = match results.try_recv() { .Ok(done) => .Some(done), _ => .None }
         for p in mut peers {
             try {
                 pump(mut p)?
@@ -150,7 +197,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                     if d.client.session.auth.machine_id != machine { break }
                 }
                 if p.pending.len() > 0 { finish_operations(mut p)? }
-                if tick != time { poll_login(mut d,mut p)? }
+                poll_login(mut d,mut p,polls,result)?
             } catch {
                 Problem { message, .. } => {
                     if message != "Disconnected" { std.sys.Stdio.eprintln(message) }
@@ -191,15 +238,20 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn daemon(home: str, root: str)
-needs { sql.Db, std.tasks.Tasks, Transport, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { sql.Db, std.tasks.Tasks, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let signals = std.sys.Signals.open([.Int,.Term])?
+    defer std.sys.Signals.close(move signals)?
     let path = endpoint(root)
     if !(std.os.target() is .Windows) {
         if file_kind(path)? is .Some(.Other) { std.sys.Fs.remove(path)? }
     }
     let listener = Transport.listen(path,1)
     if listener < 0 { fail bad("Cannot listen at $path") }
-    defer { Transport.close(listener) }
+    defer {
+        Transport.close(listener)
+        if !(std.os.target() is .Windows) { let _ = try std.sys.Fs.remove(path) }
+    }
     let peers: Vec<Peer> = []
     defer close_peers(peers)
     let raw = read_text("$root/credentials")?
@@ -214,13 +266,20 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     while true {
         let channel = std.sync.Channel.new<str>(16)
         defer channel.release()
+        let polls = std.sync.Channel.new<LoginPoll>(64)
+        defer polls.release()
+        let results = std.sync.Channel.new<LoginResult>(64)
+        defer results.release()
         let current = d.client.session.clone()
         let since = cached_snapshot()?.seq
         scope {
             let worker = fork { events(current,since,channel) }
             defer std.tasks.Task.cancel(move worker)
-            serve_clients(mut d,mut peers,mut listener,mut watcher,channel)?
+            let login = fork { login_worker(polls,results) }
+            defer std.tasks.Task.cancel(move login)
+            serve_clients(mut d,mut peers,mut listener,mut watcher,signals,channel,polls,results)?
         }
+        if current.auth.machine_id == d.client.session.auth.machine_id { return }
     }
 }
 

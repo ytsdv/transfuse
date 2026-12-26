@@ -51,7 +51,8 @@ int64_t tf_read(int64_t fd, void *p, size_t n) {
 
 int64_t tf_write(int64_t fd, const void *p, size_t n) {
     DWORD sent;
-    return WriteFile((HANDLE)(intptr_t)fd, p, (DWORD)n, &sent, NULL) ? (int64_t)sent : -1;
+    if (WriteFile((HANDLE)(intptr_t)fd, p, (DWORD)n, &sent, NULL)) return sent;
+    return GetLastError() == ERROR_NO_DATA ? 0 : -1;
 }
 
 void tf_close(int64_t fd) { CloseHandle((HANDLE)(intptr_t)fd); }

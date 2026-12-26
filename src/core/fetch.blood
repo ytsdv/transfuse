@@ -108,7 +108,8 @@ fn archive(root: str, folder: str, data: [u8]) -> str
 needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     let invalid = bad("Unsafe or invalid tar archive")
     let .Ok(raw) = (try std.compress.gzip.decompress(data, 268435456)) else { fail invalid }
-    let reader = tar.Reader.with_options(tar.Options { max_entry_bytes: 67108864 })
+    // Validate the selected subtree here. Other links can point outside the archive.
+    let reader = tar.Reader.with_options(tar.Options { max_entry_bytes: 67108864, validate_paths: false, skip_root_entry: false })
     reader.push(raw)
     reader.finish()
     let top = ""
@@ -119,13 +120,25 @@ needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
         let .Ok(step) = (try reader.next()) else { fail invalid }
         match step {
             .Entry { header } => {
-                if !(header.kind is .Regular || header.kind is .Directory) { fail invalid }
+                path = ""
                 let first = header.path.split("/")[0].clone()
                 if top == "" { top = first.clone() }
                 if !safe_part(top) || top != first { fail invalid }
                 let prefix = if folder == "" { "$top/" } else { "$top/$folder/" }
-                path = if header.kind is .Regular { header.path.strip_prefix(prefix) ?? "" } else { "" }
-                validate_path(path)?
+                let name = header.path.strip_suffix("/") ?? header.path.clone()
+                if prefix.starts_with("$name/") {
+                    if !(header.kind is .Directory) { fail invalid }
+                    continue
+                }
+                let .Ok(relative) = (try header.path.strip_prefix(prefix)) else { continue }
+                if header.kind is .Directory {
+                    if relative == "/" { fail invalid }
+                    validate_path(relative.strip_suffix("/") ?? relative.clone())?
+                    continue
+                }
+                if !(header.kind is .Regular) { fail invalid }
+                validate_path(relative)?
+                path = relative
                 bytes.clear()
             },
             .Data { at, len } => {

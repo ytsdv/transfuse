@@ -421,7 +421,7 @@ Parameter names below are JSON object keys. Add a client-generated `op_id` to ea
 | `machines.decide(id,decision,role)`, `machines.revoke(id)` | Full only, online. Use `approve` or `deny`. Omit role on denial. |
 | `machines.invite(role,ttl_seconds)` | Full only. Return `{code,expires_at}` to the caller once. |
 | `conflicts.get(id)`, `conflicts.file(id,path)` | Return revisions, three inputs, merge draft and hunks. For bundles return a path index, then fetch one file at a time. Use metadata for binary files. |
-| `conflicts.resolve(id,head_rev,choice,content)`, `conflicts.abandon(id)` | Full only. Use `ours`, `theirs` or `edit`. Only edit sends content, as text or reviewed file decisions. Check the head again before commit. |
+| `conflicts.resolve(id,head_rev,choice,content)`, `conflicts.abandon(id)` | Full only. Use `ours`, `theirs` or `edit`. For `edit`, send document text or a complete bundle array. Each file has `path` and either `text` (edited UTF-8) or `hash` (existing blob). Check the head again before commit. |
 
 Use JSON-RPC errors with `data.kind`, `retryable`, optional `field` and `current_rev`. Map `-32602` to inline validation, `-32001` to invalid enrollment, `-32002` to forbidden, `-32003` to offline, `-32004` to stale revision or hash, `-32005` to expired request and `-32006` to conflict with `conflict_id`. Recheck authorization in the daemon and hub. Never queue destructive administrative actions.
 

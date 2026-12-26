@@ -63,7 +63,7 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
 }
 
 fn run_cli(args: Vec<str>)
-needs { Transport, std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Tls, http.HostLookup }
+needs { Transport, std.tasks.Tasks, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Tls, http.HostLookup }
 fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } {
     let cmd = arg(args, 0)
     if cmd == "serve" { serve(args)?; return }

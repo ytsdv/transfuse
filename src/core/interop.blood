@@ -120,8 +120,7 @@ needs { sql.Db, std.sys.Env, std.sys.Process } fails { sql.Error, Problem } {
         let _ = plugin("update",id)?
         info = plugin_info(id)?
     }
-    if info.is_null() {
-        if !enabled { return }
+    if enabled && info.is_null() {
         let _ = plugin("install",id)?
         info = plugin_info(id)?
         if info.is_null() { fail bad("Claude did not install $id") }
@@ -130,4 +129,5 @@ needs { sql.Db, std.sys.Env, std.sys.Process } fails { sql.Error, Problem } {
         let _ = plugin(if enabled { "enable" } else { "disable" },id)?
     }
     if enabled { let _ = sql"INSERT OR REPLACE INTO state VALUES($key,${s.version})".exec()? }
+    else { let _ = sql"DELETE FROM state WHERE name=$key".exec()? }
 }

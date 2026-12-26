@@ -18,7 +18,7 @@ fn endpoint(root: str) -> str {
 struct PendingOp { id: str, entity: str }
 
 struct Peer {
-    pending: Vec<PendingOp> = [],
+    pending: Vec<PendingOp> = [], next_poll: u64 = 0,
     fd: i64, rx: std.bytes.Bytes, tx: std.bytes.Bytes, subscribed: bool = false,
     cursor: i64 = 0, last: str = "", attempt: str = "", hub: str = "", poll: str = "", expires: i64 = 0
 }
@@ -74,8 +74,12 @@ needs { Transport, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoErr
             if (try jsonrpc.parse_message(text)) is .Ok(.Notification { notification }) {
                 if notification.method == "login.progress" {
                     let info = decode<std.json.Value>(notification.params ?? "{}")?
-                    if field(info,"state") == "ready" { return info }
-                    fail bad("Pairing failed")
+                    match field(info,"state") {
+                        "ready" => return info,
+                        "denied" => fail bad("Pairing denied"),
+                        "expired" => fail bad("Pairing expired"),
+                        _ => fail bad("Pairing failed"),
+                    }
                 }
                 continue
             }

@@ -1,5 +1,6 @@
 """Run with python3 tests/e2e.py /path/to/transfuse."""
 import concurrent.futures
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import plistlib
@@ -33,9 +34,10 @@ def get(path, token, **headers):
     return urllib.request.urlopen(request, timeout=8)
 
 
-def post(path, token, data, status=200):
+def post(path, token, data, status=200, method="POST"):
     req = urllib.request.Request(url + "/api/v1/" + path, json.dumps(data).encode(),
-                                 {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                                 {"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                                 method=method)
     try:
         with urllib.request.urlopen(req, timeout=8) as response:
             assert response.status == status
@@ -250,6 +252,10 @@ class GitHub(BaseHTTPRequestHandler):
         elif self.path == f"/org/repo/tar.gz/commit{rev}":
             buf = io.BytesIO()
             with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+                link = tarfile.TarInfo("repo/docs/readme")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "../README"
+                archive.addfile(link)
                 for name in ["README", "skills/native/SKILL.md", "skills/native/sub/data"]:
                     entry = tarfile.TarInfo("repo/" + name)
                     entry.size = 1
@@ -464,6 +470,12 @@ def daemon_tests(root, a, b, full):
         view = rpc.call("view.subscribe", version=1)
         assert view["version"] == 1 and view["session"]["role"] == "full"
         assert full not in json.dumps(view) and "poll_secret" not in json.dumps(view)
+        assert not next(x for x in view["skills"] if x["id"] == "claude_plugin")["applied"]
+        assert next(x for x in view["skills"] if x["id"] == "rain")["applied"]
+        rpc.call("skills.setEnabled", id="rain", enabled=False, op_id="disable-rain")
+        disabled = rpc.call("view.subscribe", version=1)
+        rain = next(x for x in disabled["skills"] if x["id"] == "rain")
+        assert not rain["enabled"] and rain["applied"]
         assert json.loads(cli(a, "status", "--json"))["role"] == "full"
         doc = rpc.call("agents.read")
         preview = rpc.call("agents.preview", target="codex", base=doc["base"], local="private", generation=3)
@@ -497,9 +509,15 @@ def daemon_tests(root, a, b, full):
         subprocess.check_call(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=t@example.org",
                                "commit", "-qam", "second"])
         subprocess.check_call(["git", "-C", repo, "push", "-q", str(root / "bare.git"), "HEAD"])
+        post("skills", full, dict(slug="broken", kind="upstream", source_url="invalid"))
+        post("skills/broken/upstream", full, {}, 202, method="PUT")
         report, = json.loads(cli(b, "update", "sparse", "--json"))
         assert report["status"] == "requested"
-        rpc.wait(lambda v: any(x["id"] == "sparse" and x["rev"] == 2 for x in v["skills"]))
+        updated = rpc.wait(lambda v: any(x["id"] == "sparse" and x["rev"] == 2 for x in v["skills"]))["replace"]
+        assert updated["sync"]["error"] is None
+        assert "Git URL" in next(x["error"] for x in updated["skills"] if x["id"] == "broken")
+        assert [x["skill_id"] for x in json.load(get("snapshot", full))["requests"]] == ["broken"]
+        post("skills/broken/upstream", full, dict(source_url=(root / "bare.git").as_uri()), 202, method="PUT")
         assert (a / ".agents/skills/sparse/SKILL.md").read_text() == "new git"
         cli(a, "disable", "sparse")
         assert not (a / ".agents/skills/sparse").exists()
@@ -535,6 +553,15 @@ def daemon_tests(root, a, b, full):
         (a / ".claude/plugins/installed_plugins.json").write_text("external")
         change = rpc.wait(lambda v: any(x["plugin_id"] == "discovered@market" for x in v["discoveries"]))
         d, = change["replace"]["discoveries"]
+        actions = (a / "actions").read_text()
+        staged.mkdir()
+        (staged / "SKILL.md").write_text("unrelated")
+        unrelated = a / ".agents/skills/unrelated"
+        staged.rename(unrelated)
+        change = rpc.wait(lambda v: any(x["slug"] == "unrelated" for x in v["discoveries"]))
+        assert d in change["replace"]["discoveries"]
+        assert (a / "actions").read_text() == actions
+        unrelated.rename(staged)
         rpc.call("skills.adopt", id=d["id"], fingerprint=d["fingerprint"], op_id="plugin-adoption")
         assert rpc.call("skills.get", id="discovered")["plugin_id"] == "discovered@market"
         assert not (a / ".agents/skills/discovered").exists()
@@ -555,12 +582,44 @@ def daemon_tests(root, a, b, full):
         content = rpc.call("conflicts.file", id=cid, path="SKILL.md")
         assert (content["base"], content["ours"], content["theirs"]) == ("first", "new git", "second")
         rpc.call("conflicts.abandon", id=cid, op_id="abandon")
+        cid = post("skills/rpc-skill/revs", full, dict(base_rev=1, manifest=json.loads(other)), 409)["conflict_id"]
+        edited = "Résolu ✓\n"
+        resolution = dict(id=cid, choice="edit", head_rev=2, op_id="resolve-bundle")
+        original = json.loads(manifest)[0]["hash"]
+        rpc.call("conflicts.resolve", expect=-32602, content=[dict(path="SKILL.md", text=edited, hash=original)], **resolution)
+        rpc.call("conflicts.resolve", expect=-32602, content=[dict(path="SKILL.md", text="a\0b")], **resolution)
+        files = [dict(path="SKILL.md", text=edited), dict(path="old.txt", hash=original)]
+        rpc.call("conflicts.resolve", content=files, **resolution)
+        snapshot = json.load(get("snapshot", full))
+        skill = next(x for x in snapshot["skills"] if x["slug"] == "rpc-skill")
+        digest = hashlib.sha256(edited.encode()).hexdigest()
+        assert skill["rev"] == 3 and not snapshot["conflicts"]
+        assert json.loads(skill["manifest"]) == [dict(path="SKILL.md", hash=digest), files[1]]
+        assert get("blobs/" + digest, full).read() == edited.encode()
         rpc.close()
     finally:
         daemon.terminate()
         daemon.wait(timeout=5)
     assert not json.loads(cli(a, "daemon", "status", "--json"))["running"]
+    assert not sock.exists()
 
+
+
+class SlowPairing(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path == "/api/v1/pair/start":
+            body = b'{"code":"WAIT","poll_secret":"secret"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            assert self.path == "/api/v1/pair/poll"
+            self.server.polling.set()
+            self.server.release.wait(5)
 
 
 def login_daemon(root, a, full):
@@ -575,9 +634,34 @@ def login_daemon(root, a, full):
             time.sleep(.05)
         rpc = Rpc(sock)
         assert rpc.call("view.subscribe", version=1)["session"]["state"] == "signed_out"
+        with ThreadingHTTPServer(("127.0.0.1", 0), SlowPairing) as slow:
+            slow.polling = threading.Event()
+            slow.release = threading.Event()
+            threading.Thread(target=slow.serve_forever, daemon=True).start()
+            peer = Rpc(sock)
+            try:
+                attempt = rpc.call("login.start", hub=f"http://127.0.0.1:{slow.server_port}", name="slow")
+                assert slow.polling.wait(3)
+                peer.sock.settimeout(1)
+                assert peer.call("daemon.status")["pid"] == daemon.pid
+                rpc.call("login.cancel", attempt_id=attempt["attempt_id"])
+            finally:
+                slow.release.set()
+                peer.close()
+                slow.shutdown()
         init = rpc.call("login.start", hub=url, name="cancelled", op_id="first")
         rpc.call("login.cancel", attempt_id=init["attempt_id"], op_id="second")
         cli(a, "machines", "deny", init["code"])
+        with subprocess.Popen([exe, "login", url, "--name", "denied"], env=environment(home),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as login:
+            try:
+                code = login.stdout.readline().strip().split()[-1]
+                cli(a, "machines", "deny", code)
+                assert login.wait(timeout=8) == 1
+                assert "Pairing denied" in login.stderr.read()
+            finally:
+                if login.poll() is None:
+                    login.terminate()
         start = rpc.call("login.start", hub=url, name="paired", op_id="third")
         assert "poll_secret" not in start
         cli(a, "machines", "approve", start["code"])

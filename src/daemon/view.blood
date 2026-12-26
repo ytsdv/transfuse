@@ -40,17 +40,27 @@ fn optional_text(s: str) -> Option<str> { if s == "" { .None } else { .Some(s.cl
 
 fn skill_row(c: Client, s: Skill) -> SkillRow needs { sql.Db } fails { sql.Error } {
     let id = s.skill_id
-    let enabled = (sql"SELECT enabled FROM toggles WHERE skill_id=$id".scalar_opt<i64>()? ?? 0) == 1
+    let toggle = sql"SELECT enabled FROM toggles WHERE skill_id=$id".scalar_opt<i64>()?
+    let enabled = toggle == .Some(1)
     let error = sql"SELECT error FROM apply_errors WHERE skill_id=$id".scalar_opt<str>()?
-    let path = "${c.home}/.agents/skills/$id"
-    let hash = sql"SELECT hash FROM installed WHERE path=$path".scalar_opt<str>()? ?? ""
-    let applied = error is .None && (if s.kind == "claude_plugin" { s.rev > 0 } else if enabled { hash == sha(s.manifest) } else { hash == "" })
+    let applied = false
+    if s.kind != "claude_plugin" {
+        let path = "${c.home}/.agents/skills/$id"
+        let hash = sql"SELECT hash FROM installed WHERE path=$path".scalar_opt<str>()? ?? ""
+        applied = if enabled { hash == sha(s.manifest) } else { hash == "" }
+    }
     let kind: Option<str> = .None
     let version: Option<str> = .None
     if source_for(id)? is .Some(source) {
+        if s.kind == "claude_plugin" && toggle is .Some(_) {
+            let key = "plugin:${source.plugin_id}"
+            let installed = sql"SELECT value FROM state WHERE name=$key".scalar_opt<str>()?
+            applied = if enabled { installed == .Some(source.version.clone()) } else { installed is .None }
+        }
         kind = .Some(source.source_kind.clone())
         version = optional_text(if s.kind == "claude_plugin" { source.version } else { source.resolved_commit })
     }
+    if error is .Some(_) { applied = false }
     let candidate = sql"SELECT candidate FROM candidates WHERE skill_id=$id AND candidate!=''".scalar_opt<str>()?
     if error is .None { error = sql"SELECT error FROM candidates WHERE skill_id=$id AND error!=''".scalar_opt<str>()? }
     SkillRow { id: id.clone(), slug: s.slug.clone(), title: s.title.clone(), kind: s.kind.clone(), source_kind: kind,

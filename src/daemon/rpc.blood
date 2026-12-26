@@ -7,6 +7,27 @@ layer Capture(output: std.sync.Shared<std.sync.Mutex<str>>): std.sys.Stdio needs
     ..
 }
 
+fn edited_manifest(c: Client, items: std.json.Value) -> str needs { SyncBackend } fails { Problem } {
+    let files: Vec<Entry> = []
+    let uploads: Vec<Call> = []
+    for i in 0..items.len() {
+        let item = items.at(i) ?? .Null
+        let path = required(item,"path")?
+        let hash = if item.get_view("text") is .Some(_) {
+            if item.get_view("hash") is .Some(_) { fail bad("Specify either text or hash") }
+            let text = required(item,"text")?
+            if text.contains("\0") { fail bad("Expected a text file") }
+            let digest = sha(text)
+            uploads.push(request("PUT","/blobs/$digest",c.session.auth.token,body: text))
+            digest
+        } else { required(item,"hash")? }
+        files.push(Entry { path, hash })
+    }
+    let content = manifest(files)?
+    for upload in uploads { let _ = checked(SyncBackend.send(upload)?)? }
+    content
+}
+
 fn admin(c: Client, method: str, j: std.json.Value, op: str) -> str
 needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
@@ -37,8 +58,10 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         "conflicts.resolve" => {
             if number(j,"head_rev") < 0 { fail bad("Expected head revision") }
             body = j.encode()
-            if (j.get("content") ?? .Null).is_array() {
-                let content = manifest(decode<Vec<Entry>>((j.get("content") ?? .Null).encode())?)?
+            let items = j.get("content") ?? .Null
+            if items.is_array() {
+                if field(j,"choice") != "edit" { fail bad("Only edits accept files") }
+                let content = edited_manifest(c,items)?
                 body = replace_field(j,"content",.Str { value: content })?.encode()
             }
             "/conflicts/$id/resolve"
@@ -123,6 +146,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let result = provide { HubHttp(hub) } { checked(SyncBackend.send(request("POST",path,"",body: data))?)? }
     if method == "login.start" {
         p.attempt = secret()?
+        p.next_poll = 0
         p.hub = hub
         p.poll = result.text()
         p.expires = now()+300

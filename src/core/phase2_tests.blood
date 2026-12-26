@@ -87,3 +87,60 @@ test "service definitions quote the executable for each manager" {
     assert windows.body.contains("InteractiveToken") && windows.body.contains("LeastPrivilege")
     assert (try service_file("linux","/home/test","/x\nExecStart=bad")) is .Err(_)
 }
+
+test "archive accepts links only outside the selected skill" {
+    provide { std.sys.MemFs() } {
+        for kind in [tar.Kind.Symlink,tar.Kind.Hardlink] {
+            for path in ["repo/docs/link","repo/skills/native/link","repo/skills/native","other/docs/link"] {
+                let writer = tar.Writer.with_options(tar.Options { validate_paths: false })
+                let data: Vec<u8> = []
+                writer.write_entry(tar.Header { path: "repo/skills/native/SKILL.md", size: 2 },"ok",mut data)?
+                writer.write_entry(tar.Header { path: path.clone(), kind, link: "../README" },"",mut data)?
+                writer.finish(mut data)?
+                let bytes = std.compress.gzip.compress(data)
+                let result: Option<str> = try archive("/root","skills/native",bytes)
+                if path == "repo/docs/link" {
+                    assert result == .Some(manifest([Entry { path: "SKILL.md", hash: sha("ok") }])?)
+                } else { assert result is .None }
+            }
+        }
+    }
+}
+
+test "a root skill rejects links and unsafe directory paths" {
+    provide { std.sys.MemFs() } {
+        for kind in [tar.Kind.Directory,tar.Kind.Symlink] {
+            let writer = tar.Writer.with_options(tar.Options { validate_paths: false })
+            let data: Vec<u8> = []
+            writer.write_entry(tar.Header { path: "repo/SKILL.md", size: 2 },"ok",mut data)?
+            if kind is .Directory {
+                writer.write_entry(tar.Header { path: "repo/../escape/", kind },"",mut data)?
+            } else {
+                writer.write_entry(tar.Header { path: "repo/docs/link", kind, link: "file" },"",mut data)?
+            }
+            writer.finish(mut data)?
+            let result: Option<str> = try archive("/root","",std.compress.gzip.compress(data))
+            assert result is .None
+        }
+    }
+}
+
+test "plugin placement tracks the applied version and toggle" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        local_schema()?
+        let auth = Credentials { machine_id: "one", role: "full", token: "" }
+        let c = Client { root: "", home: "", agents: [], session: Session { url: "", auth } }
+        let skill = Skill { skill_id: "rain", slug: "rain", kind: "claude_plugin", rev: 2, manifest: "[]", title: "Rain" }
+        store_source(Source { skill_id: "rain", source_kind: "claude-plugin", source_url: "rain@local", plugin_id: "rain@local", version: "2" })?
+        assert !skill_row(c,skill)?.applied
+        let _ = sql"INSERT INTO toggles VALUES('rain',1,1)".exec()?
+        let _ = sql"INSERT INTO state VALUES('plugin:rain@local','1')".exec()?
+        assert !skill_row(c,skill)?.applied
+        let _ = sql"UPDATE state SET value='2'".exec()?
+        assert skill_row(c,skill)?.applied
+        let _ = sql"UPDATE toggles SET enabled=0".exec()?
+        assert !skill_row(c,skill)?.applied
+        let _ = sql"DELETE FROM state".exec()?
+        assert skill_row(c,skill)?.applied
+    }
+}

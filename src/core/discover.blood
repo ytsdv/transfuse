@@ -11,7 +11,7 @@ fn claude_home(home: str) -> str needs { std.sys.Env } {
     std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "$home/.claude"
 }
 
-fn find_discoveries(c: Client)
+fn find_discoveries(c: Client, scan_plugins: bool = true)
 needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process } fails { sql.Error, std.sys.IoError, Problem } {
     let found: Vec<Discovery> = []
     let lock = skill_lock(c.home)?.get("skills") ?? .Null
@@ -33,15 +33,17 @@ needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process } fails { sql.Error, st
                 source, plugin_id: "", slug: name.clone() })
         }
     }
-    for info in plugins() ?? [] {
-        let id = field(info,"id")
-        let .Ok(slug) = (try plugin_name(id)) else { continue }
-        if sql"SELECT count(*) FROM upstream_sources WHERE plugin_id=$id".scalar<i64>()? != 0 { continue }
-        found.push(Discovery { id: sha("plugin:$id"), fingerprint: sha(info.encode()), path: "", source_kind: "claude-plugin",
-            source: field(info,"marketplaceSource"), plugin_id: id, slug })
+    if scan_plugins && (std.sys.Env.var("TRANSFUSE_CLAUDE") is .Some(_) || std.sys.which("claude", .BinaryOnly) is .Some(_)) {
+        for info in plugins() ?? [] {
+            let id = field(info,"id")
+            let .Ok(slug) = (try plugin_name(id)) else { continue }
+            if sql"SELECT count(*) FROM upstream_sources WHERE plugin_id=$id".scalar<i64>()? != 0 { continue }
+            found.push(Discovery { id: sha("plugin:$id"), fingerprint: sha(info.encode()), path: "", source_kind: "claude-plugin",
+                source: field(info,"marketplaceSource"), plugin_id: id, slug })
+        }
     }
     sql.tx_write(|mut tx: sql.Tx| {
-        let _ = tx.exec(sql"DELETE FROM discoveries WHERE dismissed=0")?
+        let _ = tx.exec(sql"DELETE FROM discoveries WHERE dismissed=0 AND (plugin_id='' OR $scan_plugins)")?
         for d in found {
             let _ = tx.exec(sql"DELETE FROM discoveries WHERE id=${d.id} AND fingerprint!=${d.fingerprint}")?
             let _ = tx.exec(sql"INSERT OR IGNORE INTO discoveries VALUES(${d.id},${d.fingerprint},${d.path},${d.source_kind},${d.source},${d.plugin_id},${d.slug},0)")?
