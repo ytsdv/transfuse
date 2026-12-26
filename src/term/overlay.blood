@@ -1,0 +1,82 @@
+namespace transfuse.term
+
+fn picker(s: App, mut v: tui.View<u8>, rows: Vec<str>, hint: str) {
+    let count = std.num.min(10u64,s.height-7)
+    let from = start(clamp(s.option,rows.len()),count)
+    for i in from..std.num.min(from+count,rows.len()) {
+        v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+            bar(mut v,s,i == s.option)
+            cell(mut v,rows[i])
+        }
+    }
+    cell(mut v,hint,0,v.theme().quiet)
+}
+
+fn overlay(s: App, mut v: tui.View<u8>) {
+    let width = std.num.min(72u64,s.width-2)
+    let title = if s.field == "source" { "Add a skill" } else if s.modal == "help" { "Keys" } else { s.modal.clone() }
+    v.overlay("dialog",.{ width: fixed(width), border: .Rounded, background: v.theme().overlay, border_color: v.theme().border_focus }) { v =>
+        cell(mut v," $title",0,v.theme().title)
+        v.divider()
+        if s.field == "source" {
+            cell(mut v," Enter owner/repo@ref or a Git URL")
+            cell(mut v," ${s.input.text()}_")
+            cell(mut v," Enter inspect  Esc close")
+        } else {
+            match s.modal {
+                "help" => {
+                    for line in [
+                        " j k Up Down move    g G first/last   Ctrl-d/u half page",
+                        " 1 2 3 4 or Tab switch tab   / filter   Esc clear/close",
+                        " Space on/off here   Left/Right chips   Enter details",
+                        " u U update one/all  a add   i review (Enter adopt, d skip)",
+                        " b e edit Base/Local    PgUp/Dn text    w wrap",
+                        " m move to Local    v diff    R replace",
+                        " A approve (n node, f full)   D deny   n invite   X revoke",
+                        " [ ] part   o edit side   t hub   e write   f files",
+                        " Enter save   x abandon   Left/Right sync sections",
+                        " Outbox  t retry   x clear failed     r sync   ? keys   q quit",
+                    ] { cell(mut v,line) }
+                },
+                "details" => inspector(s,mut v,true,width-2),
+                "discover" => {
+                    let rows: Vec<str> = []
+                    for r in s.conn.view.discoveries { rows.push("${r.slug}   ${r.source_kind}   ${r.path}") }
+                    picker(s,mut v,rows," Enter adopt   d dismiss   Esc cancel")
+                },
+                "candidates" => {
+                    let rows: Vec<str> = []
+                    let found = s.inspection.get("candidates") ?? .Null
+                    for i in 0..found.len() {
+                        let j = found.at(i) ?? .Null
+                        rows.push("${value(j,"slug")}   ${value(j,"subpath")}")
+                    }
+                    cell(mut v," Commit  ${value(s.inspection,"commit")}")
+                    picker(s,mut v,rows," Enter add selected skill   Esc cancel")
+                },
+                "files" => {
+                    let rows: Vec<str> = []
+                    for f in s.resolver.files {
+                        let mark = if !f.loaded || f.picks.contains("") { "? " } else { "  " }
+                        rows.push("$mark${f.path}")
+                    }
+                    picker(s,mut v,rows," Enter open file   Esc cancel")
+                },
+                "invite" => {
+                    cell(mut v," 1 ten minutes   2 one hour   3 one day")
+                    cell(mut v," Selected  ${s.ttl/60} minutes")
+                    cell(mut v," Create invite   n node   f full   Esc cancel")
+                },
+                "invite code" => {
+                    cell(mut v," c copy code   Esc close")
+                    for chunk in wrapped(s.invite,width-4) { cell(mut v," $chunk",0,v.theme().title) }
+                },
+                _ => {
+                    cell(mut v," ${s.modal} ${s.confirm_name}?")
+                    if s.modal == "revoke" { cell(mut v," Sync stops. Files stay on the machine.") }
+                    cell(mut v," y confirm   Esc cancel")
+                },
+            }
+        }
+    }
+}

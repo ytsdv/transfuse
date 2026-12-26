@@ -6,8 +6,11 @@ struct Skill { skill_id: str, slug: str, kind: str, rev: i64, manifest: str, tit
 @derive(sql.Row, std.Json)
 struct Toggle { skill_id: str, enabled: i64, client_seq: i64 }
 
+@derive(sql.Row, std.Json)
+struct MachineToggle { machine_id: str, skill_id: str, enabled: i64 }
+
 @derive(std.Json)
-struct Snapshot { seq: i64, rev: i64, text: str, skills: Vec<Skill>, toggles: Vec<Toggle>, conflicts: Vec<Conflict>, pending_pairs: Vec<PendingPair>,
+struct Snapshot { machine_toggles: Option<Vec<MachineToggle>> = .None, seq: i64, rev: i64, text: str, skills: Vec<Skill>, toggles: Vec<Toggle>, conflicts: Vec<Conflict>, pending_pairs: Vec<PendingPair>,
     upstream_sources: Option<Vec<Source>> = .None, requests: Option<Vec<UpdateRequest>> = .None,
     history: Option<Vec<History>> = .None, machines: Option<Vec<Presence>> = .None, name: Option<str> = .None
 }
@@ -37,9 +40,11 @@ needs { sql.Db, std.sys.Fs, std.sys.Clock }
 fails { sql.Error, std.sys.IoError, Problem } {
     let skills = sql"SELECT s.skill_id,slug,kind,COALESCE(s.title,slug) AS title,COALESCE(r.rev,0) AS rev,COALESCE(b.manifest_json,'[]') AS manifest FROM skills s LEFT JOIN skill_heads h ON h.skill_id=s.skill_id LEFT JOIN skill_revs r ON r.skill_id=s.skill_id AND r.rev=h.head_rev LEFT JOIN bundles b ON b.hash=r.bundle_hash ORDER BY slug".query_as<Skill>()?
     let toggles = sql"SELECT * FROM machine_skill_state WHERE machine_id=${m.machine_id}".query_as<Toggle>()?
+    let machine_toggles: Option<Vec<MachineToggle>> = .None
     let conflicts: Vec<Conflict> = []
     let pending_pairs: Vec<PendingPair> = []
     if m.role == "full" {
+        machine_toggles = .Some(sql"SELECT * FROM machine_skill_state".query_as<MachineToggle>()?)
         conflicts = sql"SELECT * FROM conflicts WHERE status='open'".query_as<Conflict>()?
         pending_pairs = sql"SELECT * FROM pair_requests WHERE status='pending' AND expires_at>${now()} AND code!='' ORDER BY created_at".query_as<PendingPair>()?
     }
@@ -54,7 +59,7 @@ fails { sql.Error, std.sys.IoError, Problem } {
     }
     let history = sql"SELECT l.seq,l.created_at AS at,machine_id AS actor,entity_kind AS kind,entity_id,op,coalesce(d.rev,r.rev) AS rev FROM change_log l LEFT JOIN doc_revs d ON d.created_seq=l.seq LEFT JOIN skill_revs r ON r.created_seq=l.seq WHERE entity_kind!='pair' ORDER BY l.seq DESC LIMIT 50".query_as<History>()?
     let name = sql"SELECT display_name FROM machines WHERE machine_id=${m.machine_id}".scalar_opt<str>()?
-    Snapshot { seq: latest()?, rev, text, skills, toggles, conflicts, pending_pairs, name,
+    Snapshot { seq: latest()?, rev, text, skills, toggles, machine_toggles, conflicts, pending_pairs, name,
         upstream_sources: .Some(sources), requests: .Some(requests), history: .Some(history), machines: .Some(machines) }
 }
 

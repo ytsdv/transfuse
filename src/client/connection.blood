@@ -1,0 +1,121 @@
+namespace transfuse.client
+
+pub struct Request {
+    seq: i64, method: str, op: str, entity: str, enabled: Option<bool> = .None
+}
+
+pub struct Event {
+    method: str, entity: str = "", data: std.json.Value = .Null, error: str = "", code: i64 = 0
+}
+
+pub fn initial() -> transfuse.ViewState {
+    transfuse.ViewState {
+        session: transfuse.SessionRow { state: "starting", hub: "", machine_id: "", name: .None, role: "" },
+        sync: transfuse.SyncRow { transport: "connecting", seq: 0, last_ok: .None, running: false, error: .None }
+    }
+}
+
+pub struct Connection {
+    wire: transfuse.Peer = transfuse.peer(-1), prefix: str, seq: i64 = 0,
+    view: transfuse.ViewState = initial(), pending: Vec<Request> = []
+}
+
+pub fn Connection.close(mut c: Connection) needs { transfuse.Transport } {
+    if c.wire.fd >= 0 { transfuse.Transport.close(c.wire.fd) }
+    c.wire = transfuse.peer(-1)
+    c.pending.clear()
+}
+
+pub fn Connection.connect(mut c: Connection, root: str) needs { transfuse.Transport } fails { transfuse.Problem } {
+    c.close()
+    c.wire.fd = transfuse.Transport.connect(transfuse.endpoint(root))
+    if c.wire.fd < 0 { fail transfuse.bad("The sync service is not running.") }
+    c.subscribe()?
+}
+
+pub fn Connection.subscribe(mut c: Connection) fails { transfuse.Problem } {
+    c.send("view.subscribe","{\"version\":1}")?
+}
+
+pub fn Connection.send(mut c: Connection, method: str, params: str = "{}", change: bool = false) fails { transfuse.Problem } {
+    let args = transfuse.decode<std.json.Value>(params)?
+    c.seq += 1
+    let op = if change { "${c.prefix}-${c.seq}" } else { "" }
+    if change { args = transfuse.replace_field(args,"op_id",.Str { value: op.clone() })? }
+    let entity = transfuse.field(args,"id",transfuse.field(args,"target",transfuse.field(args,"slug")))
+    let enabled = (args.get("enabled") ?? .Null).as_bool()
+    transfuse.frame(mut c.wire,"{\"jsonrpc\":\"2.0\",\"id\":${c.seq},\"method\":${std.json.encode(method)},\"params\":${args.encode()}}")?
+    c.pending.push(Request { seq: c.seq, method: method.clone(), op, entity, enabled })
+}
+
+pub fn Connection.enabled(c: Connection, row: transfuse.SkillRow) -> bool {
+    let value = row.enabled
+    for p in c.pending { if p.entity == row.id && p.enabled is .Some(on) { value = on } }
+    value
+}
+
+pub fn Connection.status(c: Connection, row: transfuse.SkillRow) -> Status {
+    let pending = !row.applied
+    let failed = row.error is .Some(_)
+    let conflict = false
+    for p in c.pending { if p.entity == row.id && p.op != "" { pending = true } }
+    for p in c.view.outbox {
+        if p.subject.ends_with("/skills/${row.id}") || p.subject.starts_with("/skills/${row.id}/") {
+            if p.state == "failed" { failed = true } else { pending = true }
+        }
+    }
+    for item in c.view.conflicts { if item.entity_id == row.id && item.kind != "doc" { conflict = true } }
+    priority(Flags { conflict, failed, pending, update: row.update is .Some(_) })
+}
+
+pub fn Connection.receive(mut c: Connection, text: str) -> Event fails { transfuse.Problem } {
+    let j = transfuse.decode<std.json.Value>(text)?
+    if transfuse.field(j,"jsonrpc") != "2.0" { fail transfuse.bad("Invalid RPC message") }
+    let method = transfuse.field(j,"method")
+    if method != "" {
+        let data = j.get("params") ?? .Null
+        match method {
+            "view.reset" => {
+                c.view = initial()
+                c.pending.clear()
+                c.subscribe()?
+            },
+            "view.changed" => c.view = transfuse.decode<transfuse.ViewState>((data.get("replace") ?? .Null).encode())?,
+            "operation.finished" => {
+                let op = transfuse.field(data,"op_id")
+                c.pending.retain { p => p.op != op }
+                return Event { method, entity: transfuse.field(data,"entity_id"), error: transfuse.field(data,"error"), data }
+            },
+            "login.progress" => return Event { method, data },
+            _ => {},
+        }
+        return Event { method }
+    }
+    let seq = transfuse.number(j,"id")
+    for p in c.pending {
+        if p.seq != seq { continue }
+        method = p.method.clone()
+        let entity = p.entity.clone()
+        let result = j.get("result") ?? .Null
+        let error = j.get("error") ?? .Null
+        if transfuse.field(result,"status") != "queued" || p.op == "" {
+            c.pending.retain { item => item.seq != seq }
+        }
+        if !error.is_null() {
+            return Event { method, entity, error: transfuse.field(error,"message","RPC failed"), code: transfuse.number(error,"code") }
+        }
+        if method == "view.subscribe" {
+            c.view = transfuse.decode<transfuse.ViewState>(result.encode())?
+            return Event { method }
+        }
+        return Event { method, entity, data: result }
+    }
+    Event { method: "" }
+}
+
+pub fn Connection.poll(mut c: Connection) -> Vec<Event> needs { transfuse.Transport } fails { transfuse.Problem } {
+    let events: Vec<Event> = []
+    transfuse.pump(mut c.wire)?
+    while transfuse.next_frame(mut c.wire.rx)? is .Some(text) { events.push(c.receive(text)?) }
+    events
+}

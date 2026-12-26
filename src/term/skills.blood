@@ -1,0 +1,125 @@
+namespace transfuse.term
+
+fn version(text: str) -> str {
+    if text.len() >= 40 && std.text.is_ascii_hexdigit(text.byte(0)) { return ui.tokens.fit(text,8,.Right).replace("…","") }
+    text.clone()
+}
+
+fn start(at: u64, count: u64) -> u64 { if at < count { 0 } else { at+1-count } }
+
+fn source(r: transfuse.SkillRow) -> str {
+    if r.kind == "claude_plugin" { return "claude-plugin" }
+    let url = r.source ?? r.kind.clone()
+    url.strip_prefix("https://github.com/") ?? url.clone()
+}
+
+fn inspector(s: App, mut v: tui.View<u8>, wide: bool, width: u64) {
+    if s.rows.len() == 0 { return }
+    let row = s.conn.view.skills[s.rows[s.index]]
+    let on = if s.conn.enabled(row) { "on" } else { "off" }
+    let label = "$on for this machine"
+    let details = if value(s.details,"id") == row.id { s.details.clone() } else { std.json.Value.Null }
+    v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+        cell(mut v," ${row.slug}",0,v.theme().title)
+        cell(mut v,label,label.len()+1,v.theme().accent)
+    }
+    if wide { cell(mut v,"") }
+    if row.error is .Some(error) { cell(mut v," $error",0,v.theme().danger) }
+    else if row.update is .Some(candidate) {
+        let scope = if wide { "" } else { "   u updates every machine" }
+        cell(mut v," Update    ${version(row.version ?? "")} to ${version(candidate)}$scope",0,v.theme().link)
+    } else { cell(mut v," ${row.description ?? row.title.clone()}") }
+    let path = value(details,"subpath")
+    let track = value(details,"track_ref")
+    let src = source(row)
+    let suffix = if track == "" { "" } else { "@$track" }
+    if wide {
+        cell(mut v," Source    $src",width,v.theme().quiet,true)
+        cell(mut v," Path      $path",width,v.theme().quiet,true)
+        cell(mut v," Follows   $track")
+        cell(mut v," Bundle    ${value(details,"bundle_hash")}",width,v.theme().quiet,true)
+        cell(mut v," Revision  r${row.rev}")
+        cell(mut v,"")
+        cell(mut v," Placed on disk",0,v.theme().title)
+    } else { cell(mut v," Source    $src$suffix  $path",width,v.theme().quiet,true) }
+    let placed = details.get("placements") ?? .Null
+    let agents = " Agents   "
+    for i in 0..placed.len() {
+        let p = placed.at(i) ?? .Null
+        let method = value(p,"method")
+        let name = value(p,"agent")
+        agents.push(" $name ($method)")
+        if wide && i+12 < s.height {
+            cell(mut v," ${value(p,"path")} ($method)",width,v.theme().quiet,true)
+        }
+    }
+    if !wide { cell(mut v,agents,width,v.theme().quiet,true) }
+}
+
+fn skill_row(s: App, mut v: tui.View<u8>, row: transfuse.SkillRow, selected: bool, width: u64) {
+    let state = s.conn.status(row)
+    let src = if s.width >= 80 && s.height >= 24 { 26u64 } else { 0u64 }
+    let slug = width-5-src-9-11
+    let check = if s.conn.enabled(row) { "[x]" } else { "[ ]" }
+    let bg = if selected { v.theme().selected } else { tui.Color.default() }
+    v.row(.{ width: .Fill, height: fixed(1), background: bg }) { v =>
+        bar(mut v,s,selected)
+        cell(mut v,check,4,v.theme().accent)
+        cell(mut v,row.slug,slug)
+        if src > 0 {
+            cell(mut v,source(row),24,v.theme().quiet,true)
+            cell(mut v," ",2)
+        }
+        cell(mut v,version(row.version ?? "r${row.rev}"),9,v.theme().quiet)
+        cell(mut v,"${state.mark(s.ascii)} ${state.word()}",11,ink(v,state))
+    }
+}
+
+fn skill_capacity(s: App) -> u64 {
+    let detail = s.width < 120 && s.height >= 22 && s.rows.len() > 0
+    let found = s.conn.view.discoveries.len() > 0
+    s.height-6-(if detail { 5 } else { 0 })-(if found { 1 } else { 0 })
+}
+
+fn skills(s: App, mut v: tui.View<u8>) {
+    let data = s.conn.view
+    let wide = s.width >= 120
+    let detail = !wide && s.height >= 22 && s.rows.len() > 0
+    let found = data.discoveries.len() > 0
+    let capacity = skill_capacity(s)
+    let from = start(s.index,capacity)
+    let end = std.num.min(s.rows.len(),from+capacity)
+    let filters = ["All","On","Off","Updates","Custom","Plugins"]
+    let counts = [0u64,0,0,0,0,0]
+    for r in data.skills {
+        for i in 0..6 { if matches_chip(r,s.conn.enabled(r),i) { counts[i] += 1 } }
+    }
+    v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+        let prompt = if s.query == "" { "filter" } else { s.query.clone() }
+        cell(mut v," / $prompt",0,v.theme().quiet)
+        for i in 0..6 {
+            let item = if s.width < 80 { "${filters[i]} " } else { "${filters[i]} ${counts[i]}  " }
+            v.text_untrusted(item,.{ bold: i == s.chip, underline: i == s.chip, height: fixed(1) })
+        }
+    }
+    if found {
+        let names = data.discoveries[0].slug.clone()
+        if data.discoveries.len() > 1 { names.push(", ${data.discoveries[1].slug}") }
+        v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+            cell(mut v," + ${data.discoveries.len()} skills on this machine are not synced  $names")
+            cell(mut v,"i review",10,v.theme().title)
+        }
+    }
+    let width = if wide { s.width-42 } else { s.width-2 }
+    v.row(.{ width: .Fill, height: .Fill }) { v =>
+        v.col(.{ width: fixed(width), height: .Fill }) { v =>
+            if s.rows.len() == 0 { cell(mut v,if data.skills.len() == 0 { " No skills yet. Press a to add one." } else { " No matches. Esc clears the filter." }) }
+            for i in from..end { skill_row(s,mut v,data.skills[s.rows[i]],i == s.index,width) }
+        }
+        if wide {
+            v.divider(.{ axis: .Vertical })
+            v.col(.{ width: fixed(41), height: .Fill, clip: true }) { v => inspector(s,mut v,true,41) }
+        }
+    }
+    if detail { v.divider(); inspector(s,mut v,false,s.width) }
+}

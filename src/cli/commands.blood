@@ -12,10 +12,9 @@ fails { std.sys.IoError, std.os.Errno, Problem } {
     let cmd = std.sys.command(words[0])
     for i in 1..words.len() { if words[i] != "" { std.sys.arg(mut cmd, words[i]) } }
     std.sys.arg(mut cmd, path)
-    cmd.stdout = .Inherit
-    cmd.stderr = .Inherit
-    let out = std.sys.Process.run_status(cmd)?
-    if !(out.status is .Code { code: 0 }) { fail bad("Editor failed") }
+    let child = std.sys.spawn_io(cmd,.{ stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    let status = std.sys.IoChild.wait(move child)?
+    if !(status is .Code { code: 0 }) { fail bad("Editor failed") }
     read_text(path)?
 }
 

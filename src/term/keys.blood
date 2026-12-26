@@ -1,0 +1,298 @@
+namespace transfuse.term
+
+fn moved(at: u64, size: u64, key: tui.KeyEvent, page: u64) -> u64 {
+    let code = key.code
+    if key.mods == terminal.MOD_CTRL {
+        if code == 'd' { return clamp(at+page,size) }
+        if code == 'u' { return at-std.num.min(at,page) }
+        return at
+    }
+    if code == 'j' || code == terminal.KEY_DOWN { return clamp(at+1,size) }
+    if code == 'k' || code == terminal.KEY_UP { return at-std.num.min(at,1u64) }
+    if code == 'g' { return 0 }
+    if code == 'G' { return clamp(size,size) }
+    clamp(at,size)
+}
+
+fn cancel_login(mut s: App) {
+    if s.attempt != "" { send(mut s,"login.cancel","{\"attempt_id\":${quoted(s.attempt)}}") }
+    s.attempt = ""
+    s.code = ""
+}
+
+fn text_key(mut s: App, key: tui.KeyEvent) {
+    let kind = s.field.clone()
+    let result = s.input.handle_key(key)
+    let text = s.input.text()
+    if kind == "search" {
+        s.query = if result is .Cancel { "" } else { text.clone() }
+        s.index = 0
+        select_rows(mut s)
+        if result is .Submit || result is .Cancel { s.field = ""; load_selection(mut s) }
+        return
+    }
+    if result is .Cancel {
+        s.field = ""
+        s.message = ""
+        if kind == "hub" { s.hub = text.clone() }
+        return
+    }
+    if !(result is .Submit) || text.trim() == "" { return }
+    if kind == "source" {
+        s.source = text.trim().clone()
+        send(mut s,"skills.inspect","{\"source\":${quoted(s.source)}}")
+        s.message = "Looking for skills..."
+        return
+    }
+    if kind == "hub" { s.hub = text.trim().clone() }
+    if s.hub == "" { focus(mut s,"hub"); return }
+    let code = if kind == "code" { text.trim().clone() } else { "" }
+    s.field = ""
+    action(mut s,if code == "" { "login.start" } else { "login.redeem" },
+        "{\"hub\":${quoted(s.hub)},\"name\":${quoted(s.name)},\"code\":${quoted(code)}}")
+}
+
+fn confirm(mut s: App, modal: str, id: str, name: str) {
+    show(mut s,modal)
+    s.confirm_id = id.clone()
+    s.confirm_name = name.clone()
+}
+
+fn modal_key(mut s: App, key: tui.KeyEvent) {
+    let code = key.code
+    if code == terminal.KEY_ESCAPE || s.modal == "help" && code == '?' {
+        s.modal = ""
+        s.invite = ""
+        return
+    }
+    let id = quoted(s.confirm_id)
+    let role = if code == 'f' { "full" } else { "node" }
+    match s.modal {
+        "discard draft" => { if code == 'y' { s.handoff = "quit" }; return },
+        "approve" | "deny" => {
+            if s.modal == "approve" && code != 'n' && code != 'f' { return }
+            if s.modal == "deny" && code != 'y' { return }
+            action(mut s,"machines.decide","{\"id\":$id,\"decision\":\"${s.modal}\",\"role\":\"$role\"}")
+        },
+        "revoke" | "abandon" | "clear" => {
+            if code != 'y' { return }
+            let method = match s.modal { "clear" => "outbox.clear", "abandon" => "conflicts.abandon", _ => "machines.revoke" }
+            action(mut s,method,id_arg(s.confirm_id))
+        },
+        "invite code" => { if code == 'c' { s.copy = s.invite.clone() }; return },
+        "invite" => {
+            if code == '1' { s.ttl = 600; return }
+            if code == '2' { s.ttl = 3600; return }
+            if code == '3' { s.ttl = 86400; return }
+            if code != 'f' && code != 'n' { return }
+            action(mut s,"machines.invite","{\"role\":\"$role\",\"ttl_seconds\":${s.ttl}}")
+        },
+        "discover" => {
+            let rows = s.conn.view.discoveries
+            s.option = moved(s.option,rows.len(),key,5)
+            if rows.len() == 0 || code != 'd' && code != terminal.KEY_ENTER { return }
+            let r = rows[s.option]
+            let params = "{\"id\":${quoted(r.id)},\"fingerprint\":${quoted(r.fingerprint)}}"
+            action(mut s,if code == 'd' { "skills.dismiss" } else { "skills.adopt" },params)
+        },
+        "candidates" => {
+            let rows = s.inspection.get("candidates") ?? .Null
+            s.option = moved(s.option,rows.len(),key,5)
+            if code != terminal.KEY_ENTER || rows.len() == 0 { return }
+            let slug = value(rows.at(s.option) ?? .Null,"slug")
+            let params = "{\"slug\":${quoted(slug)},\"commit\":${quoted(value(s.inspection,"commit"))},\"source\":${quoted(s.source)}}"
+            action(mut s,"skills.add",params)
+        },
+        "files" => {
+            s.option = moved(s.option,s.resolver.files.len(),key,5)
+            if code != terminal.KEY_ENTER || s.resolver.files.len() == 0 { return }
+            s.offset = 0
+            s.resolver.file = s.option
+            s.resolver.part = first_part(s.resolver.files[s.option])
+        },
+        _ => return,
+    }
+    s.modal = ""
+}
+
+fn update(mut s: App, row: transfuse.SkillRow) {
+    if row.update is .Some(candidate) {
+        action(mut s,"skills.update","{\"id\":${quoted(row.id)},\"candidate\":${quoted(candidate)},\"rev\":${row.rev}}")
+    } else { s.message = "No update for ${row.slug}." }
+}
+
+fn skills_key(mut s: App, code: u32) {
+    if code == 'a' { focus(mut s,"source",s.source.clone()); return }
+    if code == 'i' && s.conn.view.discoveries.len() > 0 { show(mut s,"discover"); return }
+    if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT {
+        s.chip = (s.chip + if code == terminal.KEY_LEFT { 5 } else { 1 }) % 6
+        s.index = 0
+        refresh(mut s)
+        return
+    }
+    if code == 'U' {
+        for i in 0..s.conn.view.skills.len() {
+            if s.conn.view.skills[i].update is .Some(_) { update(mut s,s.conn.view.skills[i].clone()) }
+        }
+        return
+    }
+    if s.rows.len() == 0 { return }
+    let row = s.conn.view.skills[s.rows[s.index]].clone()
+    if code == ' ' {
+        let on = !s.conn.enabled(row)
+        action(mut s,"skills.setEnabled","{\"id\":${quoted(row.id)},\"enabled\":$on}")
+    }
+    if code == 'u' { update(mut s,row) }
+    if code == terminal.KEY_ENTER { show(mut s,"details") }
+}
+
+fn agents_key(mut s: App, code: u32) {
+    if code == 'w' { s.wrap = !s.wrap }
+    if code == 'b' || code == 'e' {
+        if s.docs.is_null() { return }
+        if code == 'b' && s.conn.view.session.role != "full" { s.message = "Only full machines can edit Base."; return }
+        let pane = if code == 'b' { "base" } else { "local" }
+        if s.draft is .Some(d) { if d.pane != pane { s.message = "Save the ${d.pane} draft first."; return } }
+        s.handoff = pane
+        return
+    }
+    if s.rows.len() == 0 { return }
+    let r = s.conn.view.targets[s.rows[s.index]]
+    if !r.drift { return }
+    let args = "\"target\":${quoted(r.id)},\"disk_hash\":${quoted(r.disk_hash)}"
+    if code == 'v' {
+        if s.difference != "" { s.difference = ""; s.preview = .Null; preview(mut s) }
+        else { send(mut s,"agents.diff","{$args}") }
+    }
+    if code == 'm' || code == 'R' {
+        let choice = if code == 'm' { "import" } else { "regenerate" }
+        action(mut s,"agents.recover","{$args,\"local_hash\":${quoted(value(s.docs,"local_hash"))},\"choice\":\"$choice\"}")
+    }
+}
+
+fn machines_key(mut s: App, code: u32) {
+    if s.conn.view.session.role != "full" { return }
+    if code == 'n' { show(mut s,"invite") }
+    if code == 'A' || code == 'D' {
+        for r in s.conn.view.approvals {
+            if r.expires_at <= s.now { continue }
+            let id = r.id.clone()
+            let name = r.name.clone()
+            confirm(mut s,if code == 'A' { "approve" } else { "deny" },id,name)
+            return
+        }
+    }
+    if code == 'X' && s.rows.len() > 0 {
+        let r = s.conn.view.machines[s.rows[s.index]].clone()
+        if r.revoked_at is .None { confirm(mut s,"revoke",r.id,r.name) }
+    }
+}
+
+fn conflicts_key(mut s: App, code: u32) {
+    if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT {
+        s.section = (s.section + if code == terminal.KEY_LEFT { 2 } else { 1 }) % 3
+        s.index = 0
+        s.query = ""
+        refresh(mut s)
+        return
+    }
+    if s.rows.len() == 0 { return }
+    if s.section == 1 {
+        let row = s.conn.view.outbox[s.rows[s.index]].clone()
+        if code == 't' { action(mut s,"outbox.retry",id_arg(row.op_id)) }
+        if code == 'x' && row.state == "failed" { confirm(mut s,"clear",row.op_id,row.subject) }
+        return
+    }
+    if s.section != 0 { return }
+    if code == 'x' { confirm(mut s,"abandon",s.resolver.id.clone(),origin(s)); return }
+    if s.resolver.files.len() == 0 { return }
+    if code == 'f' && s.resolver.files[0].path != "" { show(mut s,"files"); s.option = s.resolver.file }
+    if code == '[' || code == ']' { s.offset = 0; step_part(mut s.resolver,code == ']') }
+    if code == 'o' || code == 't' { choose(mut s.resolver,if code == 'o' { "ours" } else { "theirs" }) }
+    if code == 'e' {
+        let f = s.resolver.files[s.resolver.file]
+        if f.loaded && !f.binary && f.picks[s.resolver.part] != "clean" { s.handoff = "part" }
+    }
+    if code == terminal.KEY_ENTER {
+        let .Some(params) = resolution(s.resolver) else { s.message = "Decide all parts first."; return }
+        action(mut s,"conflicts.resolve",params)
+    }
+}
+
+fn origin(s: App) -> str {
+    if s.rows.len() == 0 || s.tab != 4 || s.section != 0 { return "" }
+    let author = s.conn.view.conflicts[s.rows[s.index]].author
+    for m in s.conn.view.machines { if m.id == author { return m.name.clone() } }
+    author.clone()
+}
+
+fn keypress(mut s: App, key: tui.KeyEvent) {
+    let code = key.code
+    if s.field != "" { text_key(mut s,key); return }
+    if s.modal != "" { modal_key(mut s,key); return }
+    if code == 'q' {
+        if s.draft is .Some(_) { show(mut s,"discard draft"); return }
+        s.handoff = "quit"
+        return
+    }
+    if code == '?' { show(mut s,"help"); return }
+    if s.conn.wire.fd < 0 {
+        if code == 's' { s.handoff = "start" }
+        if code == 'r' { s.reconnect = s.now+2 }
+        return
+    }
+    if s.conn.view.session.state != "ready" {
+        if code == 'c' && transfuse.safe_name(s.code) { s.copy = "transfuse machines approve ${s.code} --role node" }
+        if code == 'i' { cancel_login(mut s); focus(mut s,"code") }
+        if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
+            cancel_login(mut s)
+            focus(mut s,"hub",s.hub.clone())
+        }
+        return
+    }
+    if code == terminal.KEY_TAB || code >= '1' && code <= '4' {
+        s.tab = if code == terminal.KEY_TAB { s.tab%4+1 } else { (code-'0').to_u64() }
+        s.index = 0
+        s.query = ""
+        s.section = 0
+        refresh(mut s)
+        return
+    }
+    if code == '/' { focus(mut s,"search",s.query.clone()); return }
+    if code == terminal.KEY_ESCAPE { s.query = ""; s.chip = 0; s.difference = ""; refresh(mut s); return }
+    if code == 'r' {
+        action(mut s,"sync.run")
+        if s.tab == 4 && s.section == 0 && s.resolver.id != "" { send(mut s,"conflicts.get",id_arg(s.resolver.id.clone())) }
+        return
+    }
+    if s.tab == 4 && s.section == 0 && (code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN) {
+        if code == terminal.KEY_PAGE_UP { s.offset -= std.num.min(s.offset,1u64) } else { s.offset += 1 }
+        return
+    }
+    if s.tab == 2 && (code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN) {
+        let page = s.height/2
+        if code == terminal.KEY_PAGE_UP { s.scroll -= std.num.min(s.scroll,page) } else { s.scroll += page }
+        return
+    }
+    let at = moved(s.index,s.rows.len(),key,s.height/2)
+    if at != s.index { s.offset = 0; s.index = at; load_selection(mut s); return }
+    if key.mods & terminal.MOD_CTRL != 0 { return }
+    match s.tab {
+        1 => skills_key(mut s,code), 2 => agents_key(mut s,code),
+        3 => machines_key(mut s,code), _ => conflicts_key(mut s,code),
+    }
+}
+
+fn on_key(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    if ev is .Paste { span } && s.field != "" {
+        let start = span.off.to_u64()
+        let _ = s.input.paste(std.bytes.to_str(bytes[start..start+span.len.to_u64()]) ?? "")
+        if s.field == "search" { s.query = s.input.text(); select_rows(mut s) }
+        return .Redraw
+    }
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if code == 'c' && mods == terminal.MOD_CTRL { return .Quit }
+    keypress(mut s,tui.KeyEvent { code, mods, kind })
+    if s.handoff != "" { .Quit } else { .Redraw }
+}

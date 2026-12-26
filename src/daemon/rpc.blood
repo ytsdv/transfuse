@@ -93,6 +93,13 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             return std.json.encode(std.sync.Shared.with_mutex(out, |mut text: str| { text.clone() }))
         },
         "sync.run" => sync(c)?,
+        "outbox.retry" => {
+            if sql"UPDATE outbox SET error='',next_retry=NULL WHERE idem=$id OR $id=''".exec()? == 0 { fail stale() }
+            sync(c)?
+        },
+        "outbox.clear" => {
+            if sql"DELETE FROM outbox WHERE error!='' AND (idem=$id OR $id='')".exec()? == 0 { fail bad("Only failed changes can be cleared") }
+        },
         "skills.get" => return skill_details(c,id)?,
         "skills.setEnabled" => {
             let .Some(on) = (j.get("enabled") ?? .Null).as_bool() else { fail bad("Expected enabled") }
@@ -168,6 +175,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     d.revoked = false
     d.error = .None
     d.last_ok = .None
+    d.transport = "connecting"
 }
 
 fn dispatch_rpc(mut d: Daemon, mut p: Peer, req: jsonrpc.Request) -> str
@@ -200,6 +208,11 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         fail Problem { status: 422, message: cid.clone() }
     }
     let queued = sql"SELECT count(*) FROM outbox WHERE error='' AND idem=$op".scalar<i64>()? > 0
+    if queued { d.error = .Some("Hub unavailable") }
+    if method == "sync.run" || method == "outbox.retry" {
+        d.last_ok = .Some(now())
+        d.error = .None
+    }
     let status = if queued { "queued" } else { "applied" }
     let receipt = std.json.encode(Receipt { op_id: op.clone(), status })
     if queued { p.pending.push(PendingOp { id: op.clone(), entity: field(j,"id",field(j,"slug")) }) }
@@ -218,7 +231,13 @@ fails { Problem } {
     let response = RpcReply { result: "", error: .Some(jsonrpc.RpcError.invalid_request()) }
     if (try jsonrpc.parse_message(text)) is .Ok(.Request { request }) {
         response = try { RpcReply { result: dispatch_rpc(mut d,mut p,request)? } } catch {
-            Problem { status, message } => rpc_error(status,message),
+            Problem { status, message } => {
+                if request.method == "sync.run" || request.method == "outbox.retry" {
+                    d.error = .Some(message.clone())
+                    if status == 401 { d.revoked = true }
+                }
+                rpc_error(status,message)
+            },
             sql.Error.NotFound => rpc_error(400,"Unknown record"),
             std.sys.IoError { path, .. } => rpc_error(500,"I/O error at $path"),
             std.os.Errno { .. } => rpc_error(500,"Operating system error"),

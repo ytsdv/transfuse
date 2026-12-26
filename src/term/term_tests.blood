@@ -1,0 +1,165 @@
+namespace transfuse.term
+
+fn fixture() -> App {
+    let c = transfuse.client.Connection { prefix: "test", wire: transfuse.peer(9) }
+    c.view.session = transfuse.SessionRow { state: "ready", hub: "https://hub", machine_id: "one", name: .Some("desk"), role: "full" }
+    c.view.sync.transport = "sse"
+    c.view.skills.push(transfuse.SkillRow { id: "review", slug: "review", kind: "upstream", title: "Review",
+        source_kind: .Some("git"), source: .Some("https://github.com/team/tools"), version: .Some("abcdef0"),
+        rev: 1, applied: true, enabled: true, update: .Some("1234567"), error: .None, description: .Some("Check examples") })
+    c.view.targets.push(transfuse.TargetRow { id: "codex", name: "Codex CLI", path: "/home/.codex/AGENTS.md", detected: true,
+        format: "markdown", max_bytes: 32768, bytes: 1824, shadow: false, drift: false, disk_hash: "disk", backup: .None })
+    c.view.approvals.push(transfuse.Approval { id: "pair", code: "K7M4-9P2X", name: "server", os: "linux", arch: "arm64", expires_at: 252 })
+    c.view.machines.push(transfuse.Presence { id: "one", name: "desk", role: "full", os: "macos", arch: "arm64",
+        last_seen: 0, last_seq: 0, online: true, revoked_at: .None })
+    c.view.conflicts.push(transfuse.ConflictRow { id: "j", kind: "doc", entity_id: "agents-base", base_rev: 1,
+        head_rev_at_detect: 2, author: "one", created_seq: 3 })
+    let s = App { conn: c, rows: [0] }
+    s.docs = std.json.Value.parse(r#"{"base":"shared","base_rev":1,"local":"private","local_hash":"abc"}"#) ?? .Null
+    s.preview = std.json.Value.parse(r#"{"target":"codex","text":"header\nshared\nprivate","segments":{"header_lines":1,"base_lines":1,"local_lines":1}}"#) ?? .Null
+    s.resolver = Resolver { id: "j", head: 2, files: [File { parts: [transfuse.Part { base: "initial", ours: "incoming", theirs: "latest" }], picks: [""], loaded: true }] }
+    s
+}
+
+test "audit all terminal screens and fallbacks" {
+    for mono in [false,true] {
+        for (cols,rows) in [(80u16,24u16),(120,36),(74,20),(60,16),(50,14)] {
+            let frame = if mono { tui.TestApp.new_mono<u8>(cols,rows) } else { tui.TestApp.new<u8>(cols,rows) }
+            for n in 1..10 {
+                let s = fixture()
+                s.ascii = mono
+                s.tab = if n <= 4 { n } else { 1 }
+                if n == 5 { s.modal = "help" }
+                if n == 6 { s.tab = 2; s.conn.view.targets[0].drift = true }
+                if n == 7 { s.conn.view.session.state = "signed_out"; s.code = "K7M4-9P2X"; s.expires = 252 }
+                if n == 8 { s.tab = 4; s.rows.clear(); s.conn.view.conflicts.clear() }
+                if n == 9 { s.conn.wire.fd = -1 }
+                let _ = frame.draw { v => draw(mut s,mut v) }
+                let issues = tui.audit_frame(frame.rt.view.decl,frame.rt.laid,frame.rt.grid)
+                assert issues.len() == 0
+                if cols < 60 { assert frame.contains("Make the window larger"); continue }
+                match n {
+                    1 => { assert frame.contains(if mono { "^ Update" } else { "↑ Update" }); assert frame.contains("review") },
+                    2 => { assert frame.contains(if mono { "+ private" } else { "▌ private" }) },
+                    3 => { assert frame.contains("4:12") && frame.contains("K7M4-9P2X") },
+                    4 => { assert frame.contains("incoming") && frame.contains("latest") },
+                    5 => { assert frame.contains("Keys") && frame.contains("Ctrl-d") },
+                    6 => { assert frame.contains("Edited outside") && frame.contains("R replace") },
+                    7 => { assert frame.contains("machines approve") },
+                    8 => { assert frame.contains("No open conflicts") },
+                    _ => { assert frame.contains("s start it") },
+                }
+            }
+        }
+    }
+}
+
+test "terminal strips untrusted escapes and uses the ASCII connection line" {
+    let s = fixture()
+    s.ascii = true
+    s.conn.view.session.name = .Some("safe\x1b[31mred\x1b[0m")
+    s.conn.view.sync.error = .Some("hub failed")
+    s.conn.view.skills[0].slug = "tool\x1b]52;c;Zm9v\x07"
+    let frame = tui.TestApp.new_mono<u8>(80,24)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert frame.contains("o--  --o") && frame.contains("safered")
+    assert !frame.ansi_str().contains("Zm9v") && !frame.text().contains("[31m")
+}
+
+test "editor returns to the selected agent and retains rejected text" {
+    let s = fixture()
+    s.tab = 2
+    keypress(mut s,.{ code: 'e' })
+    assert s.handoff == "local" && editor_text(s) == "private"
+    submit(mut s,"unfinished")
+    assert s.conn.pending[0].method == "agents.saveLocal"
+    let sent = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+    assert sent.contains("abc") && sent.contains("unfinished")
+    on_reply(mut s,.{ method: "agents.saveLocal", error: "changed" })
+    s.handoff = ""
+    keypress(mut s,.{ code: 'e' })
+    assert editor_text(s) == "unfinished" && s.tab == 2 && s.index == 0
+    on_reply(mut s,.{ method: "agents.saveLocal" })
+    assert s.draft is .None
+}
+
+test "filter, optimistic switch, failure and approval confirmation" {
+    let s = fixture()
+    keypress(mut s,.{ code: '/' })
+    let codes: Vec<u32> = ['e','x','m','p']
+    for code in codes { keypress(mut s,.{ code }) }
+    assert s.rows.len() == 1 && s.handoff == ""
+    keypress(mut s,.{ code: terminal.KEY_ENTER })
+    keypress(mut s,.{ code: ' ' })
+    assert !s.conn.enabled(s.conn.view.skills[0])
+    let _ = s.conn.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"status":"queued","op_id":"test-2"}}"#)?
+    assert !s.conn.enabled(s.conn.view.skills[0])
+    let _ = s.conn.receive(r#"{"jsonrpc":"2.0","method":"operation.finished","params":{"op_id":"test-2","status":"failed","error":"no"}}"#)?
+    assert s.conn.enabled(s.conn.view.skills[0])
+    keypress(mut s,.{ code: '3' })
+    keypress(mut s,.{ code: 'A' })
+    let count = s.conn.pending.len()
+    keypress(mut s,.{ code: 'A' })
+    assert s.conn.pending.len() == count
+    keypress(mut s,.{ code: 'n' })
+    assert s.conn.pending[count].method == "machines.decide"
+}
+
+test "skills golden rows keep the status column and move the inspector" {
+    let s = fixture()
+    let frame = tui.TestApp.new<u8>(80,24)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    let row = "▍[x] review                     team/tools                abcdef0  ↑ Update"
+    assert tui.golden_diff(row,frame.row(4)) is .None
+    assert tui.golden_diff(" review                                                     on for this machine",frame.row(18)) is .None
+    assert tui.golden_diff(" Space on/off  / filter  u update  a add  r sync  ? keys  q quit",frame.row(23)) is .None
+    frame.resize(120,36)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert tui.golden_diff("$row   │ review              on for this machine",frame.row(4)) is .None
+}
+
+test "resolver keeps common text, requires a decision for each part and submits edits" {
+    let s = fixture()
+    s.tab = 4
+    let parts = transfuse.parts("abc\nsame\n1","def\nsame\n2","ghi\nsame\n3")
+    let data = std.json.Value.parse("{\"head_rev\":2,\"parts\":${std.json.encode(parts)}}")?
+    receive_parts(mut s,.{ method: "conflicts.get", entity: "j", data })
+    keypress(mut s,.{ code: 'o' })
+    assert resolution(s.resolver) is .None
+    assert s.resolver.part == 2
+    keypress(mut s,.{ code: 'e' })
+    assert editor_text(s) == "2"
+    submit(mut s,"final")
+    let .Some(params) = resolution(s.resolver) else { assert false; return }
+    let args = std.json.Value.parse(params)?
+    assert value(args,"choice") == "edit" && value(args,"content") == "def\nsame\nfinal"
+}
+
+test "bundle picker retains unchanged files and selected binary hashes" {
+    let s = fixture()
+    s.tab = 4
+    let index = std.json.Value.parse(r#"{"head_rev":4,"paths":["SKILL.md","icon"],"conflicting_paths":["icon"],"base":[{"path":"SKILL.md","hash":"keep"}],"ours":[{"path":"SKILL.md","hash":"keep"},{"path":"icon","hash":"aa"}],"theirs":[{"path":"SKILL.md","hash":"keep"},{"path":"icon","hash":"bb"}]}"#)?
+    receive_parts(mut s,.{ method: "conflicts.get", entity: "j", data: index })
+    assert s.resolver.file == 1 && resolution(s.resolver) is .None
+    let data = std.json.Value.parse(r#"{"binary":true,"head_rev":4,"path":"icon","hashes":["","aa","bb"]}"#)?
+    receive_parts(mut s,.{ method: "conflicts.file", entity: "j", data })
+    keypress(mut s,.{ code: 't' })
+    assert s.resolver.files[1].parts[0].resolved == .Some("bb")
+    assert s.resolver.files[0].parts[0].resolved == .Some("keep")
+    keypress(mut s,.{ code: 'f' })
+    assert s.modal == "files"
+    keypress(mut s,.{ code: 'k' })
+    keypress(mut s,.{ code: terminal.KEY_ENTER })
+    assert s.resolver.file == 0
+}
+
+test "machine color follows mode, depth and the neutral fallback" {
+    assert skin(tui.Theme.dark(.Truecolor)).accent.foreground == tui.Color.hex(0xfb8a4c)
+    assert skin(tui.Theme.light(.Truecolor)).accent.foreground == tui.Color.hex(0xb03c05)
+    assert skin(tui.Theme.dark(.C256)).accent.foreground == tui.Color.palette(209)
+    assert skin(tui.Theme.light(.C256)).accent.foreground == tui.Color.palette(130)
+    for depth in [terminal.ColorDepth.C16,terminal.ColorDepth.Mono] {
+        let pen = skin(tui.Theme.dark(depth)).accent
+        assert pen.attributes == ui.tokens.ATTR_BOLD && pen.foreground.is_default()
+    }
+}

@@ -15,13 +15,13 @@ fn api(c: Client, method: str, path: str, data: str = "{}") -> Reply needs { Syn
 }
 
 @derive(sql.Row, std.Json)
-struct Pending { position: i64, idem: str, method: str, path: str, body: str, error: str }
+struct Pending { position: i64, idem: str, method: str, path: str, body: str, error: str, attempts: i64, next_retry: Option<i64> }
 
 fn queue(method: str, path: str, body: str, replace: bool = false, op: str = "")
 needs { sql.Db, std.sys.Random }
 fails { sql.Error, std.os.Errno } {
     let key = if op == "" { secret()? } else { op.clone() }
-    if replace && sql"UPDATE outbox SET idem=$key,body=$body WHERE method=$method AND path=$path AND error=''".exec()? > 0 { return }
+    if replace && sql"UPDATE outbox SET idem=$key,body=$body,attempts=0,next_retry=NULL WHERE method=$method AND path=$path AND error=''".exec()? > 0 { return }
     let _ = sql"INSERT INTO outbox(idem,method,path,body) VALUES($key,$method,$path,$body)".exec()?
 }
 
@@ -41,12 +41,13 @@ fails { sql.Error, std.os.Errno, Problem } {
 }
 
 fn flush(c: Client)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Stdio }
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
 fails { sql.Error, std.sys.IoError, Problem } {
     let failure: Option<Problem> = .None
     for row in sql"SELECT * FROM outbox WHERE error='' ORDER BY position".query_as<Pending>()? {
         let r = request(row.method, row.path, c.session.auth.token, body: row.body.clone(), key: row.idem.clone())
         if row.path.starts_with("/blobs/") { r.body = blob(c.root, row.body)? }
+        let _ = sql"UPDATE outbox SET attempts=attempts+1,next_retry=${now()+10} WHERE idem=${row.idem}".exec()?
         let result = SyncBackend.send(r)?
         if result.status == 409 && result.text().contains("conflict_id") {
             let conflict = required(decode<std.json.Value>(result.text())?,"conflict_id")?
@@ -58,7 +59,7 @@ fails { sql.Error, std.sys.IoError, Problem } {
                 fail Problem { status, message: result.text() }
             }
             let error = "$status ${result.text()}"
-            let _ = sql"UPDATE outbox SET error=$error WHERE idem=${row.idem}".exec()?
+            let _ = sql"UPDATE outbox SET error=$error,next_retry=NULL WHERE idem=${row.idem}".exec()?
             failure = .Some(Problem { status, message: "Request failed. Run transfuse outbox list to inspect it." })
             continue
         }

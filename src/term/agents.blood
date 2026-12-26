@@ -1,0 +1,88 @@
+namespace transfuse.term
+
+fn size(row: transfuse.TargetRow) -> str {
+    if !row.detected { return "not found" }
+    let tenth = row.bytes*10/1024
+    let limit = if row.max_bytes == 0 { "" } else { "/${if row.max_bytes == 24000 { 24u64 } else { row.max_bytes/1024 }}" }
+    "${tenth/10}.${tenth%10}$limit KB"
+}
+
+fn wrapped(text: str, width: u64) -> Vec<str> {
+    let chunks: Vec<str> = []
+    let pos = 0u64
+    while pos < text.len() {
+        let span = ui.tokens.wrap_break(text,pos,text.len(),width)
+        if span.next <= pos { break }
+        chunks.push(text[pos..span.end].clone())
+        pos = span.next
+    }
+    if chunks.len() == 0 { chunks.push("") }
+    chunks
+}
+
+fn effective(s: App, mut v: tui.View<u8>, target: transfuse.TargetRow, left: u64) {
+    let cap = s.height-7
+    if target.drift {
+        let mark = transfuse.client.Status.Drifted.mark(s.ascii)
+        cell(mut v," $mark Edited outside transfuse. Updates are paused.",0,v.theme().warn)
+        cell(mut v," Backup ${target.backup ?? ""}",s.width-left-1,v.theme().quiet,true)
+        cell(mut v,if s.width < 70 { " m move  v diff  R replace" } else { " m move to Local  v diff  R replace" })
+        v.divider()
+        cap -= 4
+    }
+    if target.shadow { cell(mut v," Override file takes priority.",0,v.theme().warn); cap -= 1 }
+    if target.max_bytes > 0 && target.bytes > target.max_bytes {
+        cell(mut v," ${target.bytes-target.max_bytes} bytes over. Local can be cut.",0,v.theme().danger)
+        cap -= 1
+    }
+    if value(s.preview,"target") != target.id { cell(mut v," Loading preview..."); return }
+    let ranges = s.preview.get("segments") ?? .Null
+    let seam = (num(ranges,"header_lines")+num(ranges,"base_lines")).to_u64()
+    let last = seam+num(ranges,"local_lines").to_u64()
+    let lines = if s.difference != "" { s.difference.split("\n") } else { value(s.preview,"text").split("\n") }
+    let from = clamp(s.scroll,lines.len())
+    let count = 0u64
+    for i in from..lines.len() {
+        let local = i >= seam && i < last && s.difference == ""
+        let gutter = if !local { "" } else if s.ascii { "+" } else { "▌" }
+        let chunks: Vec<str> = if s.wrap { wrapped(lines[i],s.width-left-8) } else { [lines[i].clone()] }
+        for j in 0..chunks.len() {
+            if count >= cap { return }
+            v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+                cell(mut v,if j == 0 { "${i+1}" } else { "" },5,v.theme().quiet)
+                cell(mut v,gutter,2,v.theme().accent)
+                cell(mut v,chunks[j])
+            }
+            count += 1
+        }
+    }
+}
+
+fn agents(s: App, mut v: tui.View<u8>) {
+    let ranges = s.preview.get("segments") ?? .Null
+    let base = num(ranges,"base_lines")
+    let local = num(ranges,"local_lines")
+    v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+        cell(mut v," Base  r${num(s.docs,"base_rev")}, $base lines, every machine")
+        cell(mut v," Local  $local lines, never leaves here",s.width/2,v.theme().accent)
+    }
+    v.divider()
+    if s.rows.len() == 0 { cell(mut v," No matching agent."); return }
+    let left = if s.width < 80 { 25u64 } else { 29u64 }
+    v.row(.{ width: .Fill, height: .Fill }) { v =>
+        v.col(.{ width: fixed(left), height: .Fill }) { v =>
+            for i in 0..s.rows.len() {
+                let r = s.conn.view.targets[s.rows[i]]
+                let warning = r.max_bytes > 0 && r.bytes*5 >= r.max_bytes*4
+                let label = if r.drift { "${transfuse.client.Status.Drifted.mark(s.ascii)} edited" } else { size(r) }
+                v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+                    bar(mut v,s,i == s.index)
+                    cell(mut v," ${r.name}",left-13)
+                    cell(mut v,label,12,if r.drift || warning { v.theme().warn } else { v.theme().quiet })
+                }
+            }
+        }
+        v.divider(.{ axis: .Vertical })
+        v.col(.{ width: .Fill, height: .Fill }) { v => effective(s,mut v,s.conn.view.targets[s.rows[s.index]],left) }
+    }
+}

@@ -40,7 +40,9 @@ CREATE TABLE IF NOT EXISTS applied (
 CREATE TABLE IF NOT EXISTS installed (path TEXT PRIMARY KEY, hash TEXT, target TEXT);
 "#)?
     let _ = sql.migrate([sql.Migration { version: 2, name: "catalog title",
-        up: "ALTER TABLE catalog ADD COLUMN title TEXT NOT NULL DEFAULT ''" }])?
+        up: "ALTER TABLE catalog ADD COLUMN title TEXT NOT NULL DEFAULT ''" },
+        sql.Migration { version: 3, name: "outbox attempts",
+            up: "ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0; ALTER TABLE outbox ADD COLUMN next_retry INTEGER" }])?
 }
 
 @derive(Show)

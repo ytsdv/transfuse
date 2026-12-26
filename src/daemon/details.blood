@@ -41,8 +41,11 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         if a.id != id { continue }
         let row = target_row(a,true)?
         if method == "agents.preview" {
-            let text = compile_instructions(a,required(j,"base")?,required(j,"local")?)
-            return "{\"target\":\"$id\",\"generation\":${number(j,"generation")},\"text\":${std.json.encode(text)},\"bytes\":${text.len()},\"max_bytes\":${row.max_bytes},\"shadow\":${row.shadow}}"
+            let base = required(j,"base")?
+            let append = required(j,"local")?
+            let ranges = segments(a,base,append)
+            let text = compile_instructions(a,base,append)
+            return "{\"target\":\"$id\",\"segments\":${std.json.encode(ranges)},\"generation\":${number(j,"generation")},\"text\":${std.json.encode(text)},\"bytes\":${text.len()},\"max_bytes\":${row.max_bytes},\"shadow\":${row.shadow}}"
         }
         if required(j,"disk_hash")? != row.disk_hash { fail stale() }
         let old = sql"SELECT * FROM applied WHERE path=${a.instruction_path} AND backup!=''".query_one<Applied>()?
@@ -102,7 +105,7 @@ needs { SyncBackend } fails { Problem } {
                 let bytes = api(c,"GET","/blobs/$hash")?.body
                 if sha(bytes) != hash { fail bad("Corrupt blob") }
                 if bytes.contains(0u8) || (try std.bytes.to_str(bytes)) is .Err(_) {
-                    return "{\"binary\":true,\"hashes\":${std.json.encode(hashes)},\"head_rev\":$rev}"
+                    return "{\"path\":${std.json.encode(path)},\"binary\":true,\"hashes\":${std.json.encode(hashes)},\"head_rev\":$rev}"
                 }
                 contents.push(std.bytes.to_str(bytes) ?? "")
             }
@@ -112,7 +115,63 @@ needs { SyncBackend } fails { Problem } {
         }
         let merge = diff.merge_lines_3way(base,ours,theirs,.{ style: .Diff3, ours_label: "ours", base_label: "base", theirs_label: "theirs" })
         let draft = std.bytes.to_str(merge.bytes) ?? ""
-        return "{\"head_rev\":$rev,\"base_rev\":${conflict.base_rev},\"base\":${std.json.encode(base)},\"ours\":${std.json.encode(ours)},\"theirs\":${std.json.encode(theirs)},\"draft\":${std.json.encode(draft)},\"hunks\":${std.json.encode(hunks(theirs,draft))}}"
+        return "{\"head_rev\":$rev,\"base_rev\":${conflict.base_rev},\"base\":${std.json.encode(base)},\"ours\":${std.json.encode(ours)},\"theirs\":${std.json.encode(theirs)},\"path\":${std.json.encode(field(j,"path"))},\"parts\":${std.json.encode(parts(base,ours,theirs))},\"draft\":${std.json.encode(draft)},\"hunks\":${std.json.encode(hunks(theirs,draft))}}"
     }
     fail bad("Unknown conflict")
+}
+
+@derive(Copy, std.Json)
+struct Segments { header_lines: u64, base_lines: u64, local_lines: u64 }
+
+fn segments(a: AgentSpec, base: str, local: str) -> Segments {
+    // The compiler inserts one newline after Base, even if Base ends in a newline.
+    Segments { header_lines: if a.instruction_format is .Markdown { 1 } else { 4 },
+        base_lines: base.split("\n").len(),
+        local_lines: local.split("\n").len() - if local == "" || local.ends_with("\n") { 1 } else { 0 } }
+}
+
+@derive(std.Json)
+struct Part { base: str = "", ours: str = "", theirs: str = "", resolved: Option<str> = .None }
+
+// Tag each source line and its terminator so no file can supply a merge delimiter.
+fn tagged(text: str) -> str {
+    let out = ""
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if i+1 < lines.len() { out.push("1${lines[i]}\n") }
+        else if lines[i] != "" { out.push("0${lines[i]}\n") }
+    }
+    out
+}
+
+fn parts(base: str, ours: str, theirs: str) -> Vec<Part> {
+    let merge = diff.merge_lines_3way(tagged(base),tagged(ours),tagged(theirs),.{ style: .Diff3, eol: "\n" })
+    let result: Vec<Part> = []
+    let section = ""
+    let part = Part {}
+    let common = ""
+    for line in (std.bytes.to_str(merge.bytes) ?? "").split("\n") {
+        if line == "" { continue }
+        if line.starts_with("<") {
+            if common != "" { result.push(Part { resolved: .Some(common) }); common = "" }
+            section = "ours"
+        } else if line.starts_with("|") { section = "base" }
+        else if line.starts_with("=") { section = "theirs" }
+        else if line.starts_with(">") {
+            result.push(move part)
+            part = Part {}
+            section = ""
+        } else {
+            let value = line[1..line.len()]
+            if line.starts_with("1") { value.push("\n") }
+            match section {
+                "ours" => part.ours.push(value),
+                "base" => part.base.push(value),
+                "theirs" => part.theirs.push(value),
+                _ => common.push(value),
+            }
+        }
+    }
+    if common != "" || result.len() == 0 { result.push(Part { resolved: .Some(common) }) }
+    result
 }

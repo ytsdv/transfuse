@@ -15,7 +15,7 @@ Cross-machine sync for AI coding agent skills and `AGENTS.md` instructions — w
 
 See [DESIGN.md](./DESIGN.md) for the full technical specification (sync hub, Docker Compose deployment, auth/pairing flows, SQLite schema, `AgentSpec` registry, skill interop, and phased build plan).
 
-## Phase 2A
+## Phase 2B
 
 The headless `transfuse` package uses Blood 0.0.23. The workspace pins the
 toolchain and the lockfile pins its first-party dependencies. The modules in
@@ -23,7 +23,25 @@ toolchain and the lockfile pins its first-party dependencies. The modules in
 HTTP, SSE and the hub database. The entry point is in `src/cli`.
 
 **Use test data only.** Blood marks its cryptography and TLS libraries as
-unaudited. The TUI and desktop app are later phases.
+unaudited. The native desktop app is planned for Phase 3.
+
+### Use the terminal app
+
+Run `transfuse` without arguments in an interactive terminal. If the daemon
+is offline, press `s` to start it or `r` to retry. Enter the hub URL and
+compare the code on a full machine. To use an invite or a bootstrap code,
+press `i` on the approval screen. With redirected input or output, the same
+command prints CLI usage.
+
+Press `1` through `4` to select Skills, AGENTS.md, Machines, or Conflicts.
+Press `?` for help. Use Left and Right for skill filters or to open the
+outbox and recent changes on the Conflicts tab. Orange identifies this
+machine. Use `b` and `e` to edit Base and Local in `$EDITOR`. The app sends
+changes to the daemon and keeps a rejected draft in memory.
+
+The shared client in `src/client` handles subscriptions and tracks changes.
+The terminal app in `src/term` uses Blood's terminal packages and has no GPU
+dependency. See [the terminal design](UI_DESIGN.md#5-terminal).
 
 ### Start a hub
 
@@ -137,7 +155,13 @@ While the daemon owns the database, the CLI sends it local requests. The
 daemon listens on `~/.config/transfuse/daemon.sock` with mode 0600 or a
 user-restricted Windows named pipe. Each JSON-RPC 2.0 message has a four-byte
 big-endian length and a 16 MiB limit. See [the local API](UI_DESIGN_ASTRA.md#7-local-json-rpc-contract).
-The daemon watches the skill and plugin directories. Use the ID from
+[Phase 2B](UI_DESIGN.md#63-rpc-additions) adds target sizes, preview line
+counts, skill summaries and machine switches. Conflict `parts` include clean
+text in `resolved` and a null value for each open decision. The outbox
+methods `outbox.retry` and `outbox.clear` accept a row's `op_id` as `id`.
+Clear removes only failed requests.
+
+The daemon watches instruction, skill and plugin directories. Use the ID from
 `discover` to adopt a skill or dismiss that version. A changed fingerprint
 makes the item visible again.
 
@@ -187,5 +211,6 @@ python3 tests/e2e.py /path/to/transfuse
 The last test uses a local executable, temporary homes and loopback listeners.
 It checks pairing, machine status, skill publication, offline edits, conflict
 resolution, long polling, SSE, revocation, upstream updates, lockfile changes,
-plugin commands, discovery, daemon IPC and service definitions. It does not
+plugin commands, discovery, daemon IPC, terminal sign-in, editor handoff
+and service definitions. It does not
 register an OS service.

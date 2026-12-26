@@ -454,6 +454,58 @@ class Rpc:
         self.sock.close()
 
 
+def terminal_session(root, home, approver=None):
+    import fcntl
+    import pty
+    import select
+    import re
+    import struct
+    import termios
+
+    assert cli(home).startswith("transfuse serve")
+    editor = root / "tui-editor"
+    editor.write_text('#!/bin/sh\ntest -t 0 || exit 2\nstty -a | grep -q -- "-icanon" && exit 3\nprintf "local from terminal" > "$1"\n')
+    editor.chmod(0o700)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    env = dict(environment(home), TERM="xterm-256color", EDITOR=str(editor))
+    app = subprocess.Popen([exe], env=env, stdin=slave, stdout=slave, stderr=slave)
+    try:
+        def wait_for(needle):
+            output = b""
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], .1)[0]:
+                    output += os.read(master, 65536)
+                    if needle in output:
+                        return output
+                assert app.poll() is None, output[-1500:]
+            raise AssertionError((needle, output[-1500:]))
+
+        if approver:
+            wait_for(b"Hub URL")
+            os.write(master, url.encode() + b"\r")
+            screen = wait_for(b"--role node")
+            code = re.search(rb"machines approve ([A-Z0-9]{4}-[A-Z0-9]{4})", screen)
+            assert code, screen
+            cli(approver, "machines", "approve", code[1].decode())
+        wait_for(b"Skills")
+        os.write(master, b"2")
+        wait_for(b"transfuse:managed")
+        os.write(master, b"e")
+        wait_for(b"Saved.")
+        os.write(master, b"q")
+        assert app.wait(timeout=5) == 0
+        assert termios.tcgetattr(slave)[3] & termios.ICANON
+        assert (home / ".config/transfuse/AGENTS.local.md").read_text() == "local from terminal"
+    finally:
+        if app.poll() is None:
+            app.kill()
+            app.wait()
+        os.close(slave)
+        os.close(master)
+
+
 def daemon_tests(root, a, b, full):
     sock = a / ".config/transfuse/daemon.sock"
     daemon = subprocess.Popen([exe, "daemon", "run"], env=environment(a))
@@ -480,6 +532,7 @@ def daemon_tests(root, a, b, full):
         doc = rpc.call("agents.read")
         preview = rpc.call("agents.preview", target="codex", base=doc["base"], local="private", generation=3)
         assert preview["generation"] == 3 and preview["bytes"] == len(preview["text"].encode())
+        assert preview["segments"] == dict(header_lines=1, base_lines=doc["base"].count("\n")+1, local_lines=1)
         assert preview["text"].startswith("<!-- transfuse:managed")
         save = dict(local_hash=doc["local_hash"], text="private", op_id="private-1")
         result = rpc.call("agents.saveLocal", **save)
@@ -489,9 +542,13 @@ def daemon_tests(root, a, b, full):
         assert "private" not in json.load(get("snapshot", full))["text"]
         compiled = a / ".codex/AGENTS.md"
         compiled.write_text(preview["text"] + "\ndrift")
+        rpc.wait(lambda v: any(t["id"] == "codex" and t["drift"] for t in v["targets"]))
         rpc.call("sync.run", op_id="rescan")
         state = rpc.call("view.subscribe", version=1)
         codex = next(x for x in state["targets"] if x["id"] == "codex")
+        assert codex["bytes"] == len(preview["text"].encode())
+        assert any(n["method"] == "view.changed" and n["params"]["replace"]["sync"]["running"] for n in rpc.notices)
+        assert not state["sync"]["running"]
         assert codex["drift"] and codex["backup"]
         diff = rpc.call("agents.diff", target="codex", disk_hash=codex["disk_hash"])
         assert "drift" in diff["additions"] and diff["hunks"]
@@ -532,6 +589,7 @@ def daemon_tests(root, a, b, full):
         cid = post("docs/agents-base/revs", full, dict(base_rev=base_rev, text="mine"), 409)["conflict_id"]
         rpc.wait(lambda v: any(x["id"] == cid for x in v["conflicts"]))
         details = rpc.call("conflicts.get", id=cid)
+        assert any(p["ours"] == "mine" and p["resolved"] is None for p in details["parts"])
         assert details["ours"] == "mine" and details["theirs"] == "theirs" and details["hunks"]
         rpc.call("conflicts.resolve", id=cid, choice="theirs", head_rev=base_rev, op_id="stale", expect=-32004)
         rpc.call("conflicts.resolve", id=cid, choice="ours", head_rev=base_rev + 1, op_id="resolve")
@@ -547,7 +605,12 @@ def daemon_tests(root, a, b, full):
         change = rpc.wait(lambda v: any(x["slug"] == "watched" for x in v["discoveries"]))
         d, = change["replace"]["discoveries"]
         rpc.call("skills.adopt", id=d["id"], fingerprint=d["fingerprint"], op_id="adopt")
-        assert rpc.call("skills.get", id="watched")["placements"]
+        detail = rpc.call("skills.get", id="watched")
+        assert detail["placements"]
+        assert len(detail["machines"]) >= 2
+        assert any(m["enabled"] and m["machine_id"] == view["session"]["machine_id"] for m in detail["machines"])
+        catalog = rpc.call("view.subscribe", version=1)["skills"]
+        assert next(x for x in catalog if x["slug"] == "watched")["description"] == "second"
         plug = a / "plugins.json"
         plug.write_text(json.dumps(json.loads(plug.read_text()) + [dict(id="discovered@market", enabled=True, version="1")]))
         (a / ".claude/plugins/installed_plugins.json").write_text("external")
@@ -580,6 +643,7 @@ def daemon_tests(root, a, b, full):
         index = rpc.call("conflicts.get", id=cid)
         assert index["paths"] == ["SKILL.md"]
         content = rpc.call("conflicts.file", id=cid, path="SKILL.md")
+        assert content["parts"] == [dict(base="first", ours="new git", theirs="second", resolved=None)]
         assert (content["base"], content["ours"], content["theirs"]) == ("first", "new git", "second")
         rpc.call("conflicts.abandon", id=cid, op_id="abandon")
         cid = post("skills/rpc-skill/revs", full, dict(base_rev=1, manifest=json.loads(other)), 409)["conflict_id"]
@@ -596,6 +660,7 @@ def daemon_tests(root, a, b, full):
         assert skill["rev"] == 3 and not snapshot["conflicts"]
         assert json.loads(skill["manifest"]) == [dict(path="SKILL.md", hash=digest), files[1]]
         assert get("blobs/" + digest, full).read() == edited.encode()
+        terminal_session(root, a)
         rpc.close()
     finally:
         daemon.terminate()
@@ -633,7 +698,9 @@ def login_daemon(root, a, full):
             assert daemon.poll() is None
             time.sleep(.05)
         rpc = Rpc(sock)
-        assert rpc.call("view.subscribe", version=1)["session"]["state"] == "signed_out"
+        signed_out = rpc.call("view.subscribe", version=1)
+        assert signed_out["session"]["state"] == "signed_out"
+        assert signed_out["sync"]["transport"] == "connecting"
         with ThreadingHTTPServer(("127.0.0.1", 0), SlowPairing) as slow:
             slow.polling = threading.Event()
             slow.release = threading.Event()
@@ -738,6 +805,14 @@ def exercise(root, code):
     upstream_tests(root, a, b, full)
     daemon_tests(root, a, b, full)
     login_daemon(root, a, full)
+    newcomer = root / "terminal"
+    daemon = subprocess.Popen([exe, "daemon", "run"], env=environment(newcomer))
+    try:
+        terminal_session(root, newcomer, a)
+        assert json.loads(cli(newcomer, "status", "--json"))["role"] == "node"
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=5)
     cli(b, "sync")
     seq = json.loads(cli(b, "status", "--json"))["last_seq"]
     src = root / "demo"

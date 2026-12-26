@@ -1,0 +1,186 @@
+namespace transfuse.term
+
+fn skin(base: tui.Theme) -> tui.Theme {
+    let dark = base.mode is .Dark
+    let ink = match base.depth {
+        .Truecolor => tui.InkPen { foreground: tui.Color.hex(if dark { 0xfb8a4c } else { 0xb03c05 }) },
+        .C256 => tui.InkPen { foreground: tui.Color.palette(if dark { 209 } else { 130 }) },
+        .C16 | .Mono => tui.InkPen { attributes: ui.tokens.ATTR_BOLD },
+    }
+    tui.Theme { accent: ink, border_focus: base.text.foreground, ..base.clone() }
+}
+
+fn fixed(n: u64) -> tui.Sizing { tui.Sizing.fixed(n.to_u16()) }
+
+fn cell(mut v: tui.View<u8>, text: str, width: u64 = 0, pen: tui.InkPen = tui.InkPen {}, middle: bool = false) {
+    let size = if width == 0 { tui.Sizing.Fill } else { fixed(width) }
+    let clean = terminal.sanitize(text).replace("\n"," ").replace("\r"," ")
+    let label = if width == 0 { clean } else { ui.tokens.fit(clean,width,if middle { .Middle } else { .Right }) }
+    v.text_untrusted(label,.{ width: size, height: fixed(1), foreground: pen.foreground, attributes: pen.attributes })
+}
+
+fn center(mut v: tui.View<u8>, text: str, bold: bool = false) {
+    v.text_untrusted(terminal.sanitize(text).replace("\n"," "),.{ width: .Fill, height: fixed(1), align: .Center, bold })
+}
+
+fn spacer(mut v: tui.View<u8>) { v.box(.{ height: .Fill }) { _ => } }
+
+fn bar(mut v: tui.View<u8>, s: App, selected: bool) {
+    cell(mut v,if !selected { " " } else if s.ascii { ">" } else { "▍" },1,v.theme().title)
+}
+
+fn ink(v: tui.View<u8>, status: transfuse.client.Status) -> tui.InkPen {
+    match status {
+        .Conflict | .Failed | .Revoked => v.theme().danger,
+        .Drifted => v.theme().warn, .Update => v.theme().link, _ => v.theme().quiet,
+    }
+}
+
+fn header(s: App, mut v: tui.View<u8>) {
+    let data = s.conn.view
+    let link = transfuse.client.Link.of(data.sync.transport,data.sync.error is .Some(_))
+    let state = if data.sync.transport == "connecting" { "connecting" }
+        else if link is .Broken { "offline, ${data.outbox.len()} queued" } else { link.word() }
+    let line = link.line(s.ascii)
+    let dot = if s.ascii { "o" } else { "●" }
+    let tail = "$dot here   "
+    let left = "hub ${line.strip_suffix(dot) ?? ""}"
+    let role = data.session.role
+    let used_width = 15+role.len()+left.str_width()+tail.str_width()+state.len()
+    let available = std.num.max(s.width,used_width+1)-used_width
+    let name = data.session.name ?? s.name.clone()
+    let n = std.num.min(available,name.str_width())
+    v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+        cell(mut v," transfuse",12,v.theme().title)
+        if n > 0 { cell(mut v,name,n,v.theme().accent) }
+        cell(mut v,"  $role",0,v.theme().quiet)
+        cell(mut v,left,left.str_width())
+        cell(mut v,tail,tail.str_width(),v.theme().accent)
+        cell(mut v,state,state.len()+1)
+    }
+    let waiting = 0u64
+    for a in data.approvals { if a.expires_at > s.now { waiting += 1 } }
+    let drift = 0u64
+    for a in data.targets { if a.drift { drift += 1 } }
+    let labels = ["[1] Skills ${data.skills.len()}","[2] AGENTS.md","[3] Machines","[4] Conflicts"]
+    if s.width >= 80 {
+        if waiting > 0 { labels[2].push(" $waiting waiting") }
+        if drift > 0 { labels[1].push(" $drift edited") }
+    }
+    if data.conflicts.len() > 0 { labels[3].push(" ${data.conflicts.len()}") }
+    let used = 1u64
+    for l in labels { used += l.len() }
+    let gap = if s.width > used+9 { 3u64 } else { 1u64 }
+    v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+        cell(mut v," ",1)
+        for i in 0..4 {
+            let pen = if i+1 == s.tab { v.theme().title } else { v.theme().quiet }
+            cell(mut v,labels[i],labels[i].len(),pen)
+            if i < 3 { cell(mut v," ",gap) }
+        }
+    }
+    v.divider()
+}
+
+fn keys(s: App) -> str {
+    if s.field != "" { return " Enter accept  Esc cancel" }
+    if s.modal != "" { return " Esc close" }
+    if s.code != "" { return " c copy command  i use an invite  Esc back  q quit" }
+    if s.conn.view.session.state != "ready" { return " Enter hub address  i use an invite  Esc back  q quit" }
+    match s.tab {
+        1 => " Space on/off  / filter  u update  a add  r sync  ? keys  q quit",
+        2 => " j/k agent  b edit base  e edit local  w wrap  r sync  ? keys  q quit",
+        3 => " j/k move  A approve  D deny  n new invite  X revoke  ? keys  q quit",
+        _ => if s.section == 1 { " t retry  x clear failed  Left/Right section  ? keys  q quit" }
+             else if s.section == 2 { " j/k move  Left/Right section  ? keys  q quit" }
+             else { " [ ] part  o use edit  t keep hub  e write  Enter save  x abandon  f files  ?" },
+    }
+}
+
+fn countdown(expires: i64, now: i64) -> str {
+    let left = std.num.max(0i64,expires-now)
+    let sec = left%60
+    let pad = if sec < 10 { "0" } else { "" }
+    "${left/60}:$pad$sec"
+}
+
+fn signin(s: App, mut v: tui.View<u8>) {
+    let revoked = s.conn.view.session.state == "revoked"
+    cell(mut v,if revoked { " transfuse    This machine was removed. Local skills still work." } else { " transfuse    not signed in" })
+    spacer(mut v)
+    if s.code != "" {
+        center(mut v,"Approve this machine on another one",true)
+        center(mut v,"")
+        center(mut v,if s.ascii { "+-----------------+" } else { "╭─────────────────╮" })
+        let edge = if s.ascii { "|" } else { "│" }
+        center(mut v,"$edge    ${s.code}    $edge",true)
+        center(mut v,if s.ascii { "+-----------------+" } else { "╰─────────────────╯" })
+        center(mut v,"")
+        center(mut v,"Open transfuse on a full machine, or run there")
+        center(mut v,"transfuse machines approve ${s.code} --role node",true)
+        center(mut v,"Waiting for ${s.hub}   ${countdown(s.expires,s.now)} left")
+    } else if s.field == "code" {
+        center(mut v,"Enter an invite or bootstrap code",true)
+        center(mut v,"${s.hub}")
+        center(mut v,"${s.input.text()}_")
+        center(mut v,"For the first machine, use BOOT-... from the hub log.")
+    } else {
+        center(mut v,"Sign in to transfuse",true)
+        center(mut v,"Hub URL")
+        center(mut v,if s.field == "hub" { "${s.input.text()}_" } else { s.hub.clone() })
+        center(mut v,"Use HTTPS or a loopback address.")
+        center(mut v,"Enter to pair. Esc then i to use an invite.")
+    }
+    spacer(mut v)
+}
+
+fn screen(s: App, mut v: tui.View<u8>) {
+    v.col(.{ width: .Fill, height: .Fill }) { v =>
+        if s.width < 60 || s.height < 16 {
+            center(mut v,if s.ascii { "Make the window larger (60x16)." } else { "Make the window larger (60×16)." })
+        } else {
+            if s.conn.wire.fd < 0 {
+                spacer(mut v)
+                center(mut v,"The sync service is not running.",true)
+                center(mut v,"s start it   r retry   q quit")
+                spacer(mut v)
+            } else if s.conn.view.session.state == "starting" {
+                spacer(mut v)
+                center(mut v,"Connecting to the sync service...")
+                spacer(mut v)
+            } else if s.conn.view.session.state != "ready" { signin(s,mut v) }
+            else {
+                header(s,mut v)
+                v.col(.{ width: .Fill, height: .Fill, clip: true }) { v =>
+                    match s.tab {
+                        1 => skills(s,mut v), 2 => agents(s,mut v),
+                        3 => machines(s,mut v), _ => conflicts(s,mut v),
+                    }
+                }
+            }
+            let message = if s.modal == "approve" { "Approve ${s.confirm_name} as  n node  f full  Esc cancel" }
+                else if s.field == "search" { "/ ${s.query}_" }
+                else if s.conn.view.sync.running { "Syncing..." } else { s.message.clone() }
+            v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+                cell(mut v," $message")
+                if s.tab == 1 && s.conn.view.session.state == "ready" && s.conn.wire.fd >= 0 && s.modal == "" {
+                    let cap = skill_capacity(s)
+                    if s.rows.len() > cap {
+                        let first = start(s.index,cap)
+                        let range = "${first+1} to ${first+cap} of ${s.rows.len()}"
+                        cell(mut v,range,range.len()+1,v.theme().quiet)
+                    }
+                }
+            }
+            cell(mut v,if s.conn.wire.fd < 0 { " s start daemon  r retry  q quit" } else { keys(s) },0,v.theme().quiet)
+            if s.modal != "" && s.modal != "approve" || s.field == "source" { overlay(s,mut v) }
+        }
+    }
+}
+
+fn draw(mut s: App, mut v: tui.View<u8>) {
+    s.width = v.width().to_u64()
+    s.height = v.height().to_u64()
+    let themed = skin(v.theme())
+    v.with_theme(themed) { v => screen(s,mut v) }
+}

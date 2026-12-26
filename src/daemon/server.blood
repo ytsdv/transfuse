@@ -123,6 +123,45 @@ needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     }
 }
 
+fn needs_view(peers: Vec<Peer>, dirty: bool) -> bool {
+    if !dirty { return false }
+    for p in peers { if p.fd >= 0 && p.subscribed { return true } }
+    false
+}
+
+fn publish_view(d: Daemon, mut peers: Vec<Peer>, dirty: bool)
+needs { Transport, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env }
+fails { sql.Error, std.sys.IoError, Problem } {
+    if !needs_view(peers,dirty) { return }
+    let view = view_state(d)?
+    let hash = sha(view)
+    for p in mut peers {
+        if p.fd < 0 || !p.subscribed || p.last == hash { continue }
+        p.cursor += 1
+        p.last = hash.clone()
+        if (try notify_peer(mut p,"view.changed","{\"cursor\":${p.cursor},\"replace\":$view}")) is .Err(_) || (try drain_output(mut p)) is .Err(_) {
+            Transport.close(p.fd)
+            p.fd = -1
+        }
+    }
+}
+
+fn writes_state(method: str) -> bool {
+    match method {
+        "agents.saveLocal" | "agents.recover" | "outbox.clear" | "skills.dismiss" | "login.redeem" | "cli.run" => true,
+        _ => sync_request(method),
+    }
+}
+
+fn sync_request(method: str) -> bool {
+    match method {
+        "sync.run" | "outbox.retry" | "skills.setEnabled" | "skills.add" | "skills.publish" |
+        "skills.adopt" | "skills.update" | "agents.saveBase" | "machines.decide" | "machines.revoke" |
+        "conflicts.resolve" | "conflicts.abandon" => true,
+        _ => false,
+    }
+}
+
 fn serve_clients(mut d: Daemon, mut peers: Vec<Peer>, mut listener: i64, mut watcher: watch.Watch,
     signals: std.sys.SignalWatcher, changes: std.sync.Channel<str>, polls: std.sync.Channel<LoginPoll>, results: std.sync.Channel<LoginResult>)
 needs { sql.Db, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
@@ -130,30 +169,48 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let root = d.client.root.clone()
     let machine = d.client.session.auth.machine_id.clone()
     let next_sync = 0i64
+    let transport = "interval"
     let next_scan = 0i64
-    let plugin_dir = "${claude_home(d.client.home)}/plugins"
+    let claude = claude_home(d.client.home)
+    let plugin_dir = "$claude/plugins"
+    let skills_dir = "$claude/skills"
+    let canonical = "${d.client.home}/.agents"
     let plugin_file: Option<std.sys.Stat> = .None
     let scan_plugins = true
-    let tick = 0i64
-    let dirty = true
+    let dirty = false
+    let docs: Vec<str> = ["$root/AGENTS.local.md"]
+    for a in d.client.agents {
+        docs.push(a.instruction_path.clone())
+        for shadow in a.shadow_paths { docs.push(shadow.clone()) }
+    }
     while d.client.session.auth.machine_id == machine {
         if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
         let events: Vec<watch.Event> = []
         let overflow: Vec<watch.Overflow> = []
         if watcher.next_batch(mut events,25)? > 0 {
-            next_scan = 0
+            let changed = false
             for event in events {
-                if event.path == plugin_dir || event.path.starts_with("$plugin_dir/") { scan_plugins = true }
+                for path in docs { if event.path.ends_with(path) { changed = true } }
+                if event.path.contains(plugin_dir) { next_scan = 0; scan_plugins = true }
+                if event.path.contains(canonical) || event.path.contains(skills_dir) { next_scan = 0 }
+            }
+            if changed && machine != "" && !d.revoked {
+                try { apply_docs(d.client)? } catch { _ => std.sys.Stdio.eprintln("Cannot check instructions") }
+                dirty = true
             }
         }
-        if watcher.take_overflow(mut overflow) > 0 { next_scan = 0; scan_plugins = true }
+        if watcher.take_overflow(mut overflow) > 0 { next_scan = 0; scan_plugins = true; dirty = true }
         let time = now()
         while changes.try_recv() is .Ok(mode) {
             if mode == "revoked" { d.revoked = true }
-            d.transport = mode
+            dirty = true
+            transport = mode
+            if d.last_ok is .Some(_) { d.transport = transport.clone() }
             next_sync = 0
         }
-        if time >= next_sync {
+        if time >= next_sync && machine != "" && !d.revoked {
+            d.running = true
+            publish_view(d,mut peers,true)?
             try { refresh(mut d)? } catch {
                 Problem { status, message } => {
                     d.error = .Some(message)
@@ -161,10 +218,13 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                 },
                 _ => { std.sys.Stdio.eprintln("Cannot apply snapshot"); d.error = .Some("Cannot apply snapshot") },
             }
+            d.running = false
+            d.transport = transport.clone()
             next_sync = time + if d.error is .Some(_) { 10 } else { 60 }
             dirty = true
         }
         if time >= next_scan {
+            let before = if needs_view(peers,true) { std.json.encode(discoveries()?) } else { "" }
             let installed: Option<std.sys.Stat> = try std.sys.Fs.lstat("$plugin_dir/installed_plugins.json")
             try {
                 find_discoveries(d.client,scan_plugins || installed != plugin_file)?
@@ -175,7 +235,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                 _ => std.sys.Stdio.eprintln("Cannot scan skills"),
             }
             next_scan = time+30
-            dirty = true
+            if before != "" && before != std.json.encode(discoveries()?) { dirty = true }
         }
         if peers.len() < 64 {
             let fd = Transport.accept(listener)
@@ -188,21 +248,44 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             }
         }
         let result: Option<LoginResult> = match results.try_recv() { .Ok(done) => .Some(done), _ => .None }
-        for p in mut peers {
+        for i in 0..peers.len() {
+            if peers[i].fd < 0 { continue }
             try {
-                pump(mut p)?
-                while next_frame(mut p.rx)? is .Some(text) {
-                    process_rpc(mut d,mut p,text)?
-                    dirty = true
+                pump(mut peers[i])?
+                while next_frame(mut peers[i].rx)? is .Some(text) {
+                    let request = decode<std.json.Value>(text) ?? .Null
+                    let method = field(request,"method")
+                    let cli = if method == "cli.run" {
+                        let args = (request.get("params") ?? .Null).get("args") ?? .Null
+                        (args.at(0) ?? .Null).as_str() ?? ""
+                    } else { "" }
+                    let pass = sync_request(method) || match cli {
+                        "sync" | "enable" | "disable" | "publish" | "import" | "update" | "check" | "add" | "adopt" | "resolve" => true,
+                        _ => false,
+                    }
+                    if pass && machine != "" && !d.revoked {
+                        d.running = true
+                        dirty = true
+                        publish_view(d,mut peers,true)?
+                        if peers[i].fd < 0 { d.running = false; break }
+                    }
+                    process_rpc(mut d,mut peers[i],text)?
+                    d.running = false
+                    if writes_state(method) && cli != "status" && cli != "list" {
+                        dirty = true
+                        let retry = sql"SELECT min(next_retry) FROM outbox".scalar_opt<i64>()? ?? 0
+                        if retry > 0 { next_sync = std.num.min(next_sync,retry) }
+                    }
                     if d.client.session.auth.machine_id != machine { break }
                 }
-                if p.pending.len() > 0 { finish_operations(mut p)? }
-                poll_login(mut d,mut p,polls,result)?
+                if peers[i].fd < 0 { continue }
+                poll_login(mut d,mut peers[i],polls,result)?
             } catch {
                 Problem { message, .. } => {
                     if message != "Disconnected" { std.sys.Stdio.eprintln(message) }
-                    Transport.close(p.fd)
-                    p.fd = -1
+                    d.running = false
+                    Transport.close(peers[i].fd)
+                    peers[i].fd = -1
                 },
                 _ => ?,
             }
@@ -218,22 +301,18 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             }
             return
         }
-        if dirty || tick != time {
-            let view = view_state(d)?
-            let hash = sha(view)
+        if dirty {
             for p in mut peers {
-                if !p.subscribed || p.last == hash { continue }
-                p.cursor += 1
-                p.last = hash.clone()
-                if (try notify_peer(mut p,"view.changed","{\"cursor\":${p.cursor},\"replace\":$view}")) is .Err(_) {
-                    Transport.close(p.fd)
-                    p.fd = -1
+                if p.pending.len() == 0 { continue }
+                try { finish_operations(mut p)? } catch {
+                    Problem { .. } => { Transport.close(p.fd); p.fd = -1 },
+                    _ => ?,
                 }
             }
-            peers.retain { p => p.fd >= 0 }
-            dirty = false
         }
-        tick = time
+        publish_view(d,mut peers,dirty)?
+        dirty = false
+        peers.retain { p => p.fd >= 0 }
     }
 }
 
@@ -260,9 +339,15 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     local_schema()?
     if c.session.auth.token != "" { use_account(c)? }
     let d = Daemon { client: c }
-    let watcher = watch.Watch.open(watch.Config { ignore: [".skill-lock.json.lock",".git"], coalesce_ms: 100, gitignore: false })?
+    let watcher = watch.Watch.open(watch.Config { ignore: [".skill-lock.json.lock",".git","client.db*","blobs","backups"], coalesce_ms: 100, gitignore: false })?
     defer watcher.close()
     watch_roots(home,mut watcher)?
+    let _ = watcher.attach(root)
+    let parents: Vec<str> = []
+    for a in d.client.agents {
+        let dir = std.path.parent(a.instruction_path) ?? ""
+        if dir != "" && !parents.contains(dir) { let _ = watcher.attach(dir); parents.push(dir.clone()) }
+    }
     while true {
         let channel = std.sync.Channel.new<str>(16)
         defer channel.release()

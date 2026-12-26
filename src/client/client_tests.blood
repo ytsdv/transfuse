@@ -1,0 +1,32 @@
+namespace transfuse.client
+
+test "state priority, quiet healthy rows and transport marks" {
+    assert priority(.{ pending: true, update: true }) is .Pending
+    assert priority(.{ drift: true, pending: true }) is .Drifted
+    assert priority(.{ failed: true, drift: true }) is .Failed
+    assert priority(.{ revoked: true, update: true }) is .Revoked
+    assert priority(.{ conflict: true, failed: true }) is .Conflict
+    assert priority(.{}).word() == "" && priority(.{}).mark(false) == ""
+    assert Link.of("sse",false).line(false) == "●━━━━━━●"
+    assert Link.of("long_poll",false).line(true) == "o- - - o"
+    assert Link.of("sse",true).line(true) == "o--  --o"
+}
+
+test "subscription replaces state, reports pairing and resubscribes on reset" {
+    let c = Connection { prefix: "test" }
+    c.subscribe()?
+    let request = transfuse.next_frame(mut c.wire.tx)? ?? ""
+    assert request.contains("view.subscribe")
+    let state = initial()
+    state.session.state = "signed_out"
+    let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":${std.json.encode(state)}}")?
+    assert c.view.session.state == "signed_out"
+    state.session.state = "ready"
+    let _ = c.receive("{\"jsonrpc\":\"2.0\",\"method\":\"view.changed\",\"params\":{\"replace\":${std.json.encode(state)}}}")?
+    assert c.view.session.state == "ready"
+    let progress = c.receive(r#"{"jsonrpc":"2.0","method":"login.progress","params":{"state":"ready"}}"#)?
+    assert transfuse.field(progress.data,"state") == "ready"
+    let _ = c.receive(r#"{"jsonrpc":"2.0","method":"view.reset","params":{}}"#)?
+    assert c.view.session.state == "starting"
+    assert (transfuse.next_frame(mut c.wire.tx)? ?? "").contains("view.subscribe")
+}

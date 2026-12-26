@@ -1,0 +1,92 @@
+namespace transfuse.term
+
+fn start_daemon() needs { std.os.Libc, std.sys.Process }
+fails { std.os.Errno, std.sys.IoError, transfuse.Problem } {
+    let cmd = std.sys.argv_command([std.os.self_path()?,"daemon","run"])
+    let child = std.sys.spawn_io(cmd,.{ stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, detached: true, reset_sigpipe: true })?
+    let result = std.sys.IoChild.detach(move child)
+    match move result {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child: handle, .. }) => { std.sys.IoChild.abort(move handle); fail transfuse.bad("Cannot start daemon") },
+    }
+}
+
+fn tick(mut s: App) needs { transfuse.Transport, std.sys.Clock, std.sys.Stdio } {
+    if s.copy != "" {
+        s.message = if (try std.sys.Stdio.write_out(terminal.clip_seq(s.copy))) is .Ok(_) { "Sent to terminal clipboard." } else { "Cannot copy." }
+        s.copy = ""
+    }
+    s.now = transfuse.now()
+    if s.conn.wire.fd < 0 {
+        if s.now > s.reconnect { return }
+        if (try s.conn.connect(s.root)) is .Err(_) { return }
+        s.message = ""
+        s.reconnect = 0
+    }
+    try {
+        for event in s.conn.poll()? { on_reply(mut s,event) }
+    } catch {
+        transfuse.Problem { message, .. } => {
+            s.conn.close()
+            s.message = message
+            s.field = ""
+            s.modal = ""
+            s.attempt = ""
+            s.code = ""
+        },
+    }
+}
+
+fn editor_text(s: App) -> str {
+    if s.handoff == "part" {
+        let p = s.resolver.files[s.resolver.file].parts[s.resolver.part]
+        return p.resolved.clone() ?? p.ours.clone()
+    }
+    if s.draft is .Some(d) { return d.text.clone() }
+    value(s.docs,s.handoff)
+}
+
+fn submit(mut s: App, text: str) {
+    if s.handoff == "part" { choose(mut s.resolver,"edit",text); return }
+    let initial = value(s.docs,s.handoff)
+    if initial == text { s.draft = .None; return }
+    let local = s.handoff == "local"
+    let hash = value(s.docs,"local_hash")
+    let rev = num(s.docs,"base_rev")
+    s.draft = .Some(Draft { pane: s.handoff.clone(), text: text.clone() })
+    action(mut s,if local { "agents.saveLocal" } else { "agents.saveBase" },
+        "{\"local_hash\":${quoted(hash)},\"base_rev\":$rev,\"text\":${quoted(text)}}")
+}
+
+pub fn run(root: str) needs { std.sys.Stdio, transfuse.Transport, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup }
+fails { transfuse.Problem, std.os.Errno } {
+    let s = App { root: root.clone(), name: std.sys.Env.var("HOSTNAME") ?? "machine",
+        conn: transfuse.client.Connection { prefix: transfuse.secret()? }, reconnect: transfuse.now()+2 }
+    defer s.conn.close()
+    let inbox = std.sync.Channel.new<u8>(8)
+    defer inbox.release()
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let config = tui.RunConfig { title: "transfuse", tick_ms: 100, mouse: false }
+    loop {
+        let caps = terminal.caps_from_env()
+        s.ascii = caps.glyphs is .Ascii
+        let rt = tui.Runtime.new<u8>(80,24,.Dark,caps,config)
+        let status = tui.run(mut rt,mut s,config,wake,inbox,
+            { mut app, mut v => tick(mut app); draw(mut app,mut v) },
+            { mut _app, move _msg => .Redraw },
+            { mut app, ev, bytes => on_key(mut app,ev,bytes) })
+        if status != 0 { fail transfuse.bad("Terminal error") }
+        if s.handoff == "" || s.handoff == "quit" { return }
+        if s.handoff == "start" {
+            let started: Option<()> = try start_daemon()
+            if started is .Some(_) { s.reconnect = transfuse.now()+3 }
+            else { s.message = "Cannot start daemon." }
+        } else {
+            let edited: Option<str> = try transfuse.edit(root,editor_text(s))
+            if edited is .Some(text) { submit(mut s,text) }
+            else { s.message = "Editor failed. Check EDITOR." }
+        }
+        s.handoff = ""
+    }
+}

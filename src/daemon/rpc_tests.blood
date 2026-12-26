@@ -1,0 +1,62 @@
+namespace transfuse
+
+test "view refresh needs both a subscriber and a change" {
+    let peers: Vec<Peer> = []
+    assert !needs_view(peers,true)
+    peers.push(peer(9))
+    assert !needs_view(peers,true)
+    peers[0].subscribed = true
+    assert !needs_view(peers,false)
+    assert !writes_state("skills.get") && !writes_state("agents.preview")
+    assert needs_view(peers,writes_state("skills.setEnabled"))
+}
+
+test "conflict parts keep literal delimiters, line endings and clean edits" {
+    let common = "<<<<<<< ours\n=======\n>>>>>>> theirs\n"
+    let result = parts("${common}a\r\nmiddle\nb","${common}x\r\nmiddle\ny","${common}z\r\nmiddle\nw")
+    assert result.len() == 4
+    assert result[0].resolved == .Some(common)
+    assert result[1].ours == "x\r\n" && result[1].base == "a\r\n"
+    assert result[2].resolved == .Some("middle\n")
+    assert result[3].theirs == "w" && result[3].resolved is .None
+}
+
+test "instruction ranges include the separator and the MDC header" {
+    let row = segments(registry("/home","","")[3],"a\n","é\nb\n")
+    assert row.header_lines == 4 && row.base_lines == 2 && row.local_lines == 2
+}
+
+test "skill summaries use metadata then prose" {
+    assert description("---\nname: dev\ndescription: 'Find bugs'\n---\n# Dev\nTest") == .Some("Find bugs")
+    assert description("# Title\n\nBody") == .Some("Body")
+    assert description("---\ndescription: >\n  Work here\n---") == .Some("Work here")
+}
+
+test "outbox reports retries and clears only failed changes" {
+    provide { std.sys.Host, sql.sqlite.Memory, Offline, http.tls.Live, http.DnsLookup } {
+        let home = std.test.TempDir.new()?
+        defer home.close_quiet()
+        local_schema()?
+        let auth = Credentials { machine_id: "one", role: "full", token: "secret" }
+        let c = Client { root: home.path(), home: home.path(), session: Session { url: "loop", auth }, agents: [] }
+        let d = Daemon { client: c.clone() }
+        queue_base(0,"pending","first")?
+        let sent: Option<()> = try flush(c)
+        assert sent is .None
+        let v = decode<ViewState>(view_state(d)?)?
+        assert v.sync.transport == "connecting" && !v.sync.running
+        assert v.outbox[0].attempts == .Some(1) && (v.outbox[0].next_retry ?? 0) > now()
+        let j = decode<std.json.Value>(r#"{"id":"first"}"#)?
+        let cleared: Option<str> = try operation(c,"outbox.clear",j,"clear")
+        assert cleared is .None
+        let _ = sql"UPDATE outbox SET error='forbidden',next_retry=NULL".exec()?
+        let retry: Option<str> = try operation(c,"outbox.retry",j,"retry")
+        assert retry is .None
+        let row = sql"SELECT * FROM outbox".query_one<Pending>()?
+        assert row.attempts == 2 && row.error == "" && row.next_retry is .Some(_)
+        let _ = sql"UPDATE outbox SET error='forbidden',next_retry=NULL".exec()?
+        queue("POST","/other","{}")?
+        let _ = operation(c,"outbox.clear",j,"clear")?
+        assert sql"SELECT path FROM outbox".scalar<str>()? == "/other"
+    }
+}

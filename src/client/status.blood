@@ -1,0 +1,75 @@
+namespace transfuse.client
+
+@derive(Copy, Eq, Show)
+pub enum Status { InSync, Pending, Update, Drifted, Conflict, Failed, Offline, Revoked }
+
+pub fn Status.mark(s: Status, ascii: bool) -> str {
+    match s {
+        .InSync => "",
+        .Pending => if ascii { "~" } else { "…" },
+        .Update => if ascii { "^" } else { "↑" },
+        .Drifted => if ascii { "!" } else { "≠" },
+        .Conflict => if ascii { "#" } else { "◆" },
+        .Failed | .Revoked => if ascii { "x" } else { "×" },
+        .Offline => if ascii { "-" } else { "○" },
+    }
+}
+
+pub fn Status.word(s: Status) -> str {
+    match s {
+        .InSync => "", .Pending => "Applying", .Update => "Update", .Drifted => "Edited outside",
+        .Conflict => "Conflict", .Failed => "Failed", .Offline => "Offline", .Revoked => "Revoked",
+    }
+}
+
+@derive(Copy)
+pub struct Flags {
+    conflict: bool = false, failed: bool = false, revoked: bool = false,
+    drift: bool = false, pending: bool = false, update: bool = false
+}
+
+pub fn priority(flags: Flags) -> Status {
+    let Flags { conflict, failed, revoked, drift, pending, update } = flags
+    if conflict { return .Conflict }
+    if revoked { return .Revoked }
+    if failed { return .Failed }
+    if drift { return .Drifted }
+    if pending { return .Pending }
+    if update { .Update } else { .InSync }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Link { Live, Polling, Broken }
+
+pub fn Link.of(transport: str, error: bool) -> Link {
+    if error || transport == "revoked" { return .Broken }
+    if transport == "sse" { .Live } else { .Polling }
+}
+
+pub fn Link.word(link: Link) -> str {
+    match link { .Live => "live", .Polling => "polling", .Broken => "offline" }
+}
+
+pub fn Link.line(link: Link, ascii: bool) -> str {
+    match link {
+        .Live => if ascii { "o------o" } else { "●━━━━━━●" },
+        .Polling => if ascii { "o- - - o" } else { "●╍ ╍ ╍ ●" },
+        .Broken => if ascii { "o--  --o" } else { "●━━  ━━●" },
+    }
+}
+
+@derive(Copy)
+struct Match { index: u64, score: i64 }
+
+pub fn search(query: str, labels: Vec<str>) -> Vec<u64> {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let matches: Vec<Match> = []
+    let indices: Vec<u64> = []
+    for i in 0..labels.len() {
+        if query == "" { indices.push(i); continue }
+        if matcher.score_only(query,labels[i]) is .Some(score) { matches.push(Match { index: i, score }) }
+    }
+    matches.sort_by { a, b => if a.score == b.score { a.index.cmp(b.index) } else { b.score.cmp(a.score) } }
+    for item in matches { indices.push(item.index) }
+    indices
+}

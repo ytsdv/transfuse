@@ -1,0 +1,209 @@
+namespace transfuse.term
+
+struct Draft { pane: str, text: str }
+struct File {
+    path: str = "", parts: Vec<transfuse.Part> = [], picks: Vec<str> = [],
+    hashes: Vec<str> = [], binary: bool = false, loaded: bool = false
+}
+struct Resolver { id: str = "", head: i64 = 0, files: Vec<File> = [], file: u64 = 0, part: u64 = 0 }
+
+struct App {
+    conn: transfuse.client.Connection, root: str = "", name: str = "", now: i64 = 0,
+    ascii: bool = false, width: u64 = 80, height: u64 = 24, reconnect: i64 = 0,
+    tab: u64 = 1, index: u64 = 0, rows: Vec<u64> = [], query: str = "", chip: u64 = 0,
+    modal: str = "", option: u64 = 0, field: str = "", input: tui.TextInputState = tui.TextInputState.single_line(),
+    message: str = "", confirm_id: str = "", confirm_name: str = "",
+    details: std.json.Value = .Null, inspection: std.json.Value = .Null, source: str = "",
+    docs: std.json.Value = .Null, preview: std.json.Value = .Null, generation: i64 = 0,
+    difference: str = "", scroll: u64 = 0, wrap: bool = false,
+    handoff: str = "", draft: Option<Draft> = .None, resolver: Resolver = Resolver {},
+    hub: str = "", attempt: str = "", code: str = "", expires: i64 = 0, invite: str = "",
+    ttl: i64 = 600, section: u64 = 0, copy: str = "", offset: u64 = 0
+}
+
+fn value(j: std.json.Value, field: str) -> str { transfuse.field(j,field) }
+fn num(j: std.json.Value, field: str) -> i64 { transfuse.number(j,field,0) }
+fn quoted(text: str) -> str { std.json.encode(text) }
+fn id_arg(id: str) -> str { "{\"id\":${quoted(id)}}" }
+
+fn send(mut s: App, method: str, params: str = "{}", change: bool = false) {
+    try { s.conn.send(method,params,change)? } catch {
+        transfuse.Problem { message, .. } => s.message = message,
+    }
+}
+
+fn action(mut s: App, method: str, params: str = "{}") {
+    s.message = "Working..."
+    send(mut s,method,params,true)
+}
+
+fn matches_chip(row: transfuse.SkillRow, on: bool, chip: u64) -> bool {
+    match chip {
+        1 => on, 2 => !on, 3 => row.update is .Some(_),
+        4 => row.kind == "custom", 5 => row.kind == "claude_plugin", _ => true,
+    }
+}
+
+fn select_rows(mut s: App) {
+    let v = s.conn.view
+    let labels: Vec<str> = []
+    let ids: Vec<u64> = []
+    match s.tab {
+        1 => {
+            for i in 0..v.skills.len() {
+                let r = v.skills[i]
+                if matches_chip(r,s.conn.enabled(r),s.chip) {
+                    ids.push(i)
+                    labels.push("${r.slug} ${r.title} ${r.description ?? ""} ${r.source ?? ""}")
+                }
+            }
+        },
+        2 => { for r in v.targets { labels.push("${r.name} ${r.path}") } },
+        3 => { for r in v.machines { labels.push("${r.name} ${r.os} ${r.role}") } },
+        _ => {
+            if s.section == 0 { for r in v.conflicts { labels.push("${r.entity_id} ${r.author}") } }
+            if s.section == 1 { for r in v.outbox { labels.push("${r.subject} ${r.action}") } }
+            if s.section == 2 { for r in v.changes { labels.push("${r.entity_id} ${r.op}") } }
+        },
+    }
+    s.rows = transfuse.client.search(s.query,labels)
+    if s.tab == 1 { for i in mut s.rows { i = ids[i] } }
+    s.index = clamp(s.index,s.rows.len())
+}
+
+fn clamp(index: u64, length: u64) -> u64 { if length == 0 { 0 } else { std.num.min(index,length-1) } }
+
+fn preview(mut s: App) {
+    s.generation += 1
+    if s.rows.len() == 0 || s.docs.is_null() { return }
+    let target = s.conn.view.targets[s.rows[s.index]]
+    let id = target.id
+    if !target.drift || id != value(s.preview,"target") { s.difference = "" }
+    send(mut s,"agents.preview","{\"generation\":${s.generation},\"target\":${quoted(id)},\"base\":${quoted(value(s.docs,"base"))},\"local\":${quoted(value(s.docs,"local"))}}")
+}
+
+fn load_selection(mut s: App) {
+    if s.rows.len() == 0 { return }
+    let i = s.rows[s.index]
+    match s.tab {
+        1 => send(mut s,"skills.get",id_arg(s.conn.view.skills[i].id)),
+        2 => preview(mut s),
+        4 => {
+            if s.section != 0 { return }
+            let id = s.conn.view.conflicts[i].id
+            if s.resolver.id != id {
+                s.resolver = Resolver { id: id.clone() }
+                send(mut s,"conflicts.get",id_arg(id))
+            }
+        },
+        _ => {},
+    }
+}
+
+fn refresh(mut s: App) {
+    select_rows(mut s)
+    if s.tab == 2 { send(mut s,"agents.read") } else { load_selection(mut s) }
+}
+
+fn focus(mut s: App, field: str, initial: str = "") {
+    s.field = field.clone()
+    s.input = tui.TextInputState.single_line().with_text(initial.clone())
+    s.message = ""
+}
+
+fn show(mut s: App, modal: str) {
+    s.modal = modal.clone()
+    s.option = 0
+    s.message = ""
+}
+
+fn on_reply(mut s: App, event: transfuse.client.Event) {
+    let j = event.data
+    if event.error != "" {
+        s.message = event.error.clone()
+        if event.method == "view.subscribe" { s.message = "Check that the app and daemon use the same version." }
+        if event.method.starts_with("agents.save") { s.message = "Draft kept. Reopen with b or e.  ${event.error}" }
+        if event.method == "conflicts.resolve" && event.code == -32004 {
+            s.message = "Hub changed. Check the new parts."
+            send(mut s,"conflicts.get",id_arg(event.entity))
+        }
+        if event.method == "login.start" { focus(mut s,"hub",s.hub.clone()); s.message = event.error.clone() }
+        if event.method == "login.redeem" { focus(mut s,"code"); s.message = event.error.clone() }
+        return
+    }
+    match event.method {
+        "view.reset" => {
+            s.tab = 1
+            s.field = ""
+            s.modal = ""
+            s.attempt = ""
+            s.code = ""
+            s.draft = .None
+            s.source = ""
+            s.invite = ""
+            s.query = ""
+            s.chip = 0
+            s.index = 0
+            s.input.clear()
+            s.resolver = Resolver {}
+            s.docs = .Null
+            s.preview = .Null
+            s.details = .Null
+            s.rows.clear()
+        },
+        "view.subscribe" | "view.changed" => {
+            let state = s.conn.view.session.state
+            if state == "ready" {
+                if s.field == "hub" || s.field == "code" { s.field = "" }
+                if !s.conn.view.sync.running { refresh(mut s) } else { select_rows(mut s) }
+            } else if s.attempt == "" && s.field == "" {
+                s.hub = s.conn.view.session.hub.clone()
+                focus(mut s,"hub",s.hub.clone())
+            }
+        },
+        "login.start" => {
+            s.attempt = value(j,"attempt_id")
+            s.code = value(j,"code")
+            s.expires = num(j,"expires_at")
+            s.message = ""
+        },
+        "login.progress" => {
+            if value(j,"attempt_id") != s.attempt { return }
+            s.attempt = ""
+            s.code = ""
+            let state = value(j,"state")
+            if state == "ready" { s.message = "Connected." }
+            else { focus(mut s,"hub",s.hub.clone()); s.message = "Request $state. Try again." }
+        },
+        "skills.get" => s.details = j.clone(),
+        "skills.inspect" => {
+            if s.field != "source" || s.input.text().trim() != s.source { return }
+            s.inspection = j.clone()
+            s.field = ""
+            show(mut s,"candidates")
+        },
+        "machines.invite" => { s.invite = value(j,"code"); show(mut s,"invite code") },
+        "agents.read" => { s.docs = j.clone(); if s.tab == 2 { preview(mut s) } },
+        "agents.preview" => {
+            if num(j,"generation") != s.generation { return }
+            let ranges = j.get("segments") ?? .Null
+            let seam = num(ranges,"header_lines")+num(ranges,"base_lines")
+            if value(s.preview,"target") != value(j,"target") || value(s.preview,"text") != value(j,"text") { s.scroll = std.num.max(0i64,seam-7).to_u64() }
+            s.preview = j.clone()
+        },
+        "agents.diff" => {
+            if event.entity != value(s.preview,"target") { return }
+            s.difference = diff.format_unified(value(j,"before"),value(j,"after"),"managed","on disk",3).to_str() ?? ""
+            s.scroll = 0
+        },
+        "conflicts.get" | "conflicts.file" => { if s.resolver.id == event.entity { receive_parts(mut s,event) } },
+        "agents.saveLocal" | "agents.saveBase" => { s.draft = .None; s.message = "Saved."; send(mut s,"agents.read") },
+        "skills.setEnabled" => {
+            s.message = "Changed ${event.entity} on this machine."
+            if value(j,"status") == "queued" { s.message.push(" The hub gets it when you are online.") }
+        },
+        "operation.finished" => s.message = "Applied ${event.entity}.",
+        "login.cancel" | "" => {},
+        _ => s.message = if value(j,"status") == "queued" { "Queued for sync." } else { "Done." },
+    }
+}

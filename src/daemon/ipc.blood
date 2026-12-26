@@ -41,12 +41,16 @@ fn next_frame(mut rx: std.bytes.Bytes) -> Option<str> fails { Problem } {
     .Some(text)
 }
 
-fn pump(mut p: Peer) needs { Transport } fails { Problem } {
+fn drain_output(mut p: Peer) needs { Transport } fails { Problem } {
     if p.tx.len() > 0 {
         let n = Transport.write(p.fd,p.tx.view_of())
         if n < 0 { fail bad("Disconnected") }
         p.tx.consume(n.to_u64())
     }
+}
+
+fn pump(mut p: Peer) needs { Transport } fails { Problem } {
+    drain_output(mut p)?
     let start = p.rx.len()
     p.rx.resize(start+65536,0)
     let count = Transport.read(p.fd,mut p.rx.slice_mut(start,start+65536))
