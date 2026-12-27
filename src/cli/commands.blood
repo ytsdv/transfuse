@@ -48,7 +48,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                 }
                 fail bad("Unknown agent")
             }
-            let text = if args.contains("--base") { base } else if args.contains("--local") { local } else { "$base\n$local" }
+            let text = if args.contains("--base") { base } else if args.contains("--local") { local } else { join_instructions(base, local) }
             std.sys.Stdio.write_out(text)?
         },
         "drift" => {
@@ -84,15 +84,13 @@ fn machines(c: Client, args: Vec<str>)
 needs { SyncBackend, std.sys.Stdio }
 fails { std.sys.IoError, Problem } {
     let id = arg(args, 2)
-    let role = flag(args, "--role", "node")
-    role_check(role)?
     let result = match arg(args, 1) {
         "list" => api(c, "GET", "/machines")?,
         "invite" => {
             let seconds = ttl_seconds(flag(args, "--ttl", "10m"))?
-            api(c, "POST", "/invites", "{\"role\":\"$role\",\"ttl\":$seconds}")?
+            api(c, "POST", "/invites", "{\"ttl\":$seconds}")?
         },
-        "approve" | "deny" => api(c, "POST", "/pair/$id/${args[1]}", "{\"role\":\"$role\"}")?,
+        "approve" | "deny" => api(c, "POST", "/pair/$id/${args[1]}", "{}")?,
         "revoke" => {
             let active = decode<Vec<MachineInfo>>(api(c, "GET", "/machines")?.text())?
             let target = ""
@@ -109,6 +107,18 @@ fails { std.sys.IoError, Problem } {
         _ => fail bad("Use machines list, invite, approve, deny or revoke"),
     }
     print_line(result.text())?
+}
+
+fn resolve_machines(c: Client, spec: str) -> Vec<MachineInfo>
+needs { SyncBackend } fails { Problem } {
+    let active = decode<Vec<MachineInfo>>(api(c, "GET", "/machines")?.text())?
+    if spec == "all" { return active }
+    for m in active { if m.machine_id == spec { return [m.clone()] } }
+    let matches: Vec<MachineInfo> = []
+    for m in active { if m.display_name == spec { matches.push(m.clone()) } }
+    if matches.len() == 0 { fail bad("Unknown machine $spec") }
+    if matches.len() > 1 { fail bad("Multiple machines have this name. Use the machine ID") }
+    matches
 }
 
 @derive(std.Json)
@@ -156,7 +166,6 @@ fails { std.sys.IoError, std.os.Errno, Problem, E } {
     } else {
         let inputs = call("agents.read",std.json.object().finish())?
         let local = action == "edit-local"
-        if !local && field(inputs,"role") != "full" { fail forbidden() }
         let initial = required(inputs,if local { "local" } else { "base" })?
         let text = edit(path,initial)?
         if text != initial {
@@ -184,13 +193,29 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             let drift = sql"SELECT count(*) FROM applied WHERE backup!=''".scalar<i64>()?
             let a = c.session.auth
             if args.contains("--json") {
-                print_line("{\"machine_id\":${std.json.encode(a.machine_id)},\"role\":${std.json.encode(a.role)},\"last_seq\":$seq,\"pending\":$pending,\"drift\":$drift}")?
-            } else { print_line("${c.session.url}  ${a.machine_id} (${a.role})  seq $seq  pending $pending  drift $drift")? }
+                print_line("{\"machine_id\":${std.json.encode(a.machine_id)},\"last_seq\":$seq,\"pending\":$pending,\"drift\":$drift}")?
+            } else { print_line("${c.session.url}  ${a.machine_id}  seq $seq  pending $pending  drift $drift")? }
         },
         "list" => {
+            let machine_spec = flag(args, "--machine")
+            let self_id = c.session.auth.machine_id
+            let machine_id = self_id.clone()
+            let machine_toggles: Vec<MachineToggle> = []
+            if machine_spec != "" {
+                let targets = resolve_machines(c, machine_spec)?
+                if targets.len() != 1 { fail bad("Specify one machine") }
+                machine_id = targets[0].machine_id.clone()
+                if machine_id != self_id {
+                    machine_toggles = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?.machine_toggles ?? []
+                }
+            }
             let list: Vec<Listing> = []
             for skill in sql"SELECT * FROM catalog ORDER BY slug".query_as<Skill>()? {
-                let on = (sql"SELECT enabled FROM toggles WHERE skill_id=${skill.skill_id}".scalar_opt<i64>()? ?? 0) == 1
+                let on = if machine_id != self_id {
+                    let value = false
+                    for t in machine_toggles { if t.machine_id == machine_id && t.skill_id == skill.skill_id { value = t.enabled == 1 } }
+                    value
+                } else { (sql"SELECT enabled FROM toggles WHERE skill_id=${skill.skill_id}".scalar_opt<i64>()? ?? 0) == 1 }
                 if on && args.contains("--disabled") || !on && args.contains("--enabled") { continue }
                 list.push(Listing { name: skill.slug.clone(), enabled: on, rev: skill.rev })
                 if !args.contains("--json") { print_line("${skill.slug}  rev ${skill.rev}  enabled $on")? }
@@ -198,9 +223,35 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             if args.contains("--json") { print_line(std.json.encode(list))? }
         },
         "enable" | "disable" => {
-            if id == "" { fail bad("Specify a skill") }
-            for i in 1..args.len() { set_enabled(c, args[i], cmd == "enable")? }
-            send_pending(c)?
+            let on = cmd == "enable"
+            let machine_spec = flag(args, "--machine")
+            let skills: Vec<str> = []
+            for i in 1..args.len() {
+                if args[i] == "--machine" || (i > 1 && args[i-1] == "--machine") { continue }
+                skills.push(args[i].clone())
+            }
+            if skills.len() == 0 { fail bad("Specify a skill") }
+            if machine_spec == "" {
+                for name in skills { set_enabled(c, name, on)? }
+                send_pending(c)?
+            } else {
+                let targets = resolve_machines(c, machine_spec)?
+                let self_id = c.session.auth.machine_id
+                let has_remote = false
+                for m in targets { if m.machine_id != self_id { has_remote = true } }
+                if !has_remote {
+                    for name in skills { set_enabled(c, name, on)? }
+                    send_pending(c)?
+                } else {
+                    for m in targets {
+                        for name in skills {
+                            if m.machine_id == self_id { set_enabled(c, name, on)? }
+                            else { set_remote_enabled(c, m.machine_id, name, on)? }
+                        }
+                    }
+                    sync(c)?
+                }
+            }
         },
         "add" => add_source(c,Add { raw: id.clone(), selector: flag(args,"--subpath",flag(args,"--skill")), kind: flag(args,"--kind","upstream"), market: flag(args,"--marketplace-source"), npx: args.contains("--npx") })?,
         "discover" => {

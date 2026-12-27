@@ -1,7 +1,7 @@
 namespace transfuse.client
 
 pub struct Request {
-    pub seq: i64, pub method: str, pub op: str, pub entity: str, pub enabled: Option<bool> = .None
+    pub seq: i64, pub method: str, pub op: str, pub entity: str, pub machine: str = "", pub enabled: Option<bool> = .None
 }
 
 pub struct Event {
@@ -10,7 +10,7 @@ pub struct Event {
 
 pub fn initial() -> transfuse.ViewState {
     transfuse.ViewState {
-        session: transfuse.SessionRow { state: "starting", hub: "", machine_id: "", name: .None, role: "" },
+        session: transfuse.SessionRow { state: "starting", hub: "", machine_id: "", name: .None },
         sync: transfuse.SyncRow { transport: "connecting", seq: 0, last_ok: .None, running: false, error: .None }
     }
 }
@@ -43,15 +43,54 @@ pub fn Connection.send(mut c: Connection, method: str, params: str = "{}", chang
     let op = if change { "${c.prefix}-${c.seq}" } else { "" }
     if change { args = transfuse.replace_field(args,"op_id",.Str { value: op.clone() })? }
     let entity = transfuse.field(args,"id",transfuse.field(args,"target",transfuse.field(args,"slug")))
+    let machine = if method == "skills.setEnabled" { transfuse.field(args, "machine_id") } else { "" }
     let enabled = (args.get("enabled") ?? .Null).as_bool()
     transfuse.frame(mut c.wire,"{\"jsonrpc\":\"2.0\",\"id\":${c.seq},\"method\":${std.json.encode(method)},\"params\":${args.encode()}}")?
-    c.pending.push(Request { seq: c.seq, method: method.clone(), op, entity, enabled })
+    c.pending.push(Request { seq: c.seq, method: method.clone(), op, entity, machine, enabled })
 }
 
 pub fn Connection.enabled(c: Connection, row: transfuse.SkillRow) -> bool {
     let value = row.enabled
-    for p in c.pending { if p.entity == row.id && p.enabled is .Some(on) { value = on } }
+    for p in c.pending {
+        if p.entity == row.id && p.enabled is .Some(on) && (p.machine == "" || p.machine == c.view.session.machine_id) { value = on }
+    }
     value
+}
+
+pub fn Connection.enabled_on(c: Connection, skill_id: str, machine_id: str) -> bool {
+    let local = machine_id == c.view.session.machine_id
+    let value = if local {
+        let found = false
+        for row in c.view.skills { if row.id == skill_id { found = row.enabled; break } }
+        found
+    } else {
+        let found = false
+        for t in c.view.machine_toggles { if t.machine_id == machine_id && t.skill_id == skill_id { found = t.enabled } }
+        found
+    }
+    for p in c.pending {
+        if p.entity == skill_id && p.enabled is .Some(on) {
+            if (p.machine == "" && machine_id == c.view.session.machine_id) || p.machine == machine_id { value = on }
+        }
+    }
+    value
+}
+
+pub fn Connection.skill_fleet_counts(c: Connection, skill_id: str) -> (u64, u64) {
+    let enabled = 0u64
+    let total = 0u64
+    for m in c.view.machines {
+        if m.revoked_at is .Some(_) { continue }
+        total += 1
+        if c.enabled_on(skill_id, m.id) { enabled += 1 }
+    }
+    (enabled, total)
+}
+
+pub fn Connection.machine_skill_count(c: Connection, machine_id: str) -> u64 {
+    let count = 0u64
+    for row in c.view.skills { if c.enabled_on(row.id, machine_id) { count += 1 } }
+    count
 }
 
 pub fn Connection.status(c: Connection, row: transfuse.SkillRow) -> Status {

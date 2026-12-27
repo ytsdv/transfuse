@@ -12,9 +12,11 @@ enum Msg {
     Input { field: str, change: ui.FieldChange }, Login { step: str },
     Move { down: bool }, MoveRow { id: str, down: bool }, Enter { toggle: bool }, Jump { item: Item },
     Chip { index: u64 }, Inspect { id: str }, Toggle { id: str }, Update { id: str },
+    ToggleOn { id: str, machine: str }, SetAllForSkill { id: str, enabled: bool }, SetAllForMachine { machine: str, enabled: bool },
+    SelectMachine { id: str },
     Find, Pick { index: u64 }, Add, Publish, Discovery { id: str, ignore: bool },
     Compare { pane: str }, UseNewer, Merge, Target { index: u64 }, Edit { pane: str }, Save { pane: str }, Recover { choice: str },
-    Role { index: u64 }, Ttl { index: u64 }, Invite, Decide { id: str, decision: str, role: str },
+    Ttl { index: u64 }, Invite, Decide { id: str, decision: str },
     More { id: str }, Revoke { id: str }, Confirm, Retry { id: str },
     Resolve { id: str }, Part { next: bool }, Choose { side: str }, File { index: u64 }
 }
@@ -40,7 +42,7 @@ struct App {
     details: std.json.Value = .Null, inspection: std.json.Value = .Null, checked: Vec<u64> = [],
     source: ui.TextField = .{}, slug: ui.TextField = .{}, inspected: str = "",
     hub: ui.TextField = .{}, code: ui.TextField = .{}, step: str = "", attempt: str = "",
-    pair: str = "", expires: i64 = 0, invite: str = "", role: u64 = 0, ttl: u64 = 0,
+    pair: str = "", expires: i64 = 0, invite: str = "", ttl: u64 = 0,
     confirm: str = "", confirmed_ids: Vec<str> = [], target: u64 = 0, picker: bool = false,
     base: Draft = .{}, local: Draft = .{}, active: str = "local", editing: str = "", cleanup: Vec<str> = [],
     generation: i64 = 0, due: u64 = 0, preview: std.json.Value = .Null, drift: std.json.Value = .Null,
@@ -53,7 +55,6 @@ fn val(j: std.json.Value, key: str) -> str { transfuse.field(j,key) }
 fn num(j: std.json.Value, key: str) -> i64 { transfuse.number(j,key,0) }
 fn q(text: str) -> str { std.json.encode(text) }
 fn by_id(id: str) -> str { "{\"id\":${q(id)}}" }
-fn full(s: App) -> bool { s.conn.view.session.role == "full" }
 fn fit(text: str, size: u64) -> str { ui.tokens.fit(text,size,.Middle) }
 fn host(url: str) -> str {
     if (try std.url.parse(url)) is .Ok(u) { return u.host.clone() }
@@ -126,7 +127,7 @@ fn show(mut s: App, panel: str) {
         s.inspected = ""
         s.checked.clear()
     }
-    if panel == "invite" { s.role = 0; s.ttl = 0 }
+    if panel == "invite" { s.ttl = 0 }
     if panel == "palette" { s.search = ui.TextField {}; s.cursor = 0 }
     if panel == "discard" {
         for row in s.conn.view.outbox { s.confirmed_ids.push(row.op_id.clone()) }
@@ -158,11 +159,27 @@ fn load_target(mut s: App) {
     schedule_preview(mut s)
 }
 
+fn ensure_machine(mut s: App) {
+    for m in s.conn.view.machines {
+        if m.id == s.machine && m.revoked_at is .None { return }
+    }
+    s.machine = ""
+    for m in s.conn.view.machines {
+        if m.revoked_at is .None { s.machine = m.id.clone(); return }
+    }
+}
+
+fn active_count(s: App) -> u64 {
+    let count = 0u64
+    for m in s.conn.view.machines { if m.revoked_at is .None { count += 1 } }
+    count
+}
+
 fn refresh(mut s: App) {
     match s.tab {
         .Skills => load_skill(mut s),
         .Agents => send(mut s,"agents.read"),
-        .Machines => {},
+        .Machines => ensure_machine(mut s),
         .Sync | .Settings => if !pending(s,"daemon.status") { send(mut s,"daemon.status") },
     }
 }
@@ -265,6 +282,7 @@ fn reply(mut s: App, e: transfuse.client.Event) {
             if s.conn.view.session.state == "ready" {
                 if s.panel == "review" && s.conn.view.discoveries.len() == 0 { close_panel(mut s) }
                 if !s.conn.view.sync.running || s.tab is .Settings && s.pid == 0 { refresh(mut s) }
+                if s.tab is .Machines { ensure_machine(mut s) }
             } else if s.hub.value == "" { s.hub.set(s.conn.view.session.hub) }
         },
         "daemon.status" => s.pid = num(j,"pid"),

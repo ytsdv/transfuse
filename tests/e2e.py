@@ -95,12 +95,12 @@ def catalog_and_pairing(a, b, full, node):
     for kind in ("upstream", "claude_plugin"):
         post("skills", full, {"slug": kind, "kind": kind, "title": "Title " + kind})
     changes = json.load(get(f"sync/changes?since={before}", node))
-    assert [change["entity_kind"] for change in changes] == ["skill", "skill"]
+    assert [change["entity_kind"] for change in changes] == ["pair", "pair", "skill", "skill"]
     machines = {m["display_name"]: m for m in json.loads(cli(a, "machines", "list"))}
     assert machines["b"]["last_seq"] == changes[-1]["seq"]
     for name in ("a", "b"):
         machine = machines[name]
-        assert set(machine) == {"machine_id", "display_name", "os", "arch", "role",
+        assert set(machine) == {"machine_id", "display_name", "os", "arch",
                                 "created_at", "last_seen_at", "last_seq"}
         assert machine["os"] and machine["arch"] and machine["machine_id"]
         assert machine["last_seen_at"] >= machine["created_at"] > 0
@@ -114,6 +114,20 @@ def catalog_and_pairing(a, b, full, node):
     assert len(json.loads(cli(b, "list", "--enabled", "--json"))) == 2
     for skill in skills:
         assert not (b / ".agents/skills" / skill["slug"]).exists()
+    # Cross-machine skill management from peer a targeting peer b and all peers.
+    cli(a, "sync")
+    assert {x["name"] for x in json.loads(cli(a, "list", "--machine", "b", "--enabled", "--json"))} == {
+        "upstream", "claude_plugin"
+    }
+    cli(a, "disable", "upstream", "--machine", "b")
+    assert [x["name"] for x in json.loads(cli(a, "list", "--machine", "b", "--enabled", "--json"))] == ["claude_plugin"]
+    cli(b, "sync")
+    assert [x["name"] for x in json.loads(cli(b, "list", "--enabled", "--json"))] == ["claude_plugin"]
+    cli(a, "enable", "upstream", "--machine", "all")
+    cli(b, "sync")
+    assert {x["name"] for x in json.loads(cli(b, "list", "--enabled", "--json"))} == {"upstream", "claude_plugin"}
+    assert [x["name"] for x in json.loads(cli(a, "list", "--enabled", "--json"))] == ["upstream"]
+    cli(a, "disable", "upstream")
 
 
 class TestHub(BaseHTTPRequestHandler):
@@ -154,7 +168,7 @@ def persistent_stream(root, test_hub, test_url):
     config = home / ".config/transfuse"
     config.mkdir(parents=True)
     (config / "credentials").write_text(json.dumps(dict(
-        url=test_url, auth=dict(machine_id="test", role="node", token="test"))))
+        url=test_url, auth=dict(machine_id="test", token="test"))))
     watcher = subprocess.Popen([exe, "sync", "--watch"], env=environment(home), stderr=subprocess.PIPE)
     try:
         target = home / ".codex/AGENTS.md"
@@ -184,7 +198,8 @@ def edits_and_outbox(root, a, full, test_url):
     edit("local", "edit-local")
     for agent, path in [("cursor", ".cursor/rules/transfuse.mdc"), ("codex", ".codex/AGENTS.md")]:
         effective = cli(a, "agents", "show", "--effective", "--agent", agent)
-        assert effective == (a / path).read_text() and "transfuse:managed" in effective
+        assert effective == (a / path).read_text() and "transfuse:managed" not in effective
+        assert "local" in effective
         assert effective.startswith("---\nalwaysApply: true\n---\n") == (agent == "cursor")
     assert "Unknown agent" in rejected(a, "agents", "show", "--effective", "--agent", "missing")
 
@@ -204,14 +219,14 @@ def edits_and_outbox(root, a, full, test_url):
         assert all(x["idem"] != y["idem"] for x, y in zip(old, new))
         assert json.loads(new[0]["body"]) == {"base_rev": initial["rev"], "text": "second\n"}
         toggle = json.loads(new[1]["body"])
-        assert not toggle["enabled"] and toggle["client_seq"] > json.loads(old[1]["body"])["client_seq"]
+        assert toggle == {"enabled": False}
     finally:
         credentials.write_text(session)
     cli(a, "sync")
     snapshot = json.load(get("snapshot", full))
     assert snapshot["rev"] == initial["rev"] + 1 and snapshot["text"] == "second\n"
     assert not snapshot["conflicts"] and not json.loads(cli(a, "outbox"))
-    assert snapshot["toggles"][0]["client_seq"] == toggle["client_seq"]
+    assert snapshot["toggles"][0]["enabled"] == 0
 
     doc = "docs/agents-base/revs"
     post(doc, full, {"text": "theirs\n", "base_rev": snapshot["rev"]})
@@ -317,9 +332,9 @@ def upstream_tests(root, a, b, full):
             assert not json.loads(cli(a, "check", "--json"))[0]["available"]
             gh.rev = 2
             assert json.loads(cli(a, "check", "--json"))[0]["candidate"] == "commit2"
-            assert json.loads(cli(b, "update", "native", "--json"))[0]["status"] == "requested"
-            assert json.load(get("snapshot", full))["requests"][0]["resolved_commit"] == "commit2"
-            cli(a, "update", "native")
+            cli(b, "sync")
+            assert json.loads(cli(b, "update", "native", "--json"))[0]["status"] == "updated"
+            cli(a, "sync")
             assert (skill / "SKILL.md").read_text() == "2"
             entry2 = json.loads(lock.read_text())["skills"]["native"]
             assert entry2["skillFolderHash"] == "folder2" and entry2["installedAt"] == entry["installedAt"]
@@ -516,13 +531,14 @@ def terminal_session(root, home, approver=None):
         if approver:
             wait_for(b"Hub URL")
             os.write(master, url.encode() + b"\r")
-            screen = wait_for(b"--role node")
+            screen = wait_for(b"machines approve ")
             code = re.search(rb"machines approve ([A-Z0-9]{4}-[A-Z0-9]{4})", screen)
             assert code, screen
             cli(approver, "machines", "approve", code[1].decode())
         wait_for(b"Skills")
         os.write(master, b"2")
-        wait_for(b"transfuse:managed")
+        preview = wait_for(b"merged")
+        assert b"transfuse:managed" not in preview
         os.write(master, b"e")
         wait_for(b"Saved.")
         os.write(master, b"q")
@@ -551,7 +567,8 @@ def daemon_tests(root, a, b, full):
         assert "already running" in rejected(a, "daemon", "run")
         rpc = Rpc(sock)
         view = rpc.call("view.subscribe", version=1)
-        assert view["version"] == 1 and view["session"]["role"] == "full"
+        assert view["version"] == 1 and view["session"]["state"] == "ready"
+        assert "role" not in view["session"]
         assert full not in json.dumps(view) and "poll_secret" not in json.dumps(view)
         assert not next(x for x in view["skills"] if x["id"] == "claude_plugin")["applied"]
         assert next(x for x in view["skills"] if x["id"] == "rain")["applied"]
@@ -559,12 +576,15 @@ def daemon_tests(root, a, b, full):
         disabled = rpc.call("view.subscribe", version=1)
         rain = next(x for x in disabled["skills"] if x["id"] == "rain")
         assert not rain["enabled"] and rain["applied"]
-        assert json.loads(cli(a, "status", "--json"))["role"] == "full"
+        assert "role" not in json.loads(cli(a, "status", "--json"))
         doc = rpc.call("agents.read")
         preview = rpc.call("agents.preview", target="codex", base=doc["base"], local="private", generation=3)
         assert preview["generation"] == 3 and preview["bytes"] == len(preview["text"].encode())
-        assert preview["segments"] == dict(header_lines=1, base_lines=doc["base"].count("\n")+1, local_lines=1)
-        assert preview["text"].startswith("<!-- transfuse:managed")
+        assert preview["segments"] == dict(header_lines=0, base_lines=doc["base"].count("\n")+1, local_lines=1)
+        assert "transfuse:managed" not in preview["text"]
+        cursor_preview = rpc.call("agents.preview", target="cursor", base=doc["base"], local="private", generation=4)
+        assert cursor_preview["segments"]["header_lines"] == 3
+        assert cursor_preview["text"].startswith("---\nalwaysApply: true\n---\n")
         save = dict(local_hash=doc["local_hash"], text="private", op_id="private-1")
         result = rpc.call("agents.saveLocal", **save)
         assert result["status"] == "applied" and rpc.call("agents.saveLocal", **save) == result
@@ -590,6 +610,11 @@ def daemon_tests(root, a, b, full):
         assert inspect["commit"] and inspect["candidates"] == [dict(slug="sparse", subpath="skills/sparse")]
         rpc.call("skills.add", source=(root / "bare.git").as_uri(), slug="sparse", commit="stale",
                  op_id="add-stale", expect=-32004)
+        b_id = next(m["id"] for m in view["machines"] if m["name"] == "b")
+        rpc.call("skills.setEnabled", id="sparse", machine_id=b_id, enabled=True, op_id="remote-on")
+        remote_view = rpc.call("view.subscribe", version=1)
+        assert any(t["machine_id"] == b_id and t["skill_id"] == "sparse" and t["enabled"] for t in remote_view["machine_toggles"])
+        rpc.call("skills.setEnabled", id="sparse", machine_id=b_id, enabled=False, op_id="remote-off")
         rpc.call("skills.setEnabled", id="sparse", enabled=True, op_id="toggle")
         assert (a / ".agents/skills/sparse/SKILL.md").exists()
         repo = root / "repo"
@@ -597,15 +622,11 @@ def daemon_tests(root, a, b, full):
         subprocess.check_call(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=t@example.org",
                                "commit", "-qam", "second"])
         subprocess.check_call(["git", "-C", repo, "push", "-q", str(root / "bare.git"), "HEAD"])
-        post("skills", full, dict(slug="broken", kind="upstream", source_url="invalid"))
-        post("skills/broken/upstream", full, {}, 202, method="PUT")
+        cli(b, "sync")
         report, = json.loads(cli(b, "update", "sparse", "--json"))
-        assert report["status"] == "requested"
+        assert report["status"] == "updated"
         updated = rpc.wait(lambda v: any(x["id"] == "sparse" and x["rev"] == 2 for x in v["skills"]))["replace"]
         assert updated["sync"]["error"] is None
-        assert "Git URL" in next(x["error"] for x in updated["skills"] if x["id"] == "broken")
-        assert [x["skill_id"] for x in json.load(get("snapshot", full))["requests"]] == ["broken"]
-        post("skills/broken/upstream", full, dict(source_url=(root / "bare.git").as_uri()), 202, method="PUT")
         assert (a / ".agents/skills/sparse/SKILL.md").read_text() == "new git"
         cli(a, "disable", "sparse")
         assert not (a / ".agents/skills/sparse").exists()
@@ -613,8 +634,9 @@ def daemon_tests(root, a, b, full):
         event = rpc.wait(lambda v: any(x["code"] == pending["code"] for x in v["approvals"]))
         assert event["cursor"] > view["cursor"]
         pair = next(x for x in event["replace"]["approvals"] if x["code"] == pending["code"])
-        rpc.call("machines.decide", id=pair["id"], decision="approve", role="node", op_id="decide")
-        assert post("pair/poll", "", pending)["role"] == "node"
+        rpc.call("machines.decide", id=pair["id"], decision="approve", op_id="decide")
+        paired = post("pair/poll", "", pending)
+        assert paired["machine_id"] and paired["token"] and "role" not in paired
         base_rev = doc["base_rev"]
         post("docs/agents-base/revs", full, dict(base_rev=base_rev, text="theirs"))
         cid = post("docs/agents-base/revs", full, dict(base_rev=base_rev, text="mine"), 409)["conflict_id"]
@@ -795,20 +817,22 @@ def login_daemon(root, a, full):
         msg = rpc.read()
         assert msg["method"] == "login.progress" and msg["params"]["state"] == "ready", msg
         assert rpc.read()["method"] == "view.reset"
-        assert rpc.call("view.subscribe", version=1)["session"]["role"] == "node"
-        rpc.call("machines.invite", expect=-32002, role="full", ttl_seconds=300, op_id="deny")
-        rpc.call("agents.saveBase", expect=-32002, base_rev=0, text="forbidden", op_id="bad")
+        peer_view = rpc.call("view.subscribe", version=1)
+        assert peer_view["session"]["state"] == "ready" and "role" not in peer_view["session"]
+        issued = rpc.call("machines.invite", ttl_seconds=300, op_id="peer-invite")
+        assert issued["code"].startswith("INV-")
+        rpc.call("machines.revoke", expect=-32602, id=peer_view["session"]["machine_id"], op_id="self-revoke")
         other = post("pair/start", "", {"name": "other"})
         rpc.call("login.start", hub=url, name="switch")
-        invite = post("invites", full, dict(role="full", ttl=60))
+        invite = post("invites", full, dict(ttl=60))
         rpc.call("login.redeem", hub=url, name="switch", code=invite["code"])
         pending, = json.load(get("snapshot", full))["pending_pairs"]
         assert pending["code"] == other["code"]
         post("pair/cancel", "", other)
         rpc.close()
-        invite = post("invites", full, dict(role="full", ttl=60))
+        invite = post("invites", full, dict(ttl=60))
         cli(home, "login", url, "--name", "redeemed", "--code", invite["code"])
-        assert json.loads(cli(home, "status", "--json"))["role"] == "full"
+        assert "role" not in json.loads(cli(home, "status", "--json"))
     finally:
         daemon.terminate()
         daemon.wait(timeout=5)
@@ -839,14 +863,10 @@ def exercise(root, code):
     assert json.load(get("snapshot", full))["pending_pairs"] == []
     post("pair/poll", "", abandoned, status=403)
     for ttl in ("30s", "10m", "1h", "60"):
-        invite = json.loads(cli(a, "machines", "invite", "--role", "node", "--ttl", ttl))["code"]
+        invite = json.loads(cli(a, "machines", "invite", "--ttl", ttl))["code"]
     assert "TTL" in rejected(a, "machines", "invite", "--ttl", "25h")
     cli(b, "login", url, "--name", "b", "--code", invite)
-    forbidden = root / "must-not-run"
-    forbidden.write_text('#!/bin/sh\ntouch "$HOME/editor-ran"\n')
-    forbidden.chmod(0o700)
-    rejected(b, "agents", "edit-base", editor=str(forbidden))
-    assert not (b / "editor-ran").exists()
+    assert "Cannot revoke this machine" in rejected(a, "machines", "revoke", "a")
     cli(a, "sync")
     cursor = json.loads(cli(a, "status", "--json"))["last_seq"]
     token = json.loads((b / ".config/transfuse/credentials").read_text())["auth"]["token"]
@@ -862,8 +882,8 @@ def exercise(root, code):
             assert pending["pair_id"] and pending["os"] and pending["arch"]
             assert pending["expires_at"] > pending["created_at"]
             assert "poll_secret_hash" not in pending
-            assert json.load(get("snapshot", token))["pending_pairs"] == []
-            cli(a, "machines", "approve", pair_code)
+            assert json.load(get("snapshot", token))["pending_pairs"][0]["code"] == pair_code
+            cli(b, "machines", "approve", pair_code)
             assert event(approvals, "pair", "approved")["entity_id"] == pair_code
         assert pairing.wait(timeout=8) == 0
     finally:
@@ -892,7 +912,7 @@ def exercise(root, code):
     daemon = subprocess.Popen([exe, "daemon", "run"], env=environment(newcomer))
     try:
         terminal_session(root, newcomer, a)
-        assert json.loads(cli(newcomer, "status", "--json"))["role"] == "node"
+        assert "role" not in json.loads(cli(newcomer, "status", "--json"))
     finally:
         daemon.terminate()
         daemon.wait(timeout=5)

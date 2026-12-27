@@ -26,19 +26,12 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let kind = sql"SELECT kind FROM skills WHERE skill_id=$id AND kind!='custom'".scalar<str>()?
     let head = head_rev("skill", id)?
     if number(j, "base_rev", head) != head { fail stale() }
-    if j.get_view("clear_request") is .Some(request) {
-        if m.role != "full" { fail forbidden() }
-        let pending = decode<UpdateRequest>(request.encode())?
-        if sql"DELETE FROM update_requests WHERE skill_id=$id AND resolved_commit=${pending.resolved_commit} AND upstream_folder_hash=${pending.upstream_folder_hash} AND version=${pending.version}".exec()? == 0 { fail stale() }
-    } else if j.get_view("source_url") is .Some(_) || j.get_view("upstream") is .Some(_) || j.get_view("plugin_id") is .Some(_) || j.get_view("manifest") is .Some(_) {
-        if m.role != "full" { fail forbidden() }
+    if j.get_view("source_url") is .Some(_) || j.get_view("upstream") is .Some(_) || j.get_view("plugin_id") is .Some(_) || j.get_view("manifest") is .Some(_) {
         save_source(id, kind, j)?
-        let _ = sql"DELETE FROM update_requests WHERE skill_id=$id".exec()?
         if kind == "claude_plugin" { return publish(root, m, "plugin", id, head, "[]")? }
         if j.get_view("manifest") is .Some(v) { return publish(root, m, "skill", id, head, v.encode())? }
     } else {
         let _ = sql"SELECT skill_id FROM upstream_sources WHERE skill_id=$id".scalar<str>()?
-        let _ = sql"INSERT OR REPLACE INTO update_requests VALUES($id,${field(j,"resolved_commit")},${field(j,"upstream_folder_hash")},${field(j,"version")})".exec()?
     }
     let _ = change(Event { kind: "upstream", id: id.clone(), op: "update", actor: m.machine_id.clone() })?
     reply(202, "{}")

@@ -17,23 +17,21 @@ test "repository refs and skill selection preserve provenance" {
     assert (try choose_folder(mut ambiguous,["a/SKILL.md","b/SKILL.md"])) is .Err(_)
 }
 
-test "plugin identity and revision are protected from node writes" {
+test "any peer updates plugin metadata and publishes directly" {
     provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
         let a = first()?
-        let node = decode<Credentials>(enroll(Device { name: "node", os: "Linux", arch: "arm64" },"node")?.text())?
+        let peer = decode<Credentials>(enroll(Device { name: "peer", os: "Linux", arch: "arm64" })?.text())?
         let body = r#"{"slug":"demo","kind":"claude_plugin","plugin_id":"demo@market","version":"1","marketplace_source":"org/repo"}"#
         assert SyncBackend.send(request("POST","/skills",a.token,body: body))?.status == 200
         let path = "/skills/demo/upstream"
         let edit = r#"{"plugin_id":"demo@market","version":"2","base_rev":1}"#
-        assert SyncBackend.send(request("PUT",path,node.token,body: edit.clone()))?.status == 403
-        assert SyncBackend.send(request("PUT",path,node.token,body: "{\"version\":\"2\"}"))?.status == 202
-        assert source_for("demo")?.get()?.version == "1"
-        assert SyncBackend.send(request("PUT",path,a.token,body: edit.clone()))?.status == 200
-        assert SyncBackend.send(request("PUT",path,a.token,body: edit))?.status == 409
-        let s = snapshot("/hub",auth(node.token)?)?
+        assert SyncBackend.send(request("PUT",path,peer.token,body: edit.clone()))?.status == 200
+        assert SyncBackend.send(request("PUT",path,peer.token,body: edit))?.status == 409
+        let s = snapshot("/hub",auth(peer.token)?)?
         assert s.skills[0].rev == 2 && s.skills[0].manifest == "[]"
         assert (s.upstream_sources ?? [])[0].version == "2"
-        assert (s.requests ?? []).len() == 0
+        let .Some(source) = source_for("demo")? else { fail bad("Missing source") }
+        assert source.version == "2"
     }
 }
 
@@ -137,12 +135,12 @@ test "a root skill rejects links and unsafe directory paths" {
 test "plugin placement tracks the applied version and toggle" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         local_schema()?
-        let auth = Credentials { machine_id: "one", role: "full", token: "" }
+        let auth = Credentials { machine_id: "one", token: "" }
         let c = Client { root: "", home: "", agents: [], session: Session { url: "", auth } }
         let skill = Skill { skill_id: "rain", slug: "rain", kind: "claude_plugin", rev: 2, manifest: "[]", title: "Rain" }
         store_source(Source { skill_id: "rain", source_kind: "claude-plugin", source_url: "rain@local", plugin_id: "rain@local", version: "2" })?
         assert !skill_row(c,skill)?.applied
-        let _ = sql"INSERT INTO toggles VALUES('rain',1,1)".exec()?
+        let _ = sql"INSERT INTO toggles VALUES('rain',1)".exec()?
         let _ = sql"INSERT INTO state VALUES('plugin:rain@local','1')".exec()?
         assert !skill_row(c,skill)?.applied
         let _ = sql"UPDATE state SET value='2'".exec()?

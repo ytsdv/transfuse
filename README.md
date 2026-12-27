@@ -5,7 +5,7 @@ Cross-machine sync for AI coding agent skills and `AGENTS.md` instructions — w
 ## Goals
 
 - **Sync skills across Windows, macOS, and Linux** (headless servers & desktops) without a Git repo.
-- **Per-machine enable/disable** for individual skills.
+- **Per-machine enable/disable** for individual skills, manageable on any peer from any machine.
 - **Composable `AGENTS.md`**: one synced base document + machine-local append, compiled per agent target with drift protection.
 - **Updateable skills**: interoperates with `npx skills` (`vercel-labs/skills`) and `claude plugin` installs, plus custom authored skills.
 - **Real-time self-updating**: background daemon receives push updates over SSE and re-materializes automatically.
@@ -60,7 +60,7 @@ session. Keep the two executables together or put `transfuse` on `PATH`.
 If the daemon is offline, click **Start it**. Check
 `~/.config/transfuse/daemon.log` if startup fails.
 
-Enter the hub URL and compare the code on a full machine, or select
+Enter the hub URL and compare the code on another enrolled machine, or select
 **Use a code** for an invite or bootstrap code. Use ⌘K on macOS or Ctrl+K
 on Linux to search. Use ⌘1 through ⌘5 or Ctrl+1 through Ctrl+5 to switch
 views. In **Settings**, select the theme, set reduced motion, or save an
@@ -68,6 +68,13 @@ editor command such as `code --wait`. The app stores these preferences in
 `~/.config/transfuse`. The initial motion setting uses
 `TRANSFUSE_REDUCED_MOTION` if set. Use ⌘5 or Ctrl+5 to open **Settings**
 even when the daemon is offline.
+
+In **Skills**, the main list toggles this machine (orange switches) and shows a
+fleet count such as `3/4`. The inspector lists **Enabled on machines** with
+orange switches for this machine and blue switches for remote peers. In
+**Machines**, select a machine to open its inspector and toggle any skill for
+it. Remote switches require hub connectivity and apply when that peer next
+syncs.
 
 In **AGENTS.md**, select **Edit** to open a private draft. If the editor
 command is blank, the app uses `VISUAL`, then `EDITOR`, then the system
@@ -81,15 +88,17 @@ See [the desktop design](UI_DESIGN.md#4-views).
 
 Run `transfuse` without arguments in an interactive terminal. If the daemon
 is offline, press `s` to start it or `r` to retry. Enter the hub URL and
-compare the code on a full machine. To use an invite or a bootstrap code,
+compare the code on another enrolled machine. To use an invite or a bootstrap code,
 press `i` on the approval screen. With redirected input or output, the same
 command prints CLI usage.
 
 Press `1` through `4` to select Skills, AGENTS.md, Machines, or Conflicts.
 Press `?` for help. Use Left and Right for skill filters or to open the
 outbox and recent changes on the Conflicts tab. Orange identifies this
-machine. Use `b` and `e` to edit Base and Local in `$EDITOR`. The app sends
-changes to the daemon and keeps a rejected draft in memory.
+machine. Press `m` on a skill to toggle it across machines, or `Enter` on a
+machine to toggle its skills. Use `b` and `e` to edit Base and Local in
+`$EDITOR`. The app sends changes to the daemon and keeps a rejected draft in
+memory.
 
 The shared client in `gui/client/src` handles subscriptions and tracks changes.
 The terminal app in `src/term` uses Blood's terminal packages and has no GPU
@@ -104,10 +113,10 @@ immediately. The hub stores `sync.db` and `blobs/` on the `hub` volume.
 ```sh
 docker compose up -d
 docker compose logs hub
-docker compose exec hub transfuse serve invite --role full
+docker compose exec hub transfuse serve invite
 ```
 
-With no enrolled machines, the hub prints a single-use full invite valid for
+With no enrolled machines, the hub prints a single-use bootstrap invite valid for
 15 minutes. Protect the logs. The last command prints a new invite if needed.
 For a local test, use `transfuse serve --bind 127.0.0.1:8787 --data ./data`.
 Use HTTPS for remote connections.
@@ -116,7 +125,7 @@ Use HTTPS for remote connections.
 
 ```sh
 transfuse login https://sync.example.com --code "$INVITE" --name laptop
-transfuse machines invite --role node --ttl 10m
+transfuse machines invite --ttl 10m
 transfuse machines list
 transfuse status --json
 transfuse sync --watch
@@ -125,11 +134,12 @@ transfuse sync --watch
 The invite TTL accepts seconds or a suffix such as `30s`, `10m` or `1h`.
 The maximum is 24 hours.
 
-Without `--code`, login displays a device code for five minutes. On a full
-machine, run `transfuse machines approve CODE --role node` or
-`transfuse machines deny CODE`. Approval defaults to node access.
-Use `transfuse machines revoke NAME` to disconnect a machine. You can also
-use the machine ID.
+Without `--code`, login displays a device code for five minutes. On another
+enrolled machine, run `transfuse machines approve CODE` or
+`transfuse machines deny CODE`. Every enrolled machine is a peer with the same
+access. Use `transfuse machines revoke NAME` to disconnect a machine. You can
+also use the machine ID. The hub rejects revoking this machine or the last
+active machine.
 
 ### Credential storage
 
@@ -164,12 +174,19 @@ transfuse list --disabled --json
 transfuse enable review
 transfuse list --enabled
 transfuse disable review
+transfuse enable review --machine laptop
+transfuse list --machine laptop --enabled
 ```
 
-A full machine can publish or import a directory containing `SKILL.md`.
+Any peer can publish or import a directory containing `SKILL.md`.
 `import` is an alias for `publish`. Use the same lowercase name for later
-revisions. The client packs regular files and rejects links. Each machine
-controls its own enabled skills. On Windows, targets that link to the
+revisions. The client packs regular files and rejects links. By default,
+enable and disable act on this machine and are offline-first: the change
+applies immediately and queues for the hub. With `--machine <name|id>`, the
+toggle goes live to the hub and applies on that peer when it next syncs;
+`--machine all` targets every active machine. Toggling an offline remote
+machine succeeds on the hub and takes effect when it reconnects. Any peer can
+manage any active peer's enabled skills. On Windows, targets that link to the
 canonical directory use NTFS junctions. If creation fails, transfuse tracks
 a copy. When you disable a skill, transfuse verifies the junction target
 before it removes the link. If the client detects an unmanaged directory
@@ -186,17 +203,17 @@ transfuse update review
 transfuse disable review
 ```
 
-A full machine can add a skill. This enables it on that machine. For a
+Any peer can add a skill. This enables it on that machine. For a
 repository with several skills, specify the name or the exact directory.
 The default ref is HEAD. The native GitHub client reads the commit, tree
 and compressed archive. For a private repository, configure Git credentials.
 Transfuse uses Git sparse checkout for other Git hosts and as a fallback
 if GitHub denies access. Do not put credentials in the source URL.
 
-Run `update` without names to update all tracked skills. A node can report
-a new version. A full daemon checks the configured source before it publishes
-the new snapshot. A full machine can also run `update` manually. If a fetch or
-archive check fails, the hub keeps the previous revision.
+Run `update` without names to update all tracked skills. Any peer daemon
+checks the configured source before it publishes the new snapshot, and any
+peer can run `update` manually. If a fetch or archive check fails, the hub
+keeps the previous revision.
 
 Use `--npx` with `add --skill NAME`, `check` or `update` to delegate explicitly.
 The adapter stages each install in a temporary home. Native use needs no Node.js.
@@ -256,10 +273,14 @@ transfuse resolve ID --edit
 
 Set `EDITOR` to an executable with optional arguments, such as `code --wait`.
 Use `transfuse edit-local` as a shortcut for `transfuse agents edit-local`.
-Only full machines can change the shared base.
-Use `--effective --agent ID` to see the compiled file with its managed header.
-`agents show --base` and `--local` display each input separately. The local
-append stays in `~/.config/transfuse/AGENTS.local.md`. A changed instruction
+Any peer can change the shared base.
+Use `--effective --agent ID` to see the compiled file, which is pure Markdown
+with no managed header (Cursor's `.mdc` keeps its `alwaysApply: true`
+frontmatter).
+`agents show --base` and `--local` display each input separately. Compiled
+files are pure Markdown; drift protection relies on hashes stored in local
+SQLite rather than markers in the file. The local append stays in
+`~/.config/transfuse/AGENTS.local.md`. A changed instruction
 file pauses that target. Inspect its backup before choosing `--import` to
 append added lines to the local file or `--regenerate` to replace the target.
 Import cannot remove lines from the shared base.

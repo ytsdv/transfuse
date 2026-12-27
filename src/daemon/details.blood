@@ -20,10 +20,9 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let hash = sha(local)
     let rev = cached_snapshot()?.rev
     if method == "agents.read" {
-        return "{\"role\":${std.json.encode(c.session.auth.role)},\"base\":${std.json.encode(base_text()?)},\"base_rev\":$rev,\"local\":${std.json.encode(local)},\"local_hash\":\"$hash\"}"
+        return "{\"base\":${std.json.encode(base_text()?)},\"base_rev\":$rev,\"local\":${std.json.encode(local)},\"local_hash\":\"$hash\"}"
     }
     if method == "agents.saveBase" {
-        if c.session.auth.role != "full" { fail forbidden() }
         let base = number(j,"base_rev")
         if base < 0 || base > rev { fail stale() }
         queue_base(base,required(j,"text")?,field(j,"op_id"))?
@@ -125,10 +124,9 @@ needs { SyncBackend } fails { Problem } {
 struct Segments { header_lines: u64, base_lines: u64, local_lines: u64 }
 
 fn segments(a: AgentSpec, base: str, local: str) -> Segments {
-    // The compiler inserts one newline after Base, even if Base ends in a newline.
-    Segments { header_lines: if a.instruction_format is .Markdown { 1 } else { 4 },
-        base_lines: base.split("\n").len(),
-        local_lines: local.split("\n").len() - if local == "" || local.ends_with("\n") { 1 } else { 0 } }
+    let base_lines = if base == "" { 0 } else { base.split("\n").len() - if local == "" && base.ends_with("\n") { 1 } else { 0 } }
+    let local_lines = if local == "" { 0 } else { local.split("\n").len() - if local.ends_with("\n") { 1 } else { 0 } }
+    Segments { header_lines: if a.instruction_format is .Markdown { 0 } else { 3 }, base_lines, local_lines }
 }
 
 // Tag each source line and its terminator so no file can supply a merge delimiter.

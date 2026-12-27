@@ -67,6 +67,12 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
         ui.kit.drawer(mut v,"inspector",true,"Skill details",k.mode,.{ size: INSPECTOR_W },.Close) { mut v => inspector(s,mut v,k) }
         return
     }
+    if s.panel == "machine_inspector" {
+        ui.kit.drawer(mut v,"machine_inspector",true,"Machine Inspector",k.mode,.{ size: INSPECTOR_W },.Close) { mut v =>
+            machine_inspector(s,mut v,k)
+        }
+        return
+    }
     if s.panel == "diff" || s.panel == "compare" {
         ui.kit.drawer(mut v,"diff",true,"Compare changes",k.mode,.{ size: 640.0 },.Close) { mut v =>
             if s.panel == "compare" {

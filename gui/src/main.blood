@@ -70,7 +70,7 @@ fails { std.os.Errno, std.sys.IoError, transfuse.Problem } {
     let command = active_editor(s)
     let pane = s.editing.clone()
     s.editing = ""
-    if pane == "base" && full(s) { edit_draft(mut s.base,s.root,command)? }
+    if pane == "base" { edit_draft(mut s.base,s.root,command)? }
     if pane == "local" { edit_draft(mut s.local,s.root,command)? }
     if pane == "shadow" {
         let dir = std.path.parent(s.conn.view.targets[s.target].path) ?? ""

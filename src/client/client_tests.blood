@@ -12,6 +12,34 @@ test "state priority, quiet healthy rows and transport marks" {
     assert Link.of("sse",true).line(true) == "o--  --o"
 }
 
+test "machine switches are scoped per machine and drive fleet counts" {
+    let c = Connection { prefix: "test" }
+    c.view.session = transfuse.SessionRow { state: "ready", hub: "", machine_id: "one", name: .None }
+    c.view.skills.push(transfuse.SkillRow { id: "review", slug: "review", kind: "upstream", title: "Review",
+        source_kind: .None, source: .None, version: .None, rev: 1, applied: true, enabled: true, update: .None, error: .None, description: .None })
+    c.view.machines.push(transfuse.Presence { id: "one", name: "desk", os: "macos", arch: "arm64",
+        last_seen: 0, last_seq: 0, revoked_at: .None, online: true })
+    c.view.machines.push(transfuse.Presence { id: "two", name: "server", os: "linux", arch: "x86_64",
+        last_seen: 0, last_seq: 0, revoked_at: .None, online: true })
+    c.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "two", skill_id: "review", enabled: false })
+    assert c.enabled_on("review", "one") && !c.enabled_on("review", "two")
+    assert c.skill_fleet_counts("review") == (1u64, 2u64)
+    assert c.machine_skill_count("one") == 1 && c.machine_skill_count("two") == 0
+    c.send("skills.setEnabled", "{\"id\":\"review\",\"enabled\":false}")?
+    assert c.pending[0].machine == ""
+    assert !c.enabled_on("review", "one") && !c.enabled_on("review", "two")
+    assert c.enabled(c.view.skills[0]) == false
+    assert c.skill_fleet_counts("review") == (0u64, 2u64)
+    c.send("skills.setEnabled", "{\"id\":\"review\",\"machine_id\":\"two\",\"enabled\":true}")?
+    assert c.pending[1].machine == "two"
+    assert c.enabled_on("review", "two") && !c.enabled_on("review", "one")
+    assert c.enabled(c.view.skills[0]) == false
+    assert c.skill_fleet_counts("review") == (1u64, 2u64)
+    assert c.machine_skill_count("two") == 1
+    c.view.machines[1].revoked_at = .Some(1)
+    assert c.skill_fleet_counts("review") == (0u64, 1u64)
+}
+
 test "subscription replaces state, reports pairing and resubscribes on reset" {
     let c = Connection { prefix: "test" }
     c.subscribe()?

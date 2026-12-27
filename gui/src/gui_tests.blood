@@ -1,14 +1,17 @@
 namespace transfuse.gui
 
-test "machine ink and the white commit label meet contrast checks in both themes" {
+test "machine, remote and commit colors meet contrast checks in both themes" {
     let _ = bake(.Dark)?
     let _ = bake(.Light)?
+    let dark = Skin.of(.Dark)
+    let light = Skin.of(.Light)
+    assert dark.remote.b > dark.machine.b && light.remote.b > light.machine.b
     assert transfuse.client.Status.InSync.word() == ""
 }
 
 fn sample() -> App {
     let c = transfuse.client.Connection { prefix: "test" }
-    c.view.session = transfuse.SessionRow { state: "ready", hub: "https://hub.example.org", machine_id: "one", name: .Some("desk"), role: "full" }
+    c.view.session = transfuse.SessionRow { state: "ready", hub: "https://hub.example.org", machine_id: "one", name: .Some("desk") }
     c.view.sync.transport = "sse"
     c.view.skills.push(transfuse.SkillRow { id: "review", slug: "review", kind: "upstream", title: "Review",
         source_kind: .Some("git"), source: .Some("https://github.com/team/tools"), version: .Some("abcdef0"),
@@ -16,7 +19,7 @@ fn sample() -> App {
     c.view.targets.push(transfuse.TargetRow { id: "codex", name: "Codex CLI", path: "/home/.codex/AGENTS.md", detected: true,
         format: "markdown", max_bytes: 32768, bytes: 1824, shadow: false, drift: false, disk_hash: "disk", backup: .None })
     c.view.approvals.push(transfuse.Approval { id: "pair", code: "K7M4-9P2X", name: "server", os: "linux", arch: "arm64", expires_at: 252 })
-    c.view.machines.push(transfuse.Presence { id: "one", name: "desk", role: "full", os: "macos", arch: "arm64",
+    c.view.machines.push(transfuse.Presence { id: "one", name: "desk", os: "macos", arch: "arm64",
         last_seen: 0, last_seq: 0, online: true, revoked_at: .None })
     c.view.conflicts.push(transfuse.ConflictRow { id: "j", kind: "doc", entity_id: "agents-base", base_rev: 1,
         head_rev_at_detect: 2, author: "one", created_seq: 3 })
@@ -24,6 +27,27 @@ fn sample() -> App {
         local: Draft { text: "private", saved: "private", stamp: "abc" } }
     s.preview = std.json.Value.parse(r#"{"target":"codex","text":"header\nshared\nprivate","segments":{"header_lines":1,"base_lines":1,"local_lines":1}}"#) ?? .Null
     s
+}
+
+fn two_machines() -> App {
+    let s = sample()
+    s.now = 100
+    s.conn.view.machines.push(transfuse.Presence { id: "two", name: "laptop", os: "linux", arch: "x86_64",
+        last_seen: 40, last_seq: 0, online: true, revoked_at: .None })
+    s.conn.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "two", skill_id: "review", enabled: false })
+    s
+}
+
+fn node_text(w: ui.Scene<Msg>, id: ui.Id) -> str {
+    let d = w.slab.v.decl
+    for i in 0..d.id.len() {
+        if d.id[i] == id {
+            let at = d.text_at[i].to_u64()
+            let len = d.text_len[i].to_u64()
+            return std.bytes.to_str(d.bytes[at..(at+len)]) ?? ""
+        }
+    }
+    ""
 }
 
 fn scene_draw(s: App, mut v: ui.View<Msg>) { draw(.Main,s,mut v) }
@@ -143,10 +167,19 @@ test "layout across wide and regular windows" {
                         let frame = root.child("shell").child("body")
                         let list = frame.child("skills").child("rows").child("review").child("enabled").child("hit")
                         let detail = if s.wide() { frame.child("inspector") } else { root.child("inspector").child("anchor").child("panel") }
-                        let toggle = detail.child("detail").child("header").child("toggle").child("hit")
+                        let machine_detail = if s.wide() { frame.child("machine_inspector") } else { root.child("machine_inspector").child("anchor").child("panel") }
+                        let hits: Vec<ui.Id> = [list,detail.child("detail").child("header").child("toggle").child("hit")]
+                        for m in s.conn.view.machines {
+                            if m.revoked_at is .Some(_) { continue }
+                            hits.push(detail.child("detail").child("machine-${m.id}").child("toggle").child("hit"))
+                        }
+                        for r in s.conn.view.skills {
+                            hits.push(machine_detail.child("detail").child("skill-${r.id}").child("toggle").child("hit"))
+                        }
                         let node = w.slab.v.decl.id[f.node.to_u64()]
-                        if f.rule is .ContentOverflow && (node == list || node == toggle) { continue }
-                        std.sys.Stdio.eprintln("$width view $screen ${f.rule.slug()} ${f.node}: ${f.detail} ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}")
+                        if f.rule is .ContentOverflow && hits.contains(node) { continue }
+                        let text = node_text(w,w.slab.v.decl.id[f.node.to_u64()])
+                        std.sys.Stdio.eprintln("$width view $screen ${f.rule.slug()} ${f.node}: ${f.detail} ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h} [$text]")
                         errors += 1
                     }
                 }
@@ -295,7 +328,7 @@ test "approval actions stay bound to the displayed request and a closed invite s
     s.conn.view.approvals.push(transfuse.Approval { id: "older", code: "X7M4-9P2A", name: "test", os: "linux", arch: "arm64", expires_at: 20 })
     assert oldest(s) is .Some(a) && a.id == "older"
     s.now = 21
-    update(mut s,.Decide { id: "older", decision: "approve", role: "node" },mut cmds)
+    update(mut s,.Decide { id: "older", decision: "approve" },mut cmds)
     assert s.conn.pending.len() == 0
     show(mut s,"invite")
     update(mut s,.Invite,mut cmds)
@@ -595,4 +628,326 @@ test "skill shortcuts follow row focus" {
     assert s.selected == "second" && w.focused() == rows.child("second")
     w.input_with(mut s,.Key { key: .Enter },scene_draw,scene_update)
     assert s.panel == "inspector" && s.selected == "second"
+}
+
+test "skill rows show the fleet count across active machines" {
+    let s = two_machines()
+    s.conn.view.machines.push(transfuse.Presence { id: "old", name: "old", os: "linux", arch: "x86_64",
+        last_seen: 1, last_seq: 0, online: false, revoked_at: .Some(12) })
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let list = ui.Id.root().child("root").child("shell").child("body").child("skills").child("rows")
+    let fleet = list.child("review").child("fleet")
+    assert w.rect_of(fleet) is .Some(_)
+    assert node_text(w,fleet) == "1/2"
+    let (on, total) = s.conn.skill_fleet_counts("review")
+    assert on == 1 && total == 2
+}
+
+test "skill inspector lists active machines and toggles their switches" {
+    let s = two_machines()
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let detail = ui.Id.root().child("root").child("shell").child("body").child("inspector").child("detail")
+    assert node_text(w,detail.child("machines-head").child("label")) == "Enabled on machines"
+    let local = detail.child("machine-one")
+    let remote = detail.child("machine-two")
+    assert node_text(w,local.child("info").child("name")) == "desk · This machine"
+    assert node_text(w,remote.child("info").child("name")) == "laptop"
+    assert node_text(w,remote.child("info").child("meta")) == "linux x86_64 · Online"
+    let edge = w.rect_of(detail.child("machines-edge")) ?? fail transfuse.bad("Missing machines divider")
+    let meta = w.rect_of(detail.child("meta")) ?? fail transfuse.bad("Missing metadata divider")
+    assert edge.y < meta.y
+    w.input_with(mut s,.Activate(remote.child("toggle").child("hit")),scene_draw,scene_update)
+    let j = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+    assert val(j,"method") == "skills.setEnabled"
+    let args = j.get("params") ?? .Null
+    assert val(args,"id") == "review" && val(args,"machine_id") == "two"
+    assert ((args.get("enabled") ?? .Null).as_bool() ?? false)
+    w.input_with(mut s,.Activate(local.child("toggle").child("hit")),scene_draw,scene_update)
+    let j2 = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+    let args2 = j2.get("params") ?? .Null
+    assert val(args2,"id") == "review" && (args2.get("machine_id") ?? .Null).is_null()
+    assert !((args2.get("enabled") ?? .Null).as_bool() ?? true)
+}
+
+test "skill inspector All toggles every active machine that needs changing" {
+    let s = two_machines()
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let detail = ui.Id.root().child("root").child("shell").child("body").child("inspector").child("detail")
+    w.input_with(mut s,.Activate(detail.child("machines-head").child("all")),scene_draw,scene_update)
+    let j = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+    let args = j.get("params") ?? .Null
+    assert val(args,"id") == "review" && val(args,"machine_id") == "two"
+    assert ((args.get("enabled") ?? .Null).as_bool() ?? false)
+    assert transfuse.next_frame(mut s.conn.wire.tx)? is .None
+}
+
+test "machines inspector selects a machine and toggles its skills" {
+    let s = two_machines()
+    let cmds = ui.Cmds.new<Msg>()
+    s.machine = "ghost"
+    update(mut s,.Tab(.Machines),mut cmds)
+    assert s.tab is .Machines && s.machine == "one"
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let body = ui.Id.root().child("root").child("shell").child("body")
+    let pane = body.child("machines")
+    assert node_text(w,pane.child("one").child("skills")) == "1/1 skills"
+    assert node_text(w,pane.child("two").child("skills")) == "0/1 skills"
+    w.input_with(mut s,.Activate(pane.child("two")),scene_draw,scene_update)
+    assert s.machine == "two" && s.panel == ""
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let detail = body.child("machine_inspector").child("detail")
+    assert node_text(w,detail.child("name")) == "laptop"
+    assert node_text(w,detail.child("system")) == "linux x86_64"
+    assert node_text(w,detail.child("seen")) == "Online"
+    assert node_text(w,detail.child("actions").child("count")) == "0/1 skills"
+    w.input_with(mut s,.Activate(detail.child("skill-review").child("toggle").child("hit")),scene_draw,scene_update)
+    let j = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+    assert val(j,"method") == "skills.setEnabled"
+    let args = j.get("params") ?? .Null
+    assert val(args,"id") == "review" && val(args,"machine_id") == "two"
+    assert ((args.get("enabled") ?? .Null).as_bool() ?? false)
+    w.input_with(mut s,.Activate(detail.child("actions").child("none")),scene_draw,scene_update)
+    let j2 = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+    let args2 = j2.get("params") ?? .Null
+    assert val(args2,"id") == "review" && val(args2,"machine_id") == "two"
+    assert !((args2.get("enabled") ?? .Null).as_bool() ?? true)
+}
+
+test "remote toggles fail cleanly while offline" {
+    let s = two_machines()
+    s.conn.view.sync.error = .Some("Disconnected")
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s,.ToggleOn { id: "review", machine: "two" },mut cmds)
+    assert s.error && s.message == "Reconnect to the hub to change another machine's skills."
+    assert s.conn.pending.len() == 0
+    assert transfuse.next_frame(mut s.conn.wire.tx)? is .None
+    update(mut s,.ToggleOn { id: "review", machine: "one" },mut cmds)
+    let j = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+    assert val(j,"method") == "skills.setEnabled"
+    let args = j.get("params") ?? .Null
+    assert val(args,"id") == "review" && (args.get("machine_id") ?? .Null).is_null()
+    assert !((args.get("enabled") ?? .Null).as_bool() ?? true)
+    update(mut s,.SetAllForMachine { machine: "two", enabled: true },mut cmds)
+    assert s.message == "Reconnect to the hub to change another machine's skills."
+    assert transfuse.next_frame(mut s.conn.wire.tx)? is .None
+}
+
+test "set all for skill skips remote peers offline and toggles this machine" {
+    let s = two_machines()
+    s.conn.view.machine_toggles[0].enabled = true
+    s.conn.view.sync.error = .Some("Disconnected")
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s,.SetAllForSkill { id: "review", enabled: false },mut cmds)
+    assert s.error && s.message == "Reconnect to the hub to change another machine's skills."
+    let j = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+    let args = j.get("params") ?? .Null
+    assert val(args,"id") == "review" && (args.get("machine_id") ?? .Null).is_null()
+    assert !((args.get("enabled") ?? .Null).as_bool() ?? true)
+    assert transfuse.next_frame(mut s.conn.wire.tx)? is .None
+}
+
+test "invites and approvals are single step without roles" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = sample()
+    show(mut s,"invite")
+    update(mut s,.Invite,mut cmds)
+    let invite = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+    assert val(invite,"method") == "machines.invite"
+    let args = invite.get("params") ?? .Null
+    assert num(args,"ttl_seconds") == 600
+    assert (args.get("role") ?? .Null).is_null()
+    let s2 = sample()
+    update(mut s2,.Decide { id: "pair", decision: "approve" },mut cmds)
+    let decide = std.json.Value.parse(transfuse.next_frame(mut s2.conn.wire.tx)? ?? "")?
+    assert val(decide,"method") == "machines.decide"
+    let a = decide.get("params") ?? .Null
+    assert val(a,"id") == "pair" && val(a,"decision") == "approve"
+    assert (a.get("role") ?? .Null).is_null()
+    let s3 = sample()
+    update(mut s3,.Decide { id: "pair", decision: "deny" },mut cmds)
+    let deny = std.json.Value.parse(transfuse.next_frame(mut s3.conn.wire.tx)? ?? "")?
+    assert val(deny.get("params") ?? .Null,"decision") == "deny"
+}
+
+test "machines view shows single step approval and role free invite controls" {
+    let s = sample()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s,.Tab(.Machines),mut cmds)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let body = ui.Id.root().child("root").child("shell").child("body")
+    let pane = body.child("machines")
+    assert w.rect_of(pane.child("actions").child("approve")) is .Some(_)
+    assert w.rect_of(pane.child("actions").child("deny")) is .Some(_)
+    assert w.rect_of(pane.child("actions").child("full")) is .None
+    assert w.rect_of(pane.child("actions").child("node")) is .None
+    assert w.rect_of(pane.child("columns").child("role")) is .None
+    show(mut s,"invite")
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let panel = ui.Id.root().child("root").child("dialog").child("center").child("middle").child("panel")
+    assert w.rect_of(panel.child("times")) is .Some(_)
+    assert w.rect_of(panel.child("roles")) is .None
+    assert w.rect_of(panel.child("create")) is .Some(_)
+}
+
+test "revoke is guarded for this machine and the last active machine" {
+    let s = sample()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s,.Revoke("one"),mut cmds)
+    assert s.panel == ""
+    s.tab = .Machines
+    s.machine = "one"
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let body = ui.Id.root().child("root").child("shell").child("body")
+    assert w.rect_of(body.child("machines").child("one").child("more")) is .None
+    assert w.rect_of(body.child("machine_inspector").child("detail").child("revoke")) is .None
+    let s2 = two_machines()
+    s2.tab = .Machines
+    s2.machine = "one"
+    let w2 = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w2.prefer(.Instant)
+    let _ = w2.step_with(s2,mut sh,ui.OutlineText {},scene_draw)
+    assert w2.rect_of(body.child("machines").child("two").child("more")) is .Some(_)
+    w2.input_with(mut s2,.Activate(body.child("machines").child("two")),scene_draw,scene_update)
+    assert s2.machine == "two" && s2.panel == ""
+    w2.invalidate()
+    let _ = w2.step_with(s2,mut sh,ui.OutlineText {},scene_draw)
+    assert w2.rect_of(body.child("machine_inspector").child("detail").child("revoke")) is .Some(_)
+    update(mut s2,.Revoke("one"),mut cmds)
+    assert s2.panel == ""
+    update(mut s2,.Revoke("two"),mut cmds)
+    assert s2.panel == "revoke" && s2.confirm == "two"
+}
+
+test "machines view opens the machine inspector in a drawer on narrow windows" {
+    let s = two_machines()
+    s.width = 880.0
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s,.Tab(.Machines),mut cmds)
+    assert s.machine == "one" && s.panel == ""
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,880.0,560.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let body = ui.Id.root().child("root").child("shell").child("body")
+    assert w.rect_of(body.child("machine_inspector")) is .None
+    w.input_with(mut s,.Activate(body.child("machines").child("two")),scene_draw,scene_update)
+    assert s.machine == "two" && s.panel == "machine_inspector"
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let panel = ui.Id.root().child("root").child("machine_inspector").child("anchor").child("panel")
+    assert w.rect_of(panel.child("detail").child("name")) is .Some(_)
+    assert node_text(w,panel.child("detail").child("name")) == "laptop"
+    w.input_with(mut s,.Key { key: .Escape, mods: .{} },scene_draw,scene_update)
+    assert s.panel == ""
+}
+
+test "machine inspector shows offline notes and disables remote switches" {
+    let s = two_machines()
+    s.conn.view.machines[1].online = false
+    s.tab = .Machines
+    s.machine = "two"
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let detail = ui.Id.root().child("root").child("shell").child("body").child("machine_inspector").child("detail")
+    assert node_text(w,detail.child("offline-note").child("text")) == "Offline — changes apply when laptop reconnects."
+    assert w.rect_of(detail.child("skill-review").child("toggle").child("hit")) is .Some(_)
+    s.conn.view.sync.error = .Some("Disconnected")
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    assert node_text(w,detail.child("hub-note").child("text")) == "Offline — remote changes require hub connectivity."
+    assert w.rect_of(detail.child("skill-review").child("toggle").child("hit")) is .None
+    w.input_with(mut s,.Activate(detail.child("actions").child("all")),scene_draw,scene_update)
+    assert s.conn.pending.len() == 0 && transfuse.next_frame(mut s.conn.wire.tx)? is .None
+    assert s.conn.view.machines[1].online == false
+}
+
+test "multi-machine views pass layout lint across widths" {
+    provide { std.sys.Host } {
+        let errors = 0u64
+        for width in [880.0f32,1040.0,1120.0] {
+            for mode in [ui.tokens.Theme.Dark,.Light] {
+                for screen in 0..5u64 {
+                    let s = two_machines()
+                    s.width = width
+                    s.skin = Skin.of(mode)
+                    match screen {
+                        0 => {
+                            s.tab = .Skills
+                            if !s.wide() { s.panel = "inspector" }
+                        },
+                        1 => {
+                            s.tab = .Machines
+                            s.machine = "one"
+                            if !s.wide() { s.panel = "machine_inspector" }
+                        },
+                        2 => {
+                            s.tab = .Machines
+                            s.machine = "two"
+                            if !s.wide() { s.panel = "machine_inspector" }
+                        },
+                        3 => {
+                            s.tab = .Machines
+                            s.machine = "two"
+                            s.conn.view.machines[1].online = false
+                            if !s.wide() { s.panel = "machine_inspector" }
+                        },
+                        _ => {
+                            s.tab = .Machines
+                            s.machine = "two"
+                            s.conn.view.machines[1].online = false
+                            s.conn.view.sync.error = .Some("Disconnected")
+                            if !s.wide() { s.panel = "machine_inspector" }
+                        },
+                    }
+                    let sh = ui.FakeShell {}
+                    let w = ui.Scene.open<Msg>(256,width,if s.wide() { 720.0 } else { 560.0 })
+                    w.prefer(.Instant)
+                    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+                    let root = ui.Id.root().child("root")
+                    let frame = root.child("shell").child("body")
+                    let detail = if s.wide() { frame.child("inspector") } else { root.child("inspector").child("anchor").child("panel") }
+                    let machine_detail = if s.wide() { frame.child("machine_inspector") } else { root.child("machine_inspector").child("anchor").child("panel") }
+                    let hits: Vec<ui.Id> = [frame.child("skills").child("rows").child("review").child("enabled").child("hit"),
+                        detail.child("detail").child("header").child("toggle").child("hit")]
+                    for m in s.conn.view.machines {
+                        if m.revoked_at is .Some(_) { continue }
+                        hits.push(detail.child("detail").child("machine-${m.id}").child("toggle").child("hit"))
+                    }
+                    for r in s.conn.view.skills {
+                        hits.push(machine_detail.child("detail").child("skill-${r.id}").child("toggle").child("hit"))
+                    }
+                    for f in ui.lint_layout(w,.{ theme: mode, check_viewport_read: true }) {
+                        let node = w.slab.v.decl.id[f.node.to_u64()]
+                        if f.rule is .ContentOverflow && hits.contains(node) { continue }
+                        let text = node_text(w,node)
+                        std.sys.Stdio.eprintln("$width multi $screen ${f.rule.slug()} ${f.node}: ${f.detail} ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h} [$text]")
+                        errors += 1
+                    }
+                }
+            }
+        }
+        assert errors == 0
+    }
 }

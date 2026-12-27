@@ -45,7 +45,7 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
     provide { sql.sqlite.Open("$dir/sync.db", .{}) } {
         hub_schema()?
         if arg(args, 1) == "invite" {
-            print_line(mint("INV", flag(args, "--role", "node"), "console", 900)?)?
+            print_line(mint("INV", "console", 900)?)?
         } else {
             if bootstrap()? is .Some(code) { print_line("Bootstrap invite (15 minutes) $code")? }
             listen(dir, flag(args, "--bind", "0.0.0.0:8787"))?
@@ -176,7 +176,7 @@ fn use_account(c: Client) needs { sql.Db } fails { sql.Error, Problem } {
     if sql"SELECT count(*) FROM account WHERE machine_id=${a.machine_id}".scalar<i64>()? == 0 {
         if sql"SELECT count(*) FROM outbox".scalar<i64>()? != 0 { fail bad("Pending edits belong to another machine") }
         sql.exec_script("DELETE FROM state; DELETE FROM candidates; DELETE FROM apply_errors; DELETE FROM upstream_sources; DELETE FROM operations; DELETE FROM account; DELETE FROM catalog; DELETE FROM cached_revs; DELETE FROM docs; DELETE FROM toggles;")?
-        let _ = sql"INSERT INTO account(machine_id,hub,role) VALUES(${a.machine_id},${c.session.url},${a.role})".exec()?
+        let _ = sql"INSERT INTO account(machine_id,hub) VALUES(${a.machine_id},${c.session.url})".exec()?
     }
 }
 

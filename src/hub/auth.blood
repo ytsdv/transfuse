@@ -2,14 +2,14 @@ namespace transfuse
 
 @derive(sql.Row, std.Json)
 struct MachineInfo {
-    machine_id: str, display_name: str, os: str, arch: str, role: str,
+    machine_id: str, display_name: str, os: str, arch: str,
     created_at: i64, last_seen_at: i64, last_seq: i64
 }
 
-struct Machine { machine_id: str, role: str, last_seen_at: i64, last_seq: i64 }
+struct Machine { machine_id: str, last_seen_at: i64, last_seq: i64 }
 
 @derive(std.Json)
-struct Credentials { machine_id: str, token: str, role: str }
+struct Credentials { machine_id: str, token: str }
 
 fn unauthorized() -> Problem { Problem { status: 401, message: "Invalid or expired credentials" } }
 fn forbidden() -> Problem { Problem { status: 403, message: "Permission denied" } }
@@ -19,11 +19,11 @@ fn auth(token: str) -> Machine needs { sql.Db } fails { sql.Error, Problem } {
 }
 
 fn authenticate_digest(digest: str) -> Machine needs { sql.Db } fails { sql.Error, Problem } {
-    let rows = sql"SELECT machine_id, role, token_hash, COALESCE(last_seen_at,0) AS last_seen_at, COALESCE(last_seq,0) AS last_seq FROM machines WHERE revoked_at IS NULL".query_as<AuthRow>()?
+    let rows = sql"SELECT machine_id, token_hash, COALESCE(last_seen_at,0) AS last_seen_at, COALESCE(last_seq,0) AS last_seq FROM machines WHERE revoked_at IS NULL".query_as<AuthRow>()?
     let found: Option<Machine> = .None
     for m in rows {
         if std.crypto.ct_eq(m.token_hash, digest) {
-            found = .Some(Machine { machine_id: m.machine_id.clone(), role: m.role.clone(), last_seen_at: m.last_seen_at, last_seq: m.last_seq })
+            found = .Some(Machine { machine_id: m.machine_id.clone(), last_seen_at: m.last_seen_at, last_seq: m.last_seq })
         }
     }
     let .Some(machine) = found else { fail unauthorized() }
@@ -31,7 +31,7 @@ fn authenticate_digest(digest: str) -> Machine needs { sql.Db } fails { sql.Erro
 }
 
 @derive(sql.Row)
-struct AuthRow { machine_id: str, role: str, token_hash: str, last_seen_at: i64, last_seq: i64 }
+struct AuthRow { machine_id: str, token_hash: str, last_seen_at: i64, last_seq: i64 }
 
 fn seen(m: Machine, seq: i64 = 0) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let time = now()
@@ -46,17 +46,12 @@ fn change(event: Event) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error
     sql"SELECT max(seq) FROM change_log".scalar<i64>()?
 }
 
-fn role_check(role: str) fails { Problem } {
-    if role != "full" && role != "node" { fail bad("Expected full or node") }
-}
-
-fn mint(prefix: str, role: str, creator: str, ttl: i64) -> str
+fn mint(prefix: str, creator: str, ttl: i64) -> str
 needs { sql.Db, std.sys.Clock, std.sys.Random }
 fails { sql.Error, std.os.Errno, Problem } {
-    role_check(role)?
     if ttl <= 0 || ttl > 86400 { fail bad("TTL must be 1 to 86400 seconds") }
     let code = "$prefix-${secret()?}"
-    let _ = sql"INSERT INTO invite_codes(code_hash,role,created_by,created_at,expires_at) VALUES(${sha(code)},$role,$creator,${now()},${now()+ttl})".exec()?
+    let _ = sql"INSERT INTO invite_codes(code_hash,created_by,created_at,expires_at) VALUES(${sha(code)},$creator,${now()},${now()+ttl})".exec()?
     code
 }
 
@@ -65,20 +60,20 @@ needs { sql.Db, std.sys.Clock, std.sys.Random }
 fails { sql.Error, std.os.Errno, Problem } {
     if sql"SELECT count(*) FROM machines".scalar<i64>()? > 0 { return .None }
     let _ = sql"DELETE FROM invite_codes WHERE created_by='bootstrap'".exec()?
-    .Some(mint("BOOT", "full", "bootstrap", 900)?)
+    .Some(mint("BOOT", "bootstrap", 900)?)
 }
 
 struct Device { name: str, os: str, arch: str }
 
-fn enroll(device: Device, role: str) -> Reply
+fn enroll(device: Device) -> Reply
 needs { sql.Db, std.sys.Clock, std.sys.Random }
 fails { sql.Error, std.os.Errno } {
     let id = secret()?
     let token = "tf_live_${secret()?}"
-    let _ = sql"INSERT INTO machines(machine_id,display_name,os,arch,role,token_hash,created_at,last_seen_at,last_seq) VALUES($id,${device.name},${device.os},${device.arch},$role,${sha(token)},${now()},${now()},0)".exec()?
+    let _ = sql"INSERT INTO machines(machine_id,display_name,os,arch,token_hash,created_at,last_seen_at,last_seq) VALUES($id,${device.name},${device.os},${device.arch},${sha(token)},${now()},${now()},0)".exec()?
     let _ = change(Event { kind: "machine", id: id.clone(), op: "enrolled", actor: id.clone() })?
     let _ = sql"DELETE FROM invite_codes WHERE created_by='bootstrap' AND used_at IS NULL".exec()?
-    json(Credentials { machine_id: id, token, role: role.clone() })
+    json(Credentials { machine_id: id, token })
 }
 
 @derive(sql.Row, std.Json)
@@ -87,7 +82,7 @@ struct PendingPair {
 }
 
 @derive(sql.Row)
-struct Pair { code_hash: str, poll_secret_hash: str, status: str, display_name: str, os: str, arch: str, approved_role: Option<str> }
+struct Pair { code_hash: str, poll_secret_hash: str, status: str, display_name: str, os: str, arch: str }
 
 fn device_field(j: std.json.Value, key: str, fallback: str) -> str fails { Problem } {
     if j.get_view(key) is .None { return fallback.clone() }
@@ -114,12 +109,12 @@ fails { sql.Error, std.os.Errno, Problem } {
     let os = device_field(j, "os", "unknown")?
     let arch = device_field(j, "arch", "unknown")?
     if path == "/pair/redeem" {
-        let .Some(role) = sql"SELECT role FROM invite_codes WHERE code_hash=$hash AND expires_at>${now()} AND used_at IS NULL".scalar_opt<str>()? else { fail unauthorized() }
+        if sql"SELECT code_hash FROM invite_codes WHERE code_hash=$hash AND expires_at>${now()} AND used_at IS NULL".scalar_opt<str>()? is .None { fail unauthorized() }
         let _ = sql"UPDATE invite_codes SET used_at=${now()} WHERE code_hash=$hash".exec()?
         if code.starts_with("BOOT-") {
             let _ = sql"UPDATE pair_requests SET status='denied' WHERE status='pending'".exec()?
         }
-        return enroll(Device { name, os, arch }, role)?
+        return enroll(Device { name, os, arch })?
     }
     if path == "/pair/start" {
         let time = now()
@@ -145,21 +140,20 @@ fails { sql.Error, std.os.Errno, Problem } {
     }
     let .Some(p) = sql"SELECT * FROM pair_requests WHERE code_hash=$hash AND expires_at>${now()}".query_opt<Pair>()? else { fail unauthorized() }
     if !std.crypto.ct_eq(p.code_hash, hash) || !std.crypto.ct_eq(p.poll_secret_hash, sha(field(j, "poll_secret"))) { fail unauthorized() }
-    if path == "/pair/cancel" { return decide("", code, false, "node")? }
+    if path == "/pair/cancel" { return decide("", code, false)? }
     if p.status == "pending" { return reply(202, "{\"status\":\"pending\"}") }
     if p.status != "approved" { fail forbidden() }
-    let issued = enroll(Device { name: p.display_name, os: p.os, arch: p.arch }, p.approved_role ?? "node")?
+    let issued = enroll(Device { name: p.display_name, os: p.os, arch: p.arch })?
     let credentials = decode<Credentials>(issued.text())?
     let _ = sql"UPDATE pair_requests SET status='consumed', issued_machine_id=${credentials.machine_id} WHERE code_hash=$hash".exec()?
     issued
 }
 
-fn decide(actor: str, code: str, approve: bool, role: str) -> Reply
+fn decide(actor: str, code: str, approve: bool) -> Reply
 needs { sql.Db, std.sys.Clock }
 fails { sql.Error, Problem } {
-    role_check(role)?
     let status = if approve { "approved" } else { "denied" }
-    let changed = sql"UPDATE pair_requests SET status=$status, approved_role=$role WHERE code_hash=${sha(code)} AND status='pending' AND expires_at>${now()}".exec()?
+    let changed = sql"UPDATE pair_requests SET status=$status WHERE code_hash=${sha(code)} AND status='pending' AND expires_at>${now()}".exec()?
     if changed != 1 { fail bad("No pending request") }
     let _ = change(Event { kind: "pair", id: code.clone(), op: status, actor: actor.clone() })?
     reply(200, "{}")

@@ -4,7 +4,7 @@ struct Draft { pane: str, text: str, base_rev: i64, local_hash: str }
 struct App {
     conn: transfuse.client.Connection, root: str = "", name: str = "", now: i64 = 0,
     ascii: bool = false, width: u64 = 80, height: u64 = 24, reconnect: i64 = 0,
-    skill_id: str = "", tab: u64 = 1, index: u64 = 0, rows: Vec<u64> = [], query: str = "", chip: u64 = 0,
+    skill_id: str = "", machine_id: str = "", toggle_machine: str = "", tab: u64 = 1, index: u64 = 0, rows: Vec<u64> = [], query: str = "", chip: u64 = 0,
     modal: str = "", option: u64 = 0, field: str = "", input: tui.TextInputState = tui.TextInputState.single_line(),
     message: str = "", confirm_id: str = "", confirm_name: str = "",
     details: std.json.Value = .Null, inspection: std.json.Value = .Null, source: str = "",
@@ -19,6 +19,14 @@ fn value(j: std.json.Value, field: str) -> str { transfuse.field(j,field) }
 fn num(j: std.json.Value, field: str) -> i64 { transfuse.number(j,field,0) }
 fn quoted(text: str) -> str { std.json.encode(text) }
 fn id_arg(id: str) -> str { "{\"id\":${quoted(id)}}" }
+
+fn active_machines(s: App) -> Vec<transfuse.Presence> {
+    let list: Vec<transfuse.Presence> = []
+    for m in s.conn.view.machines {
+        if m.revoked_at is .None { list.push(m.clone()) }
+    }
+    list
+}
 
 fn send(mut s: App, method: str, params: str = "{}", change: bool = false) {
     try { s.conn.send(method,params,change)? } catch {
@@ -53,7 +61,7 @@ fn select_rows(mut s: App) {
             }
         },
         2 => { for r in v.targets { labels.push("${r.name} ${r.path}") } },
-        3 => { for r in v.machines { labels.push("${r.name} ${r.os} ${r.role}") } },
+        3 => { for r in v.machines { labels.push("${r.name} ${r.os}") } },
         _ => {
             if s.section == 0 { for r in v.conflicts { labels.push("${r.entity_id} ${r.author}") } }
             if s.section == 1 { for r in v.outbox { labels.push("${r.subject} ${r.action}") } }
@@ -132,12 +140,15 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
         }
         if event.method == "login.start" { focus(mut s,"hub",s.hub.clone()); s.message = event.error.clone() }
         if event.method == "login.redeem" { focus(mut s,"code"); s.message = event.error.clone() }
+        if event.method == "skills.setEnabled" { s.toggle_machine = "" }
         return
     }
     match event.method {
         "view.reset" => {
             s.tab = 1
             s.skill_id = ""
+            s.machine_id = ""
+            s.toggle_machine = ""
             s.field = ""
             s.modal = ""
             s.attempt = ""
@@ -203,8 +214,12 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
         "conflicts.get" | "conflicts.file" => { if s.resolver.id == event.entity { receive_parts(mut s,event) } },
         "agents.saveLocal" | "agents.saveBase" => { s.draft = .None; s.message = "Saved."; send(mut s,"agents.read") },
         "skills.setEnabled" => {
-            s.message = "Changed ${event.entity} on this machine."
-            if value(j,"status") == "queued" { s.message.push(" The hub gets it when you are online.") }
+            let local = s.toggle_machine == "" || s.toggle_machine == s.conn.view.session.machine_id
+            if local {
+                s.message = "Changed ${event.entity} on this machine."
+                if value(j,"status") == "queued" { s.message.push(" The hub gets it when you are online.") }
+            } else { s.message = "Updated ${event.entity}." }
+            s.toggle_machine = ""
         },
         "operation.finished" => s.message = "Applied ${event.entity}.",
         "login.cancel" | "" => {},

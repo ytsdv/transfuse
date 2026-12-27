@@ -2,7 +2,7 @@ namespace transfuse.term
 
 fn fixture() -> App {
     let c = transfuse.client.Connection { prefix: "test", wire: transfuse.peer(9) }
-    c.view.session = transfuse.SessionRow { state: "ready", hub: "https://hub", machine_id: "one", name: .Some("desk"), role: "full" }
+    c.view.session = transfuse.SessionRow { state: "ready", hub: "https://hub", machine_id: "one", name: .Some("desk") }
     c.view.sync.transport = "sse"
     c.view.skills.push(transfuse.SkillRow { id: "review", slug: "review", kind: "upstream", title: "Review",
         source_kind: .Some("git"), source: .Some("https://github.com/team/tools"), version: .Some("abcdef0"),
@@ -10,7 +10,7 @@ fn fixture() -> App {
     c.view.targets.push(transfuse.TargetRow { id: "codex", name: "Codex CLI", path: "/home/.codex/AGENTS.md", detected: true,
         format: "markdown", max_bytes: 32768, bytes: 1824, shadow: false, drift: false, disk_hash: "disk", backup: .None })
     c.view.approvals.push(transfuse.Approval { id: "pair", code: "K7M4-9P2X", name: "server", os: "linux", arch: "arm64", expires_at: 252 })
-    c.view.machines.push(transfuse.Presence { id: "one", name: "desk", role: "full", os: "macos", arch: "arm64",
+    c.view.machines.push(transfuse.Presence { id: "one", name: "desk", os: "macos", arch: "arm64",
         last_seen: 0, last_seq: 0, online: true, revoked_at: .None })
     c.view.conflicts.push(transfuse.ConflictRow { id: "j", kind: "doc", entity_id: "agents-base", base_rev: 1,
         head_rev_at_detect: 2, author: "one", created_seq: 3 })
@@ -103,7 +103,7 @@ test "filter, optimistic switch, failure and approval confirmation" {
     let count = s.conn.pending.len()
     keypress(mut s,.{ code: 'A' })
     assert s.conn.pending.len() == count
-    keypress(mut s,.{ code: 'n' })
+    keypress(mut s,.{ code: 'y' })
     assert s.conn.pending[count].method == "machines.decide"
 }
 
@@ -113,8 +113,9 @@ test "skills golden rows keep the status column and move the inspector" {
     let _ = frame.draw { v => draw(mut s,mut v) }
     let row = "▍[x] review                     team/tools                abcdef0  ↑ Update"
     assert tui.golden_diff(row,frame.row(4)) is .None
-    assert tui.golden_diff(" review                                                     on for this machine",frame.row(18)) is .None
-    assert tui.golden_diff(" Space on/off  / filter  u update  a add  r sync  ? keys  q quit",frame.row(23)) is .None
+    assert tui.golden_diff(" review                                                     on for this machine",frame.row(17)) is .None
+    assert tui.golden_diff(" Machines  1/1 enabled   m toggle",frame.row(18)) is .None
+    assert tui.golden_diff(" Space on/off  m machines  / filter  u update  a add  r sync  ? keys  q quit",frame.row(23)) is .None
     frame.resize(120,36)
     let _ = frame.draw { v => draw(mut s,mut v) }
     assert tui.golden_diff("$row   │ review              on for this machine",frame.row(4)) is .None
@@ -221,4 +222,190 @@ test "subscription errors preserve the daemon message except for a version misma
     assert s.message == "Cannot read file"
     on_reply(mut s,.{ method: "view.subscribe", error: "Unsupported", code: -32007 })
     assert s.message.contains("same version")
+}
+
+test "skill machines modal toggles remote machines and reports fleet counts" {
+    let s = fixture()
+    s.conn.view.machines.push(transfuse.Presence { id: "two", name: "server", os: "linux", arch: "x86_64",
+        last_seen: 0, last_seq: 0, online: true, revoked_at: .None })
+    select_rows(mut s)
+    let frame = tui.TestApp.new<u8>(120,36)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert frame.contains("Machines  1/2 enabled") && frame.contains("m toggle")
+    keypress(mut s,.{ code: 'm' })
+    assert s.modal == "skill machines" && s.skill_id == "review"
+    let dialog = tui.TestApp.new<u8>(80,24)
+    let _ = dialog.draw { v => draw(mut s,mut v) }
+    assert dialog.contains("skill machines") && dialog.contains("server") && dialog.contains("[ ]")
+    keypress(mut s,.{ code: 'j' })
+    assert s.option == 1
+    keypress(mut s,.{ code: ' ' })
+    let sent = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+    let j = std.json.Value.parse(sent) ?? .Null
+    let params = j.get("params") ?? .Null
+    assert value(j,"method") == "skills.setEnabled"
+    assert value(params,"id") == "review" && value(params,"machine_id") == "two"
+    assert (params.get("enabled") ?? .Null).as_bool() ?? false
+    assert s.conn.enabled_on("review","two") && s.modal == "skill machines"
+    let data = std.json.Value.parse(r#"{"status":"applied"}"#) ?? .Null
+    on_reply(mut s,.{ method: "skills.setEnabled", entity: "review", data })
+    assert s.message == "Updated review."
+}
+
+test "remote TUI skill toggles wait for the hub while local toggles queue" {
+    let s = fixture()
+    s.conn.view.machines.push(transfuse.Presence { id: "two", name: "server", os: "linux", arch: "x86_64",
+        last_seen: 0, last_seq: 0, online: true, revoked_at: .None })
+    s.conn.view.sync.error = .Some("offline")
+    select_rows(mut s)
+    keypress(mut s,.{ code: 'm' })
+    keypress(mut s,.{ code: 'j' })
+    let before = s.conn.pending.len()
+    keypress(mut s,.{ code: ' ' })
+    assert s.conn.pending.len() == before
+    assert s.message == "Reconnect to the hub to change another machine's skills."
+    assert s.modal == "skill machines"
+    keypress(mut s,.{ code: 'k' })
+    keypress(mut s,.{ code: ' ' })
+    assert s.conn.pending.len() == before+1
+    assert s.conn.pending[before].machine == ""
+    keypress(mut s,.{ code: terminal.KEY_ESCAPE })
+    keypress(mut s,.{ code: '3' })
+    keypress(mut s,.{ code: 'j' })
+    keypress(mut s,.{ code: terminal.KEY_ENTER })
+    assert s.modal == "machine skills" && s.machine_id == "two"
+    let count = s.conn.pending.len()
+    keypress(mut s,.{ code: ' ' })
+    assert s.conn.pending.len() == count
+    assert s.message == "Reconnect to the hub to change another machine's skills."
+    keypress(mut s,.{ code: terminal.KEY_ESCAPE })
+    keypress(mut s,.{ code: 'k' })
+    keypress(mut s,.{ code: terminal.KEY_ENTER })
+    assert s.machine_id == "one"
+    keypress(mut s,.{ code: ' ' })
+    assert s.conn.pending.len() == count+1 && s.conn.pending[count].machine == ""
+}
+
+test "machines tab shows skill counts and opens machine skills" {
+    let s = fixture()
+    s.conn.view.machines.push(transfuse.Presence { id: "two", name: "server", os: "linux", arch: "x86_64",
+        last_seen: 0, last_seq: 0, online: true, revoked_at: .None })
+    s.conn.view.skills.push(transfuse.SkillRow { id: "lint", slug: "lint", kind: "custom", title: "Lint",
+        source_kind: .None, source: .None, version: .None, rev: 1, applied: true, enabled: false,
+        update: .None, error: .None, description: .None })
+    keypress(mut s,.{ code: '3' })
+    let frame = tui.TestApp.new<u8>(80,24)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert frame.contains("Skills") && frame.contains("1/2") && frame.contains("0/2")
+    keypress(mut s,.{ code: 'j' })
+    keypress(mut s,.{ code: terminal.KEY_ENTER })
+    assert s.modal == "machine skills" && s.machine_id == "two"
+    let dialog = tui.TestApp.new<u8>(80,24)
+    let _ = dialog.draw { v => draw(mut s,mut v) }
+    assert dialog.contains("machine skills") && dialog.contains("lint") && dialog.contains("[ ]")
+    keypress(mut s,.{ code: ' ' })
+    let first = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+    let j1 = std.json.Value.parse(first) ?? .Null
+    let p1 = j1.get("params") ?? .Null
+    assert value(j1,"method") == "skills.setEnabled" && value(p1,"id") == "review" && value(p1,"machine_id") == "two"
+    assert (p1.get("enabled") ?? .Null).as_bool() ?? false
+    keypress(mut s,.{ code: 'j' })
+    keypress(mut s,.{ code: ' ' })
+    let second = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+    let j2 = std.json.Value.parse(second) ?? .Null
+    let p2 = j2.get("params") ?? .Null
+    assert value(j2,"method") == "skills.setEnabled" && value(p2,"id") == "lint" && value(p2,"machine_id") == "two"
+}
+
+test "approval and invite are single-step without roles and revoke guards the last machine" {
+    let s = fixture()
+    keypress(mut s,.{ code: '3' })
+    keypress(mut s,.{ code: 'A' })
+    assert s.modal == "approve"
+    let frame = tui.TestApp.new<u8>(80,24)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert frame.contains("Approve server?  y confirm  Esc cancel")
+    let count = s.conn.pending.len()
+    keypress(mut s,.{ code: 'A' })
+    assert s.conn.pending.len() == count
+    keypress(mut s,.{ code: 'y' })
+    assert s.modal == "" && s.conn.pending[count].method == "machines.decide"
+    let decided = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+    let jd = std.json.Value.parse(decided) ?? .Null
+    let pd = jd.get("params") ?? .Null
+    assert value(jd,"method") == "machines.decide" && value(pd,"id") == "pair" && value(pd,"decision") == "approve"
+    assert (pd.get("role") ?? .Null).is_null()
+    keypress(mut s,.{ code: 'n' })
+    assert s.modal == "invite"
+    let invite = tui.TestApp.new<u8>(80,24)
+    let _ = invite.draw { v => draw(mut s,mut v) }
+    assert invite.contains("Enter create invite") && !invite.contains("node")
+    keypress(mut s,.{ code: '2' })
+    assert s.ttl == 3600
+    keypress(mut s,.{ code: terminal.KEY_ENTER })
+    assert s.modal == "" && s.conn.pending[count+1].method == "machines.invite"
+    let created = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+    let ji = std.json.Value.parse(created) ?? .Null
+    let pi = ji.get("params") ?? .Null
+    assert value(ji,"method") == "machines.invite" && num(pi,"ttl_seconds") == 3600
+    assert (pi.get("role") ?? .Null).is_null()
+    let t = fixture()
+    t.conn.view.machines[0].id = "other"
+    keypress(mut t,.{ code: '3' })
+    keypress(mut t,.{ code: 'X' })
+    assert t.modal == "" && t.message.contains("Cannot revoke the last active machine")
+}
+
+test "sign in copy and help have no role labels and base is always editable" {
+    let s = fixture()
+    s.conn.view.session.state = "signed_out"
+    s.code = "K7M4-9P2X"
+    let frame = tui.TestApp.new<u8>(80,24)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert frame.contains("Open transfuse on another machine, or run there")
+    assert frame.contains("transfuse machines approve K7M4-9P2X")
+    assert !frame.contains("--role") && !frame.contains("node") && !frame.contains("full")
+    keypress(mut s,.{ code: 'c' })
+    assert s.copy == "transfuse machines approve K7M4-9P2X"
+    let h = fixture()
+    h.modal = "help"
+    let dialog = tui.TestApp.new<u8>(80,24)
+    let _ = dialog.draw { v => draw(mut h,mut v) }
+    assert dialog.contains("m machines") && dialog.contains("Enter skills")
+    assert dialog.contains("A approve") && dialog.contains("n invite")
+    assert !dialog.contains("node") && !dialog.contains("full")
+    let a = fixture()
+    keypress(mut a,.{ code: '2' })
+    keypress(mut a,.{ code: 'b' })
+    assert a.handoff == "base"
+}
+
+test "audit cross-machine modals at standard sizes" {
+    for (cols,rows) in [(80u16,24u16),(120u16,36u16)] {
+        for mono in [false,true] {
+            for mode in 0..5 {
+                let s = fixture()
+                s.ascii = mono
+                s.conn.view.machines.push(transfuse.Presence { id: "two", name: "server", os: "linux", arch: "x86_64",
+                    last_seen: 0, last_seq: 0, online: false, revoked_at: .None })
+                s.conn.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "two", skill_id: "review", enabled: false })
+                if mode >= 2 { s.tab = 3 }
+                select_rows(mut s)
+                if mode == 0 { s.skill_id = "review"; s.modal = "skill machines" }
+                else if mode == 1 { s.skill_id = "review"; s.modal = "details" }
+                else if mode == 2 { s.machine_id = "two"; s.modal = "machine skills" }
+                else if mode == 3 { s.modal = "invite" }
+                else { s.modal = "help" }
+                let frame = if mono { tui.TestApp.new_mono<u8>(cols,rows) } else { tui.TestApp.new<u8>(cols,rows) }
+                let _ = frame.draw { v => draw(mut s,mut v) }
+                let issues = tui.audit_frame(frame.rt.view.decl,frame.rt.laid,frame.rt.grid)
+                assert issues.len() == 0
+                if mode == 0 { assert frame.contains("skill machines") && frame.contains("[ ]") && frame.contains("server") }
+                else if mode == 1 { assert frame.contains("Machines  1/2 enabled") }
+                else if mode == 2 { assert frame.contains("machine skills") && frame.contains("review") }
+                else if mode == 3 { assert frame.contains("Enter create invite") }
+                else { assert frame.contains("Enter skills") && frame.contains("A approve") }
+            }
+        }
+    }
 }

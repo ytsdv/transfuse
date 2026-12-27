@@ -15,12 +15,20 @@ fn source(r: transfuse.SkillRow) -> str {
 fn skill_row(s: App, mut v: ui.View<Msg>, k: Skin, r: transfuse.SkillRow) {
     let selected = r.id == s.selected
     let st = v.style(row_style(k,selected))
+    let (fleet_on, fleet_total) = s.conn.skill_fleet_counts(r.id)
     v.row(r.id,ui.Box { style: st, ..row() }) { mut v =>
         machine_switch(mut v,"enabled",r.slug,s.conn.enabled(r),k,.Toggle(r.id.clone()))
         let label = v.style(text_style(.Code,k.base.text))
         v.text_box("slug",fit(r.slug,17),.Fixed(138.0),.Hug,label)
         let src = v.style(text_style(.Small,k.base.muted))
         v.text_box("source",fit(source(r),17),.Fill,.Hug,src)
+        if fleet_total > 0 {
+            let pill = v.style(ui.Style {
+                font: Type.Small.font(), color: .Some(k.base.muted), bg: .Some(k.base.subtle.with_alpha(0.18)),
+                radius: 4.0, pad: ui.Insets.xy(5.0,1.0)
+            })
+            v.text_box("fleet","$fleet_on/$fleet_total",.Hug,.Hug,pill)
+        }
         ink(mut v,"version",fit(version(r.version ?? "r${r.rev}"),9),.CodeSmall,k.base.muted)
         let state = s.conn.status(r)
         status(mut v,"status",state,k)
@@ -138,6 +146,34 @@ fn inspector(s: App, mut v: ui.View<Msg>, k: Skin) {
                     ink(mut v,"scope","Updates every machine",.Small,k.base.muted)
                 }
             }
+            let offline = link(s) is .Broken
+            let has_remote = false
+            for m in s.conn.view.machines {
+                if m.revoked_at is .None && m.id != s.conn.view.session.machine_id { has_remote = true }
+            }
+            let blocked = offline && has_remote
+            divider(mut v,"machines-edge",k)
+            v.row("machines-head",row()) { mut v =>
+                ink(mut v,"label","Enabled on machines",.Heading,k.base.text)
+                space(mut v)
+                btn(mut v,"all","All",k,.SetAllForSkill { id: r.id.clone(), enabled: true },blocked)
+                btn(mut v,"none","None",k,.SetAllForSkill { id: r.id.clone(), enabled: false },blocked)
+            }
+            for m in s.conn.view.machines {
+                if m.revoked_at is .Some(_) { continue }
+                let local = m.id == s.conn.view.session.machine_id
+                let tone: SwitchTone = if local { .Local } else { .Remote }
+                let disabled = offline && !local
+                v.row("machine-${m.id}",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.col("info",ui.Box { gap: 2.0 }) { mut v =>
+                        let name = if local { "${fit(m.name,16)} · This machine" } else { fit(m.name,22) }
+                        ink(mut v,"name",name,.Strong,if local { k.machine_ink } else { k.base.text })
+                        let seen = if m.online { "Online" } else { age(s.now,m.last_seen) }
+                        ink(mut v,"meta","${m.os} ${m.arch} · $seen",.Small,k.base.muted)
+                    }
+                    machine_switch(mut v,"toggle",m.name,s.conn.enabled_on(r.id,m.id),k,.ToggleOn { id: r.id.clone(), machine: m.id.clone() },tone,disabled)
+                }
+            }
             divider(mut v,"meta",k)
             for (key,text) in [("Source",r.source.clone() ?? source(r)),("Path",val(d,"subpath")),("Follows",val(d,"track_ref")),
                 ("Bundle SHA",val(d,"bundle_hash")),("Revision","r${r.rev}")] {
@@ -168,7 +204,7 @@ fn add_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {
     field(mut v,"source","owner/repo@ref or Git URL",s.source,k)
     v.on_key(.Enter,.{},.Find)
     v.row("find",row()) { mut v =>
-        if full(s) { btn(mut v,"folder","Publish folder",k,.Show("publish")) }
+        btn(mut v,"folder","Publish folder",k,.Show("publish"))
         space(mut v)
         if pending(s,"skills.inspect") { ui.kit.spinner(mut v,"spinner",12.0,k.base.muted) }
         btn(mut v,"find","Find",k,.Find,pending(s,"skills.inspect") || s.source.value == "")

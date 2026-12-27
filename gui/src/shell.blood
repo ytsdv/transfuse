@@ -35,7 +35,6 @@ fn strip(s: App, mut v: ui.View<Msg>, k: Skin) {
     let left = if std.os.target() is .MacOs { 88.0f32 } else { 16.0f32 }
     v.row("strip",ui.Box { pad: ui.Insets { left, right: 16.0 }, ..row(STRIP_H) }) { mut v =>
         ink(mut v,"machine",fit(local_name(s),18),.Heading,k.machine_ink)
-        ink(mut v,"role",if full(s) { "Full" } else { "Node" },.Small,k.base.muted)
         line(mut v,"line",link(s),k)
         let id = v.scope_id().child("host")
         ink(mut v,"host",fit(host(session.hub),24),.Body,k.base.text)

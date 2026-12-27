@@ -34,9 +34,8 @@ fn pair_card(s: App, mut v: ui.View<Msg>, k: Skin, a: transfuse.Approval) {
     ink(mut v,"check","Check that ${fit(a.name,32)} shows the same code.",.Body,k.base.text)
     v.row("actions",row()) { mut v =>
         space(mut v)
-        btn(mut v,"deny","Deny",k,.Decide { id: a.id.clone(), decision: "deny", role: "node" })
-        btn(mut v,"full","Approve as full",k,.Decide { id: a.id.clone(), decision: "approve", role: "full" })
-        commit_button(mut v,"node","Approve as node",k,.Decide { id: a.id.clone(), decision: "approve", role: "node" })
+        btn(mut v,"deny","Deny",k,.Decide { id: a.id.clone(), decision: "deny" })
+        commit_button(mut v,"approve","Approve",k,.Decide { id: a.id.clone(), decision: "approve" })
     }
     divider(mut v,"pair-edge",k)
 }
@@ -46,25 +45,86 @@ fn cell(mut v: ui.View<Msg>, key: str, text: str, w: f32, color: ui.Color) {
     v.text_box(key,text,.Fixed(w),.Hug,st)
 }
 
+fn selected_machine(s: App) -> Option<transfuse.Presence> {
+    for m in s.conn.view.machines {
+        if m.id == s.machine && m.revoked_at is .None { return .Some(m.clone()) }
+    }
+    for m in s.conn.view.machines {
+        if m.revoked_at is .None { return .Some(m.clone()) }
+    }
+    .None
+}
+
 fn machine_row(s: App, mut v: ui.View<Msg>, k: Skin, m: transfuse.Presence) {
     let local = m.id == s.conn.view.session.machine_id
     let behind = s.conn.view.sync.seq - m.last_seq
-    let st = v.style(row_style(k,s.machine == m.id))
+    let active = m.revoked_at is .None
+    let st = v.style(row_style(k,active && s.machine == m.id))
     v.row(m.id,ui.Box { style: st, ..row() }) { mut v =>
-        let label = if local { "${fit(m.name,12)} · This machine" } else { fit(m.name,24) }
+        let label = if local { "${fit(m.name,8)} · This machine" } else { fit(m.name,18) }
         v.text_box("name",label,.Fill,.Hug,v.style(text_style(.Strong,if local { k.machine_ink } else { k.base.text })))
-        cell(mut v,"role",m.role,55.0,k.base.text)
-        cell(mut v,"system",fit("${m.os} ${m.arch}",16),112.0,k.base.muted)
-        if m.revoked_at is .Some(at) { cell(mut v,"removed","Removed ${age(s.now,at)}",222.0,k.base.muted) }
-        else {
-            cell(mut v,"seen",if m.online { "Online" } else { age(s.now,m.last_seen) },88.0,k.base.muted)
-            cell(mut v,"behind",if behind > 0 { "$behind" } else { "" },52.0,k.base.text)
-            if !local && full(s) { btn(mut v,"more","More…",k,.More(m.id.clone())) }
-            else { v.spacer("end",.Fixed(60.0),.Fixed(1.0)) }
+        cell(mut v,"system",fit("${m.os} ${m.arch}",14),84.0,k.base.muted)
+        if active {
+            let total = s.conn.view.skills.len()
+            cell(mut v,"skills","${s.conn.machine_skill_count(m.id)}/$total skills",66.0,k.base.muted)
+            cell(mut v,"seen",if m.online { "Online" } else { age(s.now,m.last_seen) },56.0,k.base.muted)
+            cell(mut v,"behind",if behind > 0 { "$behind" } else { "" },36.0,k.base.text)
+            if !local && active_count(s) > 1 { btn(mut v,"more","More…",k,.More(m.id.clone())) }
+            else { v.spacer("end",.Fixed(52.0),.Fixed(1.0)) }
+        } else {
+            let style = v.style(text_style(.Small,k.base.muted))
+            v.text_box("removed","Removed ${age(s.now,m.revoked_at ?? 0)}",.Fill,.Hug,style)
         }
     }
-    if s.menu == m.id && !local && m.revoked_at is .None {
-        ui.kit.menu(mut v,"menu",["Revoke"],k.mode) { _ => .Revoke(m.id.clone()) }
+    if active {
+        v.on_click(.SelectMachine(m.id.clone()))
+        if s.menu == m.id && !local && active_count(s) > 1 {
+            ui.kit.menu(mut v,"menu",["Revoke"],k.mode) { _ => .Revoke(m.id.clone()) }
+        }
+    }
+}
+
+fn machine_inspector(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let .Some(m) = selected_machine(s) else { return }
+    let local = m.id == s.conn.view.session.machine_id
+    let offline = link(s) is .Broken
+    let tone: SwitchTone = if local { .Local } else { .Remote }
+    let remote_disabled = !local && offline
+    v.scroll("detail",ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        ink(mut v,"name",fit(m.name,24),.Title,if local { k.machine_ink } else { k.base.text })
+        let seen = if m.online { "Online" } else { age(s.now,m.last_seen) }
+        ink(mut v,"system",fit("${m.os} ${m.arch}",20),.Small,k.base.muted)
+        ink(mut v,"seen",seen,.Small,k.base.muted)
+        if !local && !m.online {
+            v.col("offline-note",ui.Box { gap: 0.0 }) { mut v =>
+                body(mut v,"Offline — changes apply when ${m.name} reconnects.",k.base.muted,.Small)
+            }
+        }
+        if !local && offline {
+            v.col("hub-note",ui.Box { gap: 0.0 }) { mut v =>
+                body(mut v,"Offline — remote changes require hub connectivity.",k.warn,.Small)
+            }
+        }
+        v.row("actions",row()) { mut v =>
+            btn(mut v,"all","All",k,.SetAllForMachine { machine: m.id.clone(), enabled: true },remote_disabled)
+            btn(mut v,"none","None",k,.SetAllForMachine { machine: m.id.clone(), enabled: false },remote_disabled)
+            space(mut v)
+            ink(mut v,"count","${s.conn.machine_skill_count(m.id)}/${s.conn.view.skills.len()} skills",.Small,k.base.muted)
+        }
+        divider(mut v,"edge",k)
+        for r in s.conn.view.skills {
+            v.row("skill-${r.id}",row(30.0)) { mut v =>
+                machine_switch(mut v,"toggle",r.slug,s.conn.enabled_on(r.id,m.id),k,.ToggleOn { id: r.id.clone(), machine: m.id.clone() },tone,remote_disabled)
+                let label = v.style(text_style(.Code,k.base.text))
+                v.text_box("slug",fit(r.slug,22),.Fill,.Hug,label)
+                let (on, total) = s.conn.skill_fleet_counts(r.id)
+                if total > 0 { ink(mut v,"fleet","$on/$total",.Small,k.base.muted) }
+            }
+        }
+        if !local && active_count(s) > 1 {
+            divider(mut v,"revoke-edge",k)
+            btn(mut v,"revoke","Revoke ${fit(m.name,18)}…",k,.Revoke(m.id.clone()))
+        }
     }
 }
 
@@ -74,28 +134,30 @@ fn machines(s: App, mut v: ui.View<Msg>, k: Skin) {
         v.row("title",row()) { mut v =>
             ink(mut v,"name","Machines",.Title,k.base.text)
             space(mut v)
-            if full(s) { btn(mut v,"invite","Create invite",k,.Show("invite")) }
+            btn(mut v,"invite","Create invite",k,.Show("invite"))
         }
         divider(mut v,"edge",k)
-        if full(s) && oldest(s) is .Some(a) { pair_card(s,mut v,k,a) }
+        if oldest(s) is .Some(a) { pair_card(s,mut v,k,a) }
         v.row("columns",ui.Box { pad: ui.Insets.xy(8.0,0.0), ..row() }) { mut v =>
             v.text_box("machine","Machine",.Fill,.Hug,v.style(text_style(.Heading,k.base.muted)))
-            cell(mut v,"role","Role",55.0,k.base.muted)
-            cell(mut v,"system","System",112.0,k.base.muted)
-            cell(mut v,"seen","Seen",88.0,k.base.muted)
-            cell(mut v,"behind","Behind",120.0,k.base.muted)
+            cell(mut v,"system","System",84.0,k.base.muted)
+            cell(mut v,"skills","Skills",66.0,k.base.muted)
+            cell(mut v,"seen","Seen",56.0,k.base.muted)
+            cell(mut v,"behind","Behind",104.0,k.base.muted)
         }
-        if !full(s) {
-            machine_row(s,mut v,k,transfuse.Presence { id: view.session.machine_id.clone(), name: local_name(s),
-                role: "node", os: "Local", arch: "", online: !(link(s) is .Broken), last_seq: view.sync.seq,
-                last_seen: view.sync.last_ok ?? 0, revoked_at: .None })
-        } else {
-            for m in view.machines { if m.revoked_at is .None { machine_row(s,mut v,k,m) } }
-            let first = true
-            for m in view.machines {
-                if m.revoked_at is .None { continue }
-                if first { divider(mut v,"revoked",k); first = false }
-                machine_row(s,mut v,k,m)
+        for m in view.machines { if m.revoked_at is .None { machine_row(s,mut v,k,m) } }
+        let first = true
+        for m in view.machines {
+            if m.revoked_at is .None { continue }
+            if first { divider(mut v,"revoked",k); first = false }
+            machine_row(s,mut v,k,m)
+        }
+    }
+    if s.wide() {
+        if selected_machine(s) is .Some(_) {
+            let st = v.style(ui.Style { bg: .Some(k.base.surface), pad: ui.Insets.all(16.0) })
+            v.col("machine_inspector",ui.Box { w: .Fixed(INSPECTOR_W), h: .Fill, style: st }) { mut v =>
+                machine_inspector(s,mut v,k)
             }
         }
     }
@@ -103,8 +165,6 @@ fn machines(s: App, mut v: ui.View<Msg>, k: Skin) {
 
 fn invite_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {
     if s.invite == "" {
-        ink(mut v,"role","Role",.Heading,k.base.text)
-        ui.kit.segments(mut v,"roles",["Node","Full"],s.role,220.0,k.mode) { i => .Role(i) }
         ink(mut v,"ttl","Lasts",.Heading,k.base.text)
         ui.kit.segments(mut v,"times",["10m","1h","24h"],s.ttl,280.0,k.mode) { i => .Ttl(i) }
         btn(mut v,"create","Create",k,.Invite,pending(s,"machines.invite"))
@@ -176,7 +236,7 @@ fn sign_in(s: App, mut v: ui.View<Msg>, k: Skin) {
     if s.step == "code" {
         field(mut v,"code","BOOT-… or INV-…",s.code,k)
         v.on_key(.Enter,.{},.Login("redeem"))
-        body(mut v,"For the first machine, use the BOOT- code in the hub log within 15 minutes. After it expires, run transfuse serve invite --role full on the hub.",k.base.muted)
+        body(mut v,"For the first machine, use the BOOT- code in the hub log within 15 minutes. After it expires, run transfuse serve invite on the hub.",k.base.muted)
         btn(mut v,"connect","Connect",k,.Login("redeem"),pending(s,"login.redeem"))
     } else if s.step == "denied" || s.step == "expired" {
         ink(mut v,"reason",if s.step == "denied" { "The request was denied on another machine." } else { "This code expired." },.Body,k.warn)
@@ -187,8 +247,8 @@ fn sign_in(s: App, mut v: ui.View<Msg>, k: Skin) {
             return
         }
         pair_code(mut v,s.pair,k)
-        body(mut v,"On a full machine, check that transfuse shows this code. Or run the command below.",k.base.muted)
-        let command = "transfuse machines approve ${s.pair} --role node"
+        body(mut v,"On another machine, check that transfuse shows this code. Or run the command below.",k.base.muted)
+        let command = "transfuse machines approve ${s.pair}"
         v.row("command",row()) { mut v =>
             ink(mut v,"cli",command,.Code,k.base.text)
             btn(mut v,"copy",if s.copied > s.now { "Copied" } else { "Copy" },k,.Copy(command.clone()))

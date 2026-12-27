@@ -28,16 +28,15 @@ fn machines(s: App, mut v: tui.View<u8>) {
     }
     let name = if s.width < 80 { 15u64 } else { 20u64 }
     let system = if s.width < 80 { 12u64 } else { 18u64 }
+    let skills_w = if s.width < 80 { 7u64 } else { 8u64 }
     v.row(.{ width: .Fill, height: fixed(1) }) { v =>
         cell(mut v," Machine",name+1)
-        cell(mut v,"Role",7)
+        cell(mut v,"Skills",skills_w)
         cell(mut v,"System",system)
         cell(mut v,"Last seen",16)
         cell(mut v,"Synced to")
     }
-    if data.session.role == "node" {
-        cell(mut v," ${data.session.name ?? s.name.clone()}   node   this machine   ${data.sync.seq}",0,v.theme().accent)
-    }
+    let total = data.skills.len()
     let from = start(s.index,cap)
     for i in from..std.num.min(from+cap,s.rows.len()) {
         let r = data.machines[s.rows[i]]
@@ -48,10 +47,11 @@ fn machines(s: App, mut v: tui.View<u8>) {
             else if here { "this machine" } else if r.online { "online" }
             else { "${transfuse.client.Status.Offline.mark(s.ascii)} ${age(r.last_seen,s.now)}" }
         let pen = if here { v.theme().accent } else if r.revoked_at is .Some(_) { v.theme().danger } else { v.theme().text }
+        let enabled = if r.revoked_at is .Some(_) { "" } else { "${s.conn.machine_skill_count(r.id)}/$total" }
         v.row(.{ width: .Fill, height: fixed(1) }) { v =>
             bar(mut v,s,i == s.index)
             cell(mut v,r.name,name,pen)
-            cell(mut v,r.role,7)
+            cell(mut v,enabled,skills_w)
             cell(mut v,"${r.os} ${r.arch}",system)
             cell(mut v,status,16,pen)
             cell(mut v,if r.revoked_at is .Some(_) { "" } else { seq.clone() })

@@ -31,16 +31,13 @@ fn edited_manifest(c: Client, items: std.json.Value) -> str needs { SyncBackend 
 fn admin(c: Client, method: str, j: std.json.Value, op: str) -> str
 needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
-    if c.session.auth.role != "full" { fail forbidden() }
     let id = field(j,"id")
     if method != "machines.invite" && !safe_name(id) { fail bad("Invalid ID") }
     if method == "conflicts.get" || method == "conflicts.file" { return conflict_details(c,j,method == "conflicts.file")? }
     let body = "{}"
     let path = match method {
         "machines.invite" => {
-            let role = required(j,"role")?
-            role_check(role)?
-            body = "{\"role\":\"$role\",\"ttl\":${number(j,"ttl_seconds",600)}}"
+            body = "{\"ttl\":${number(j,"ttl_seconds",600)}}"
             "/invites"
         },
         "machines.revoke" => "/machines/$id/revoke",
@@ -50,9 +47,6 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             let code = ""
             for pair in cached_snapshot()?.pending_pairs { if pair.pair_id == id && pair.expires_at > now() { code = pair.code.clone() } }
             if code == "" { fail Problem { status: 410, message: "Request expired" } }
-            let role = field(j,"role","node")
-            role_check(role)?
-            body = "{\"role\":\"$role\"}"
             "/pair/$code/$decision"
         },
         "conflicts.resolve" => {
@@ -109,8 +103,14 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         "skills.get" => return skill_details(c,id)?,
         "skills.setEnabled" => {
             let .Some(on) = (j.get("enabled") ?? .Null).as_bool() else { fail bad("Expected enabled") }
-            set_enabled(c,id,on,op)?
-            send_pending(c)?
+            let machine_id = field(j, "machine_id")
+            if machine_id == "" || machine_id == c.session.auth.machine_id {
+                set_enabled(c,id,on,op)?
+                send_pending(c)?
+            } else {
+                set_remote_enabled(c,machine_id,id,on,op)?
+                sync(c)?
+            }
         },
         "skills.inspect" => {
             let raw = required(j,"source")?

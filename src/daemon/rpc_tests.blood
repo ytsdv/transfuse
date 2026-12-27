@@ -37,9 +37,18 @@ test "conflict parts keep literal delimiters, line endings and clean edits" {
     assert result[3].theirs == "w" && result[3].resolved is .None
 }
 
-test "instruction ranges include the separator and the MDC header" {
-    let row = segments(registry("/home","","")[3],"a\n","é\nb\n")
-    assert row.header_lines == 4 && row.base_lines == 2 && row.local_lines == 2
+test "instruction ranges use headerless markdown and accurate empty parts" {
+    let specs = registry("/home","","")
+    let row = segments(specs[3],"a\n","é\nb\n")
+    assert row.header_lines == 3 && row.base_lines == 2 && row.local_lines == 2
+    let plain = segments(specs[1], "a\n", "é\nb\n")
+    assert plain.header_lines == 0 && plain.base_lines == 2 && plain.local_lines == 2
+    let only_base = segments(specs[1], "a\n", "")
+    assert only_base.header_lines == 0 && only_base.base_lines == 1 && only_base.local_lines == 0
+    let only_local = segments(specs[1], "", "é\nb\n")
+    assert only_local.header_lines == 0 && only_local.base_lines == 0 && only_local.local_lines == 2
+    let empty = segments(specs[3], "", "")
+    assert empty.header_lines == 3 && empty.base_lines == 0 && empty.local_lines == 0
 }
 
 test "skill summaries use metadata then prose" {
@@ -53,7 +62,7 @@ test "outbox reports retries and clears only failed changes" {
         let home = std.test.TempDir.new()?
         defer home.close_quiet()
         local_schema()?
-        let auth = Credentials { machine_id: "one", role: "full", token: "secret" }
+        let auth = Credentials { machine_id: "one", token: "secret" }
         let c = Client { root: home.path(), home: home.path(), session: Session { url: "loop", auth }, agents: [] }
         let d = Daemon { client: c.clone() }
         queue_base(0,"pending","first")?
@@ -84,8 +93,61 @@ test "outbox reports retries and clears only failed changes" {
     }
 }
 
+test "skills.setEnabled queues locally offline and sends remote toggles live only" {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let a = first()?
+        let b = decode<Credentials>(enroll(Device { name: "two", os: "linux", arch: "arm64" })?.text())?
+        provide { Loopback(home.clone()) } {
+            let _ = checked(SyncBackend.send(request("POST", "/skills", a.token, body: "{\"slug\":\"demo\"}"))?)?
+            provide { sql.sqlite.Memory } {
+                local_schema()?
+                let c = Client { root: "$home/client", home: home.clone(), session: Session { url: "loop", auth: b }, agents: [] }
+                use_account(c)?
+                sync(c)?
+                let remote = decode<std.json.Value>("{\"id\":\"demo\",\"machine_id\":\"${a.machine_id}\",\"enabled\":true}")?
+                let failed = try {
+                    provide { Offline } { let _ = operation(c, "skills.setEnabled", remote, "remote-offline")? }
+                    false
+                } catch {
+                    Problem { status, .. } => { assert status == 503; true },
+                    _ => ?,
+                }
+                assert failed
+                assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
+                assert sql"SELECT count(*) FROM toggles".scalar<i64>()? == 0
+                let _ = operation(c, "skills.setEnabled", remote, "remote-online")?
+                assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
+                assert sql"SELECT count(*) FROM toggles".scalar<i64>()? == 0
+                let snap = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?
+                let remote_on = false
+                for t in snap.machine_toggles ?? [] {
+                    if t.machine_id == a.machine_id && t.skill_id == "demo" { remote_on = t.enabled == 1 }
+                }
+                assert remote_on
+                let local = decode<std.json.Value>("{\"id\":\"demo\",\"enabled\":true}")?
+                provide { Offline } {
+                    let _ = operation(c, "skills.setEnabled", local, "local-offline")?
+                    assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 1
+                    assert sql"SELECT enabled FROM toggles WHERE skill_id='demo'".scalar<i64>()? == 1
+                }
+                sync(c)?
+                assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
+                let snap2 = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?
+                let self_on = false
+                for t in snap2.machine_toggles ?? [] {
+                    if t.machine_id == c.session.auth.machine_id && t.skill_id == "demo" { self_on = t.enabled == 1 }
+                }
+                assert self_on
+            }
+        }
+    }
+}
+
 fn daemon_fixture(home: str) -> Daemon {
-    let auth = Credentials { machine_id: "one", role: "full", token: "secret" }
+    let auth = Credentials { machine_id: "one", token: "secret" }
     Daemon { client: Client { home: home.clone(), root: home.clone(), session: Session { url: "loop", auth }, agents: [] } }
 }
 
@@ -165,7 +227,7 @@ test "skills.check queues a lookup and backs off after an upstream failure" {
     }
 }
 
-test "a full machine publishes a superseding commit and clears requests for the current head" {
+test "upstream updates publish directly from any peer" {
     provide { Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
@@ -183,19 +245,13 @@ test "a full machine publishes a superseding commit and clears requests for the 
             let _ = api(c,"POST","/skills","{\"slug\":\"demo\",\"kind\":\"upstream\",\"upstream\":${std.json.encode(source)}}")?
             provide { sql.sqlite.Memory } {
                 local_schema()?
-                for _i in 0..2 {
-                    let _ = api(c,"PUT","/skills/demo/upstream",r#"{"resolved_commit":"superseded","upstream_folder_hash":"oldtree"}"#)?
-                    sync(c)?
-                    let pending = cached_snapshot()?.requests ?? []
-                    assert pending.len() == 1
-                    let .Some(s) = source_for("demo")? else { fail bad("Missing source") }
-                    fulfill_request(c,s,pending[0])?
-                    sync(c)?
-                    let snapshot = cached_snapshot()?
-                    assert (snapshot.requests ?? []).len() == 0
-                    assert (snapshot.upstream_sources ?? [])[0].resolved_commit == latest
-                    assert load_skill("demo")?.rev == 1
-                }
+                sync(c)?
+                let .Some(s) = source_for("demo")? else { fail bad("Missing source") }
+                let result = check_one(c,s,true)?
+                assert result.status == "updated"
+                sync(c)?
+                assert load_skill("demo")?.rev == 1
+                assert (cached_snapshot()?.upstream_sources ?? [])[0].resolved_commit == latest
             }
         }
     }

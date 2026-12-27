@@ -51,7 +51,6 @@ fn ranked(s: App) -> Vec<Item> {
     for m in s.conn.view.machines { items.push(Item { tab: .Machines, id: m.id.clone(), label: m.name.clone(), kind: "Machine" }) }
     items.push(Item { tab: .Settings, id: "", label: "Settings", kind: "Command" })
     for label in ["Toggle theme","Sync now","Add skill","Create invite"] {
-        if label == "Create invite" && !full(s) { continue }
         items.push(Item { tab: .Sync, id: "", label: label.clone(), kind: "Command" })
     }
     let labels: Vec<str> = []
@@ -114,6 +113,46 @@ fn modify(mut s: App, id: str, toggle: bool) {
     }
 }
 
+fn send_on(mut s: App, id: str, machine: str, enabled: bool) {
+    if machine == s.conn.view.session.machine_id {
+        send(mut s,"skills.setEnabled","{\"id\":${q(id)},\"enabled\":${enabled}}",true)
+    } else {
+        send(mut s,"skills.setEnabled","{\"id\":${q(id)},\"enabled\":${enabled},\"machine_id\":${q(machine)}}",true)
+    }
+}
+
+fn toggle_on(mut s: App, id: str, machine: str) {
+    if machine != s.conn.view.session.machine_id && link(s) is .Broken {
+        report(mut s,"Reconnect to the hub to change another machine's skills.")
+        return
+    }
+    send_on(mut s,id,machine,!s.conn.enabled_on(id,machine))
+}
+
+fn set_all_for_skill(mut s: App, id: str, enabled: bool) {
+    let offline = link(s) is .Broken
+    let skipped = false
+    for m in s.conn.view.machines {
+        if m.revoked_at is .Some(_) { continue }
+        if s.conn.enabled_on(id,m.id) == enabled { continue }
+        let local = m.id == s.conn.view.session.machine_id
+        if !local && offline { skipped = true; continue }
+        send_on(mut s,id,m.id.clone(),enabled)
+    }
+    if skipped { report(mut s,"Reconnect to the hub to change another machine's skills.") }
+}
+
+fn set_all_for_machine(mut s: App, machine: str, enabled: bool) {
+    if machine != s.conn.view.session.machine_id && link(s) is .Broken {
+        report(mut s,"Reconnect to the hub to change another machine's skills.")
+        return
+    }
+    for row in s.conn.view.skills {
+        if s.conn.enabled_on(row.id,machine) == enabled { continue }
+        send_on(mut s,row.id.clone(),machine,enabled)
+    }
+}
+
 fn add(mut s: App) {
     if s.inspected != s.source.value.trim() || val(s.inspection,"commit") == "" { return }
     let rows = s.inspection.get("candidates") ?? .Null
@@ -150,7 +189,7 @@ fn save(mut s: App, pane: str) {
     } else if pane == "local" && dirty(s.local) {
         s.local.submitting = .Some(s.local.text.clone())
         send(mut s,"agents.saveLocal","{\"local_hash\":${q(s.local.stamp)},\"text\":${q(s.local.text)}}",true)
-    } else if pane == "base" && full(s) && dirty(s.base) {
+    } else if pane == "base" && dirty(s.base) {
         s.base.submitting = .Some(s.base.text.clone())
         send(mut s,"agents.saveBase","{\"base_rev\":${s.base.stamp},\"text\":${q(s.base.text)}}",true)
     }
@@ -166,7 +205,7 @@ fn has_decisions(r: transfuse.client.Resolver) -> bool {
 fn confirm(mut s: App, mut cmds: ui.Cmds<Msg>) {
     match s.panel {
         "discard" => send(mut s,"outbox.clear","{\"confirmed_ids\":${std.json.encode(s.confirmed_ids)}}",true),
-        "revoke" => if s.confirm != s.conn.view.session.machine_id { send(mut s,"machines.revoke",by_id(s.confirm),true) },
+        "revoke" => if s.confirm != s.conn.view.session.machine_id && active_count(s) > 1 { send(mut s,"machines.revoke",by_id(s.confirm),true) },
         "drop" => send(mut s,"conflicts.abandon",by_id(s.resolver.id),true),
         "leave" => clear_edit(mut s),
         "quit" => cmds.quit(),
@@ -193,7 +232,7 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Tick => s.check_editor = true,
         .Poll => {},
-        .Resize { width } => { s.width = width; if s.wide() && s.panel == "inspector" { close_panel(mut s) } },
+        .Resize { width } => { s.width = width; if s.wide() && (s.panel == "inspector" || s.panel == "machine_inspector") { close_panel(mut s) } },
         .Theme { mode } => s.skin = Skin.of(mode),
         .Motion => s.reduced = !s.reduced,
         .SaveEditor => s.save_editor = true,
@@ -220,7 +259,7 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Copy { text } => s.clipboard = move text,
         .Sync => if !s.conn.view.sync.running { send(mut s,"sync.run","{}",true) },
-        .New => if s.tab is .Machines && full(s) { show(mut s,"invite") } else { show(mut s,"add") },
+        .New => if s.tab is .Machines { show(mut s,"invite") } else { show(mut s,"add") },
         .Filter => {
             if !(s.tab is .Skills) { navigate(mut s,.Skills) }
             cmds.focus(ui.Id.root().child("root").child("shell").child("body").child("skills").child("filter"))
@@ -251,6 +290,14 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if !s.wide() { s.panel = "inspector" }
         },
         .Toggle { id } => modify(mut s,id,true),
+        .ToggleOn { id, machine } => toggle_on(mut s,id,machine),
+        .SetAllForSkill { id, enabled } => set_all_for_skill(mut s,id,enabled),
+        .SetAllForMachine { machine, enabled } => set_all_for_machine(mut s,machine,enabled),
+        .SelectMachine { id } => {
+            s.machine = id.clone()
+            s.menu = ""
+            if !s.wide() { show(mut s,"machine_inspector") }
+        },
         .Update { id } => modify(mut s,id,false),
         .Find => {
             s.inspected = s.source.value.trim()
@@ -283,18 +330,16 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let a = s.conn.view.targets[s.target]
             send(mut s,"agents.recover","{\"target\":${q(a.id)},\"disk_hash\":${q(a.disk_hash)},\"local_hash\":${q(s.local.stamp)},\"choice\":${q(choice)}}",true)
         },
-        .Role { index } => s.role = index,
         .Ttl { index } => s.ttl = index,
         .Invite => {
-            let role = if s.role == 0 { "node" } else { "full" }
             let ttl = [600i64,3600,86400][s.ttl]
-            send(mut s,"machines.invite","{\"role\":\"$role\",\"ttl_seconds\":$ttl}",true)
+            send(mut s,"machines.invite","{\"ttl_seconds\":$ttl}",true)
         },
-        .Decide { id, decision, role } => {
-            if oldest(s) is .Some(a) && a.id == id && !pending(s,"machines.decide") { send(mut s,"machines.decide","{\"id\":${q(a.id)},\"decision\":${q(decision)},\"role\":${q(role)}}",true) }
+        .Decide { id, decision } => {
+            if oldest(s) is .Some(a) && a.id == id && !pending(s,"machines.decide") { send(mut s,"machines.decide","{\"id\":${q(a.id)},\"decision\":${q(decision)}}",true) }
         },
         .More { id } => if id == "targets" { s.picker = !s.picker } else { s.menu = if s.menu == id { "" } else { move id } },
-        .Revoke { id } => if id != s.conn.view.session.machine_id { show(mut s,"revoke"); s.confirm = move id },
+        .Revoke { id } => if id != s.conn.view.session.machine_id && active_count(s) > 1 { show(mut s,"revoke"); s.confirm = move id },
         .Confirm => confirm(mut s,mut cmds),
         .Retry { id } => send(mut s,"outbox.retry",by_id(id),true),
         .Resolve { id } => {

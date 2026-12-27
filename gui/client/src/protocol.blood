@@ -61,7 +61,7 @@ pub struct Entry { pub path: str, pub hash: str, pub exec: bool = false }
 pub struct Discovery { pub id: str, pub fingerprint: str, pub path: str, pub source_kind: str, pub source: str, pub plugin_id: str, pub slug: str }
 
 @derive(sql.Row, std.Json)
-pub struct Presence { pub id: str, pub name: str, pub os: str, pub arch: str, pub role: str, pub last_seen: i64, pub last_seq: i64, pub revoked_at: Option<i64>, pub online: bool }
+pub struct Presence { pub id: str, pub name: str, pub os: str, pub arch: str, pub last_seen: i64, pub last_seq: i64, pub revoked_at: Option<i64>, pub online: bool }
 
 @derive(sql.Row, std.Json)
 pub struct History { pub seq: i64, pub at: i64, pub actor: str, pub kind: str, pub entity_id: str, pub op: str, pub rev: Option<i64> }
@@ -92,16 +92,20 @@ pub struct ConflictRow { pub id: str, pub kind: str, pub entity_id: str, pub bas
 pub struct OutboxRow { pub op_id: str, pub subject: str, pub action: str, pub state: str, pub attempts: Option<i64>, pub next_retry: Option<i64>, pub error: Option<str> }
 
 @derive(std.Json)
-pub struct SessionRow { pub state: str, pub hub: str, pub machine_id: str, pub name: Option<str>, pub role: str }
+pub struct SessionRow { pub state: str, pub hub: str, pub machine_id: str, pub name: Option<str> }
 
 @derive(std.Json)
 pub struct SyncRow { pub transport: str, pub seq: i64, pub last_ok: Option<i64>, pub running: bool, pub error: Option<str> }
 
 @derive(std.Json)
+pub struct MachineSwitch { pub machine_id: str, pub skill_id: str, pub enabled: bool }
+
+@derive(std.Json)
 pub struct ViewState {
     pub session: SessionRow, pub sync: SyncRow, pub skills: Vec<SkillRow> = [], pub targets: Vec<TargetRow> = [],
     pub discoveries: Vec<Discovery> = [], pub machines: Vec<Presence> = [], pub approvals: Vec<Approval> = [],
-    pub outbox: Vec<OutboxRow> = [], pub changes: Vec<History> = [], pub conflicts: Vec<ConflictRow> = []
+    pub outbox: Vec<OutboxRow> = [], pub changes: Vec<History> = [], pub conflicts: Vec<ConflictRow> = [],
+    pub machine_toggles: Vec<MachineSwitch> = []
 }
 
 pub extern service Transport {

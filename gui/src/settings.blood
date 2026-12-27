@@ -62,7 +62,7 @@ fn settings(s: App, mut v: ui.View<Msg>, k: Skin) {
                     .Theme(if i == 0 { .Dark } else { .Light })
                 }
                 space(mut v)
-                machine_switch(mut v,"motion","Reduced motion",s.reduced,k,.Motion,.Visible)
+                machine_switch(mut v,"motion","Reduced motion",s.reduced,k,.Motion,.Local,false,.Visible)
             }
         }
         divider(mut v,"machine-edge",k)
@@ -74,7 +74,6 @@ fn settings(s: App, mut v: ui.View<Msg>, k: Skin) {
             }
             v.row("identity",row(24.0)) { mut v =>
                 ink(mut v,"name",fit(local_name(s),32),.Heading,k.machine_ink)
-                if session.role != "" { ink(mut v,"role",if full(s) { "Full" } else { "Node" },.Small,k.base.muted) }
                 space(mut v)
                 ink(mut v,"state",if session.state == "ready" { transport(s) } else { "Disconnected" },.Body,k.base.text)
             }

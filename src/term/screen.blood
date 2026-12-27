@@ -45,15 +45,13 @@ fn header(s: App, mut v: tui.View<u8>) {
     let dot = if s.ascii { "o" } else { "●" }
     let tail = "$dot here   "
     let left = "hub ${line.strip_suffix(dot) ?? ""}"
-    let role = data.session.role
-    let used_width = 15+role.len()+left.str_width()+tail.str_width()+state.len()
+    let used_width = 15+left.str_width()+tail.str_width()+state.len()
     let available = std.num.max(s.width,used_width+1)-used_width
     let name = data.session.name ?? s.name.clone()
     let n = std.num.min(available,name.str_width())
     v.row(.{ width: .Fill, height: fixed(1) }) { v =>
         cell(mut v," transfuse",12,v.theme().title)
         if n > 0 { cell(mut v,name,n,v.theme().accent) }
-        cell(mut v,"  $role",0,v.theme().quiet)
         cell(mut v,left,left.str_width())
         cell(mut v,tail,tail.str_width(),v.theme().accent)
         cell(mut v,state,state.len()+1)
@@ -84,13 +82,14 @@ fn header(s: App, mut v: tui.View<u8>) {
 
 fn keys(s: App) -> str {
     if s.field != "" { return " Enter accept  Esc cancel" }
+    if s.modal == "skill machines" || s.modal == "machine skills" { return " j/k move  Space toggle  Esc close" }
     if s.modal != "" { return " Esc close" }
     if s.code != "" { return " c copy command  i use an invite  Esc back  q quit" }
     if s.conn.view.session.state != "ready" { return " Enter hub address  i use an invite  Esc back  q quit" }
     match s.tab {
-        1 => " Space on/off  / filter  u update  a add  r sync  ? keys  q quit",
+        1 => " Space on/off  m machines  / filter  u update  a add  r sync  ? keys  q quit",
         2 => " j/k agent  b edit base  e edit local  w wrap  r sync  ? keys  q quit",
-        3 => " j/k move  A approve  D deny  n new invite  X revoke  ? keys  q quit",
+        3 => " j/k move  Enter skills  A approve  D deny  n invite  X revoke  ? keys  q quit",
         _ => if s.section == 1 { " t retry  x clear failed  Left/Right section  ? keys  q quit" }
              else if s.section == 2 { " j/k move  Left/Right section  ? keys  q quit" }
              else { " [ ] part  o use edit  t keep hub  e write  Enter save  x abandon  f files  ?" },
@@ -116,8 +115,8 @@ fn signin(s: App, mut v: tui.View<u8>) {
         center(mut v,"$edge    ${s.code}    $edge",true)
         center(mut v,if s.ascii { "+-----------------+" } else { "╰─────────────────╯" })
         center(mut v,"")
-        center(mut v,"Open transfuse on a full machine, or run there")
-        center(mut v,"transfuse machines approve ${s.code} --role node",true)
+        center(mut v,"Open transfuse on another machine, or run there")
+        center(mut v,"transfuse machines approve ${s.code}",true)
         center(mut v,"Waiting for ${s.hub}   ${countdown(s.expires,s.now)} left")
     } else if s.field == "code" {
         center(mut v,"Enter an invite or bootstrap code",true)
@@ -158,7 +157,7 @@ fn screen(s: App, mut v: tui.View<u8>) {
                     }
                 }
             }
-            let message = if s.modal == "approve" { "Approve ${s.confirm_name} as  n node  f full  Esc cancel" }
+            let message = if s.modal == "approve" { "Approve ${s.confirm_name}?  y confirm  Esc cancel" }
                 else if s.field == "search" { "/ ${s.query}_" }
                 else if s.conn.view.sync.running { "Syncing..." } else { s.message.clone() }
             v.row(.{ width: .Fill, height: fixed(1) }) { v =>

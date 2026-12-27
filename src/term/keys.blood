@@ -66,13 +66,11 @@ fn modal_key(mut s: App, key: tui.KeyEvent) {
         return
     }
     let id = quoted(s.confirm_id)
-    let role = if code == 'f' { "full" } else { "node" }
     match s.modal {
         "discard draft" => { if code == 'y' { s.handoff = "quit" }; return },
         "approve" | "deny" => {
-            if s.modal == "approve" && code != 'n' && code != 'f' { return }
-            if s.modal == "deny" && code != 'y' { return }
-            action(mut s,"machines.decide","{\"id\":$id,\"decision\":\"${s.modal}\",\"role\":\"$role\"}")
+            if code != 'y' { return }
+            action(mut s,"machines.decide","{\"id\":$id,\"decision\":\"${s.modal}\"}")
         },
         "revoke" | "abandon" | "clear" => {
             if code != 'y' { return }
@@ -84,8 +82,8 @@ fn modal_key(mut s: App, key: tui.KeyEvent) {
             if code == '1' { s.ttl = 600; return }
             if code == '2' { s.ttl = 3600; return }
             if code == '3' { s.ttl = 86400; return }
-            if code != 'f' && code != 'n' { return }
-            action(mut s,"machines.invite","{\"role\":\"$role\",\"ttl_seconds\":${s.ttl}}")
+            if code != terminal.KEY_ENTER { return }
+            action(mut s,"machines.invite","{\"ttl_seconds\":${s.ttl}}")
         },
         "discover" => {
             let rows = s.conn.view.discoveries
@@ -109,6 +107,42 @@ fn modal_key(mut s: App, key: tui.KeyEvent) {
             s.offset = 0
             s.resolver.file = s.option
             s.resolver.part = transfuse.client.first_part(s.resolver.files[s.option])
+        },
+        "skill machines" => {
+            let machines = active_machines(s)
+            s.option = moved(s.option,machines.len(),key,5)
+            if machines.len() == 0 || code != ' ' && code != terminal.KEY_ENTER { return }
+            let machine = machines[s.option].clone()
+            let remote = machine.id != s.conn.view.session.machine_id
+            if remote && s.conn.view.sync.error is .Some(_) {
+                s.message = "Reconnect to the hub to change another machine's skills."
+                return
+            }
+            let on = !s.conn.enabled_on(s.skill_id,machine.id)
+            let params = if remote {
+                "{\"id\":${quoted(s.skill_id)},\"enabled\":$on,\"machine_id\":${quoted(machine.id)}}"
+            } else { "{\"id\":${quoted(s.skill_id)},\"enabled\":$on}" }
+            s.toggle_machine = machine.id.clone()
+            action(mut s,"skills.setEnabled",params)
+            return
+        },
+        "machine skills" => {
+            let list = s.conn.view.skills
+            s.option = moved(s.option,list.len(),key,5)
+            if list.len() == 0 || code != ' ' && code != terminal.KEY_ENTER { return }
+            let row = list[s.option].clone()
+            let remote = s.machine_id != s.conn.view.session.machine_id
+            if remote && s.conn.view.sync.error is .Some(_) {
+                s.message = "Reconnect to the hub to change another machine's skills."
+                return
+            }
+            let on = !s.conn.enabled_on(row.id,s.machine_id)
+            let params = if remote {
+                "{\"id\":${quoted(row.id)},\"enabled\":$on,\"machine_id\":${quoted(s.machine_id)}}"
+            } else { "{\"id\":${quoted(row.id)},\"enabled\":$on}" }
+            s.toggle_machine = s.machine_id.clone()
+            action(mut s,"skills.setEnabled",params)
+            return
         },
         _ => return,
     }
@@ -138,8 +172,14 @@ fn skills_key(mut s: App, code: u32) {
     }
     if s.rows.len() == 0 { return }
     let row = s.conn.view.skills[s.rows[s.index]].clone()
+    if code == 'm' {
+        s.skill_id = row.id.clone()
+        show(mut s,"skill machines")
+        return
+    }
     if code == ' ' {
         let on = !s.conn.enabled(row)
+        s.toggle_machine = s.conn.view.session.machine_id.clone()
         action(mut s,"skills.setEnabled","{\"id\":${quoted(row.id)},\"enabled\":$on}")
     }
     if code == 'u' { update(mut s,row) }
@@ -150,7 +190,6 @@ fn agents_key(mut s: App, code: u32) {
     if code == 'w' { s.wrap = !s.wrap }
     if code == 'b' || code == 'e' {
         if s.docs.is_null() { return }
-        if code == 'b' && s.conn.view.session.role != "full" { s.message = "Only full machines can edit Base."; return }
         let pane = if code == 'b' { "base" } else { "local" }
         if s.draft is .Some(d) { if d.pane != pane { s.message = "Save the ${d.pane} draft first."; return } }
         s.handoff = pane
@@ -171,8 +210,7 @@ fn agents_key(mut s: App, code: u32) {
 }
 
 fn machines_key(mut s: App, code: u32) {
-    if s.conn.view.session.role != "full" { return }
-    if code == 'n' { show(mut s,"invite") }
+    if code == 'n' { show(mut s,"invite"); return }
     if code == 'A' || code == 'D' {
         for r in s.conn.view.approvals {
             if r.expires_at <= s.now { continue }
@@ -182,10 +220,22 @@ fn machines_key(mut s: App, code: u32) {
             return
         }
     }
-    if code == 'X' && s.rows.len() > 0 {
-        let r = s.conn.view.machines[s.rows[s.index]].clone()
+    if s.rows.len() == 0 { return }
+    let r = s.conn.view.machines[s.rows[s.index]].clone()
+    if code == terminal.KEY_ENTER {
+        if r.revoked_at is .None {
+            s.machine_id = r.id.clone()
+            show(mut s,"machine skills")
+        }
+        return
+    }
+    if code == 'X' {
         if r.id == s.conn.view.session.machine_id { s.message = "Cannot revoke this machine here."; return }
-        if r.revoked_at is .None { confirm(mut s,"revoke",r.id,r.name) }
+        if r.revoked_at is .Some(_) { return }
+        let active = 0u64
+        for m in s.conn.view.machines { if m.revoked_at is .None { active += 1 } }
+        if active <= 1 { s.message = "Cannot revoke the last active machine."; return }
+        confirm(mut s,"revoke",r.id,r.name)
     }
 }
 
@@ -243,7 +293,7 @@ fn keypress(mut s: App, key: tui.KeyEvent) {
         return
     }
     if s.conn.view.session.state != "ready" {
-        if code == 'c' && transfuse.safe_name(s.code) { s.copy = "transfuse machines approve ${s.code} --role node" }
+        if code == 'c' && transfuse.safe_name(s.code) { s.copy = "transfuse machines approve ${s.code}" }
         if code == 'i' { cancel_login(mut s); focus(mut s,"code") }
         if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
             cancel_login(mut s)

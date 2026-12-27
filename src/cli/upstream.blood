@@ -8,15 +8,9 @@ needs { SyncBackend, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoErr
     let kind = if s.plugin_id == "" { "upstream" } else { "claude_plugin" }
     let key = if op == "" { secret()? } else { op.clone() }
     let body = "{\"slug\":\"$id\",\"kind\":\"$kind\",\"base_rev\":$base,\"upstream\":${std.json.encode(s)},\"manifest\":${item.manifest}}"
-    if c.session.auth.role != "full" {
-        if base < 0 { fail forbidden() }
-        body = std.json.encode(UpdateRequest { skill_id: id.clone(), resolved_commit: s.resolved_commit.clone(),
-            upstream_folder_hash: s.upstream_folder_hash.clone(), version: s.version.clone() })
-    } else {
-        for f in decode<Vec<Entry>>(item.manifest)? {
-            let r = Call { method: "PUT", path: "/blobs/${f.hash}", token: c.session.auth.token.clone(), body: blob(c.root,f.hash)? }
-            let _ = checked(SyncBackend.send(r)?)?
-        }
+    for f in decode<Vec<Entry>>(item.manifest)? {
+        let r = Call { method: "PUT", path: "/blobs/${f.hash}", token: c.session.auth.token.clone(), body: blob(c.root,f.hash)? }
+        let _ = checked(SyncBackend.send(r)?)?
     }
     let method = if base < 0 { "POST" } else { "PUT" }
     let path = if base < 0 { "/skills" } else { "/skills/$id/upstream" }
@@ -33,7 +27,6 @@ struct Add { raw: str, selector: str, kind: str, market: str, commit: str = "", 
 fn add_source(c: Client, args: Add)
 needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
-    if c.session.auth.role != "full" { fail forbidden() }
     let raw = args.raw
     let kind = args.kind
     let item = if kind == "claude-plugin" || kind == "claude_plugin" {
@@ -59,7 +52,7 @@ struct Update { id: str, current: str, candidate: str, available: bool, status: 
 struct Review { candidate: str = "", op: str = "", npx: bool = false }
 
 @derive(Copy)
-enum UpdateMode { Check, Request, Publish }
+enum UpdateMode { Check, Publish }
 
 fn lookup_update(root: str, s: Source, mode: UpdateMode = .Check, review: Review = Review {}, manifest: str = "") -> (Fetch, Update)
 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
@@ -123,11 +116,11 @@ fn check_one(c: Client, s: Source, apply: bool, review: Review = Review {}) -> U
 needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let skill = load_skill(s.skill_id)?
-    let mode: UpdateMode = if !apply { .Check } else if c.session.auth.role == "full" { .Publish } else { .Request }
+    let mode: UpdateMode = if !apply { .Check } else { .Publish }
     let (item,result) = lookup_update(c.root,s,mode,review,skill.manifest)?
     if apply && result.available {
         publish_source(c,item,skill.rev,review.op)?
-        result.status = if c.session.auth.role == "full" { "updated" } else { "requested" }
+        result.status = "updated"
     }
     record_update(result)?
     result

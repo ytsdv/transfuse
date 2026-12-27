@@ -99,7 +99,7 @@ fn skill_details(c: Client, id: str) -> str needs { sql.Db, std.sys.Fs } fails {
     let snapshot = cached_snapshot()?
     let machines: Vec<Switch> = []
     for m in snapshot.machines ?? [] {
-        if m.id == c.session.auth.machine_id || snapshot.machine_toggles is .None { continue }
+        if m.id == c.session.auth.machine_id || m.revoked_at is .Some(_) || snapshot.machine_toggles is .None { continue }
         let enabled = false
         for t in snapshot.machine_toggles ?? [] {
             if t.machine_id == m.id && t.skill_id == id { enabled = t.enabled == 1 }
@@ -119,7 +119,7 @@ fails { sql.Error, Problem } {
     let s = cached_snapshot()?
     let state = if d.revoked { "revoked" } else if auth.token == "" { "signed_out" } else { "ready" }
     let result = ViewState {
-        session: SessionRow { state: state.clone(), hub: c.session.url.clone(), machine_id: auth.machine_id.clone(), name: s.name.clone(), role: auth.role.clone() },
+        session: SessionRow { state: state.clone(), hub: c.session.url.clone(), machine_id: auth.machine_id.clone(), name: s.name.clone() },
         sync: SyncRow { transport: d.transport.clone(), seq: s.seq, last_ok: d.last_ok, running: d.running, error: d.error.clone() }
     }
     for row in sql"SELECT * FROM outbox ORDER BY position".query_as<Pending>()? {
@@ -144,20 +144,28 @@ fails { sql.Error, Problem } {
     }
     result.discoveries = discoveries()?
     result.changes = s.history ?? []
-    if auth.role == "full" {
-        result.machines = s.machines ?? []
-        for p in s.pending_pairs {
-            if p.expires_at <= now() { continue }
-            result.approvals.push(Approval { id: p.pair_id.clone(), code: p.code.clone(), name: p.display_name.clone(),
-                os: p.os.clone(), arch: p.arch.clone(), expires_at: p.expires_at })
-        }
-        for item in s.conflicts {
-            result.conflicts.push(ConflictRow { id: item.conflict_id.clone(), kind: item.entity_kind.clone(), entity_id: item.entity_id.clone(),
-                base_rev: item.base_rev, head_rev_at_detect: item.head_rev_at_detect, author: item.author_machine.clone(), created_seq: item.created_seq })
-        }
+    result.machines = s.machines ?? []
+    for p in s.pending_pairs {
+        if p.expires_at <= now() { continue }
+        result.approvals.push(Approval { id: p.pair_id.clone(), code: p.code.clone(), name: p.display_name.clone(),
+            os: p.os.clone(), arch: p.arch.clone(), expires_at: p.expires_at })
+    }
+    for item in s.conflicts {
+        result.conflicts.push(ConflictRow { id: item.conflict_id.clone(), kind: item.entity_kind.clone(), entity_id: item.entity_id.clone(),
+            base_rev: item.base_rev, head_rev_at_detect: item.head_rev_at_detect, author: item.author_machine.clone(), created_seq: item.created_seq })
+    }
+    for t in s.machine_toggles ?? [] {
+        if t.machine_id == auth.machine_id { continue }
+        result.machine_toggles.push(MachineSwitch { machine_id: t.machine_id.clone(), skill_id: t.skill_id.clone(), enabled: t.enabled == 1 })
+    }
+    for t in sql"SELECT skill_id,enabled FROM toggles".query_as<LocalToggle>()? {
+        result.machine_toggles.push(MachineSwitch { machine_id: auth.machine_id.clone(), skill_id: t.skill_id.clone(), enabled: t.enabled == 1 })
     }
     std.json.encode(result)
 }
+
+@derive(sql.Row)
+struct LocalToggle { skill_id: str, enabled: i64 }
 
 @derive(std.Json)
 struct Switch { machine_id: str, enabled: bool }

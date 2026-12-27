@@ -58,7 +58,6 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         let _ = sql"UPDATE discoveries SET dismissed=1 WHERE id=$id".exec()?
         return
     }
-    if c.session.auth.role != "full" { fail forbidden() }
     let slug = d.slug
     let known = sql"SELECT manifest FROM catalog WHERE slug=$slug".scalar_opt<str>()?
     let enabled = true

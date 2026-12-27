@@ -3,8 +3,8 @@ namespace transfuse
 fn local_schema() needs { sql.Db } fails { sql.Error } {
     sql.exec_script(r#"
 CREATE TABLE IF NOT EXISTS account (
-  machine_id TEXT PRIMARY KEY, hub TEXT NOT NULL, role TEXT NOT NULL,
-  last_seq INTEGER DEFAULT 0, client_seq INTEGER DEFAULT 0
+  machine_id TEXT PRIMARY KEY, hub TEXT NOT NULL,
+  last_seq INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS catalog (
   skill_id TEXT PRIMARY KEY, slug TEXT UNIQUE, kind TEXT, rev INTEGER, manifest TEXT
@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS cached_revs (
 );
 CREATE TABLE IF NOT EXISTS docs (rev INTEGER PRIMARY KEY, body TEXT);
 CREATE TABLE IF NOT EXISTS toggles (
-  skill_id TEXT PRIMARY KEY, enabled INTEGER, client_seq INTEGER
+  skill_id TEXT PRIMARY KEY, enabled INTEGER
 );
 CREATE TABLE IF NOT EXISTS outbox (
   position INTEGER PRIMARY KEY AUTOINCREMENT, idem TEXT UNIQUE, method TEXT,

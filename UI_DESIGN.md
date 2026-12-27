@@ -24,6 +24,10 @@ The design answers both with one colour and one drawn element.
 you: its name, its switches, its local instructions, its end of the connection. It never means
 "primary", "warning" or "selected".
 
+**Blue means another peer.** `#3b82f6` in dark mode and `#2563eb` in light mode mark switches for a
+remote machine. Orange and blue never mix on the same switch: the main list switches this machine,
+and per-machine switches elsewhere are orange for this machine and blue for peers.
+
 **The line.** The header always shows a short line from the hub (neutral end) to this machine (orange
 end). Its shape is the transport state.
 
@@ -76,6 +80,7 @@ would read as an error. §2.5 lists the affected widgets.
 | Subtle (placeholder, disabled, line numbers) | `#71717a` | `#71717a` | `ui.Theme.subtle` |
 | **Machine** (non-text fill) | `#ea580c` | `#ea580c` | `MACHINE_RGB` |
 | **Machine ink** (orange text) | `#fb8a4c` | `#b03c05` | `Skin.machine_ink` |
+| **Remote** (remote peer switch) | `#3b82f6` | `#2563eb` | `Skin.remote` |
 | **Commit** (filled button) | `#c2410c` | `#c2410c` | `COMMIT_RGB` |
 
 Measured contrast:
@@ -86,6 +91,7 @@ Measured contrast:
 | White on `#c2410c` | 5.18 | Passes AA. This is the button fill |
 | Machine ink on canvas | 7.94 dark, 6.01 light | Passes AA |
 | Machine ink on a selected row | 6.77 dark, 5.23 light | Passes AA |
+| Remote on canvas (non-text fill) | 4.30 dark, 5.17 light | Passes AA |
 | Subtle on dark canvas | 3.90 | Fails AA for body text. Never use it for text a person must read |
 
 ### 2.2 States
@@ -153,7 +159,8 @@ This is the exact file that compiled and passed its tests.
 
 ```blood
 /// transfuse-gui theme. Neutrals and status inks are Blood's own (`ui.Theme`, `ui.kit`), so kit
-/// widgets sit flush beside ours. Transfuse adds one hue: orange, which always means "this machine".
+/// widgets sit flush beside ours. Transfuse adds two hues: orange means "this machine" and blue
+/// means another peer.
 namespace transfuse.gui
 
 /// Non-text fill: switch track, local gutter, this-machine marker. The icon's #ea580c.
@@ -174,6 +181,7 @@ pub struct Skin {
     /// Orange as ink, tuned per mode for AA on every surface.
     pub machine_ink: ui.Color
     pub machine: ui.Color
+    pub remote: ui.Color
     pub commit: ui.Color
     pub on_commit: ui.Color
     pub well: ui.Color
@@ -196,6 +204,7 @@ pub fn Skin.of(mode: ui.tokens.Theme) -> Skin {
         mode, base: base.clone()
         machine_ink: rgb(dark,0xfb8a4c,0xb03c05)
         machine: ui.Color.from_rgb(MACHINE_RGB,1.0)
+        remote: rgb(dark,0x3b82f6,0x2563eb)
         commit: ui.Color.from_rgb(COMMIT_RGB,1.0)
         on_commit: ui.Color.from_rgb(0xffffff,1.0)
         well: rgb(dark,0x0c0c0e,0xfafafa)
@@ -297,13 +306,17 @@ pub fn commit_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, k: Skin, mo
     v.button_box(key,label,.Hug,.Fixed(CONTROL_H),st,move msg)
 }
 
-/// 30 x 18 switch in the machine hue. `ui.kit.switch` is 42 pt tall and fixed to Blood red.
-pub fn machine_switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, k: Skin, move msg: Msg) {
+@derive(Copy, Eq)
+pub enum SwitchTone { Local, Remote }
+
+/// 30 x 18 switch. Local is orange; Remote (another peer) is blue. Disabled switches stay visible.
+pub fn machine_switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, k: Skin, move msg: Msg, tone: SwitchTone = .Local, disabled: bool = false) {
     v.stack(key,ui.Box { w: .Fixed(30.0), h: .Fixed(18.0) }) { mut v =>
         let owner = v.scope_id().child("hit")
+        let hue = match tone { .Local => k.machine, .Remote => k.remote }
         let track = v.style(ui.Style {
             corners: .Capsule
-            bg: .Some(if on { k.machine } else { k.base.subtle.with_alpha(0.40) })
+            bg: .Some(if on { hue } else { k.base.subtle.with_alpha(0.40) })
             pad: ui.Insets { left: if on { 14.0 } else { 2.0 }, top: 2.0, right: if on { 2.0 } else { 14.0 }, bottom: 2.0 }
             transition: .Curve(ui.motion.SNAP.enter)
             focus_for: owner
@@ -317,7 +330,7 @@ pub fn machine_switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, 
         }
         // The button carries the name for assistive tech; its own text would not fit, so it has no ink.
         let hit = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
-        v.button_box("hit",label,.Fill,.Fill,hit,move msg)
+        if !disabled { v.button_box("hit",label,.Fill,.Fill,hit,move msg) }
         v.describe_switch(on)
     }
 }
@@ -363,6 +376,7 @@ pub const TOK_MACHINE_INK: ui.tokens.TokColor = ui.tokens.TokColor { ix: 256 }
 pub const TOK_COMMIT: ui.tokens.TokColor = ui.tokens.TokColor { ix: 257 }
 pub const TOK_ON_COMMIT: ui.tokens.TokColor = ui.tokens.TokColor { ix: 258 }
 pub const TOK_MACHINE: ui.tokens.TokColor = ui.tokens.TokColor { ix: 259 }
+pub const TOK_REMOTE: ui.tokens.TokColor = ui.tokens.TokColor { ix: 260 }
 
 /// Blood's neutral ramp as a `ThemeSpec`, so `ThemeDraft.bake` can check our inks against it.
 pub fn spec(mode: ui.tokens.Theme) -> ui.tokens.ThemeSpec {
@@ -387,13 +401,15 @@ pub fn bake(mode: ui.tokens.Theme) -> ui.tokens.ThemeTable fails { ui.tokens.The
     let _ = d.set_color_rgb(TOK_COMMIT,COMMIT_RGB)
     let _ = d.set_color_rgb(TOK_ON_COMMIT,0xffffff)
     let _ = d.set_color_rgb(TOK_MACHINE,MACHINE_RGB)
-    let ns = [ui.tokens.TokNs { name: "transfuse", color_base: 256, color_len: 4, dim_base: 64, dim_len: 0 }]
+    let _ = d.set_color_rgb(TOK_REMOTE,if mode is .Dark { 0x3b82f6 } else { 0x2563eb })
+    let ns = [ui.tokens.TokNs { name: "transfuse", color_base: 256, color_len: 5, dim_base: 64, dim_len: 0 }]
     let checks = [
         ui.tokens.ContrastCheck.aa(TOK_MACHINE_INK,ui.tokens.TOK_SURFACE_BASE,.Canvas),
         ui.tokens.ContrastCheck.aa(TOK_MACHINE_INK,ui.tokens.TOK_SURFACE_RAISED,.Canvas),
         ui.tokens.ContrastCheck.aa(TOK_MACHINE_INK,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
         ui.tokens.ContrastCheck.aa(TOK_ON_COMMIT,TOK_COMMIT,.Canvas),
         ui.tokens.ContrastCheck.aa_large(TOK_MACHINE,ui.tokens.TOK_SURFACE_BASE,.Canvas),
+        ui.tokens.ContrastCheck.aa_large(TOK_REMOTE,ui.tokens.TOK_SURFACE_BASE,.Canvas),
         ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_QUIET,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
         ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_LINK,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
         ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_WARN,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
@@ -405,7 +421,7 @@ pub fn bake(mode: ui.tokens.Theme) -> ui.tokens.ThemeTable fails { ui.tokens.The
 
 One `lint_layout` finding is expected. The switch's accessible name lives in a button that is narrower
 than the name, so it is drawn without ink. `describe_switch` only works on a `Button`, and a `Button`
-always owns its label.
+always owns its label. Remote switches use `Skin.remote` and the contrast gate checks it in both themes.
 
 ---
 
@@ -431,7 +447,7 @@ Keep a width class in state and update it from `Shell.on_change`. Reading `v.wid
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ desk  Full   ●━━━━━● sync.example.com  Live                                 Search  Ctrl+K    [Sync now] │
+│ desk  ●━━━━━● sync.example.com  Live                                       Search  Ctrl+K    [Sync now] │
 ├─────────────────┬───────────────────────────────────────────────────────┬────────────────────────────────┤
 │                 │                                                       │                                │
 │▐ Skills      18 │                                                       │                                │
@@ -444,17 +460,18 @@ Keep a width class in state and update it from `Shell.on_change`. Reading `v.wid
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Strip, left to right:** machine name in orange, role, line, hub host, transport word, search, `Sync now`.
+- **Strip, left to right:** machine name in orange, line, hub host, transport word, search, `Sync now`.
   The full hub URL is in the tooltip. While a sync runs, the button reads `Syncing` with a 12 pt `ui.kit.spinner`.
 - **Sidebar counts:** Skills shows a neutral total. Machines shows pending approvals and Sync shows conflicts plus
   failed changes, both in the state ink with their word. Zero shows nothing.
 - **Pending approval on any view:** a one-line banner under the strip, `prod-vps-1 wants to join. K7M4-9P2X  [Review]`.
   Linux has no `ui.desktop.notify`, so the banner is the only prompt there.
-- **`node` role:** Machines shows only this machine and Sync has no conflict list, because `ViewState` leaves both out for nodes.
+- **Every peer is equal:** every active machine sees the full machine list, the conflict list, and all management
+  actions. There are no roles.
 
 ```
 shell  (col)
-├─ strip        row, 44 pt: name · role · line · host · word · space · search · Sync now
+├─ strip        row, 44 pt: name · line · host · word · space · search · Sync now
 ├─ banner       0 or 1 row, 36 pt: approval > drift > update error
 └─ body         row
    ├─ sidebar   col, 176 pt, raised: 4 nav rows
@@ -516,10 +533,10 @@ Windows, so there `Shell.every` polls the pipe without blocking.
 │                                                                        │
 │                        K7M4-9P2X                                       │
 │                                                                        │
-│      Open transfuse on a full machine and check that it shows          │
-│      this code. Or run there:                                          │
+│      Open transfuse on another enrolled machine and check that        │
+│      it shows this code. Or run there:                                 │
 │                                                                        │
-│      transfuse machines approve K7M4-9P2X --role node   [Copy]         │
+│      transfuse machines approve K7M4-9P2X                [Copy]        │
 │                                                                        │
 │      ◌ Waiting for approval            4:12 left   [New code]          │
 │                                                                        │
@@ -529,7 +546,7 @@ Windows, so there `Shell.every` polls the pipe without blocking.
 1. **Connect.** One field for the hub address, and `Continue`. The hub must use HTTPS or a loopback address. Check that before the call.
 2. **Approve** (default). `login.start` returns the code. The time left is `expires_at - now`, updated every second by `Shell.every`.
    `login.progress` drives the end states below.
-3. **Use a code.** `login.redeem` accepts `INV-…` or `BOOT-…`. The first machine on a new hub needs the `BOOT-…` code from the hub's log, and the tab says so. That code lasts 15 minutes. After that, `transfuse serve invite --role full` on the hub makes a new one.
+3. **Use a code.** `login.redeem` accepts `INV-…` or `BOOT-…`. The first machine on a new hub needs the `BOOT-…` code from the hub's log, and the tab says so. That code lasts 15 minutes. After that, `transfuse serve invite` on the hub makes a new one.
 
 | Result | Screen |
 |---|---|
@@ -547,7 +564,7 @@ Windows, so there `Shell.every` polls the pipe without blocking.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ desk  Full   ●━━━━━● sync.example.com  Live                                 Search  Ctrl+K    [Sync now] │
+│ desk  ●━━━━━● sync.example.com  Live                                       Search  Ctrl+K    [Sync now] │
 ├─────────────────┬───────────────────────────────────────────────────────┬────────────────────────────────┤
 │                 │                                                       │                                │
 │▐ Skills      18 │ Skills                      [Add skill]  [Update all] │ code-review               (━●) │
@@ -558,25 +575,33 @@ Windows, so there `Shell.every` polls the pipe without blocking.
 │                 │ 2 skills here aren't synced: pdf-tools…      [Review] │ Source                         │
 │                 │───────────────────────────────────────────────────────│ vercel-labs/agent-skills       │
 │                 │ On desk                                               │ skills/code-review             │
-│                 │▐(━●) code-review     vercel-labs/age…       ↑ Update  │ Follows main                   │
-│                 │ (━●) codebase-design mattpocock/skil…                 │ sha256:9f2b61c04d7e · r4       │
-│                 │ (━●) deploy-notes    Custom               ◆ Conflict  │                                │
-│                 │ (● ) docx            anthropics/skil…                 │ On disk                        │
-│                 │ (━●) frontend-design anthropics/skil…       ↑ Update  │ ~/.agents/skills/code-review   │
-│                 │ (━●) plannotator     plugin · market      … Applying  │ ~/.claude/skills/code-review   │
-│                 │ (━●) writing-for-ag… mattpocock/skil…       × Failed  │ ~/.gemini/config/skills/code-… │
-│                 │                                                       │                                │
+│                 │▐(━●) code-review     vercel-labs/age…  3/4   ↑ Update  │ Follows main                   │
+│                 │ (━●) codebase-design mattpocock/skil…  2/4             │ sha256:9f2b61c04d7e · r4       │
+│                 │ (━●) deploy-notes    Custom             1/4  ◆ Conflict │                                │
+│                 │ (● ) docx            anthropics/skil…  0/4             │ Enabled on machines            │
+│                 │ (━●) frontend-design anthro…           3/4  ↑ Update  │ desk · This machine      (━●)  │
+│                 │ (━●) plannotator     plugin · market   2/4  … Applying │ laptop                   (━●)  │
+│                 │ (━●) writing-for-ag… mattpocock/skil…  1/4  × Failed  │ build-1                  (● )  │
+│                 │                                                       │                [All]   [None]   │
+│                 │                                                       │ On disk                        │
+│                 │                                                       │ ~/.agents/skills/code-review   │
+│                 │                                                       │ ~/.claude/skills/code-review   │
+│                 │                                                       │ ~/.gemini/config/skills/code-… │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 **A list, not a grid.** Slugs are the thing people scan for. Cards break the switch column into a zigzag,
 show about a third as many skills and make arrow keys ambiguous.
 
-**Row, left to right:** switch, slug (Code), source (Small, muted, cut in the middle), version (CodeSmall), status.
-Clicking the row selects it. Clicking the switch only flips it.
+**Row, left to right:** switch, slug (Code), source (Small, muted, cut in the middle), fleet count pill (Small, muted),
+version (CodeSmall), status. Clicking the row selects it. Clicking the switch only flips it.
 
-**Switch scope.** A switch is always this machine. The list header says `On desk` once, above the column. `ViewState` has no
-other machine's switches. Showing them needs RPC 3 in §6.3.
+**Switch scope.** Main-list switches are always this machine, in orange. The fleet count pill (`3/4`) shows how many
+active peers have the skill enabled. The inspector's **"Enabled on machines"** section lists every active machine:
+this machine gets an orange `.Local` switch (`desk · This machine`), remote peers get blue `.Remote` switches with
+online/last-seen status, disabled while this machine is offline. `All`/`None` toggle the skill across machines.
+Remote switches are live-only: if a remote peer is offline, the hub still records the change and it applies when that
+peer reconnects. Toggling a remote peer while this machine is offline shows an offline notice instead of queuing.
 
 **Source badges** are plain muted text, since a filled chip per row would outweigh the slug:
 
@@ -596,9 +621,9 @@ button. An update is published to the hub, so the inspector says "Updates every 
 with `[Review]`. It opens a dialog with one line per skill: slug, path, detected source, `[Sync it]`, `[Ignore]`. These call `skills.adopt` and
 `skills.dismiss` with the row's fingerprint. A `409` means the folder changed, so reload that line.
 
-**Inspector:** switch, update with old and new version, source, path in the repo, what it follows, bundle hash, revision, then
-"On disk" with one line per agent from `skills.get.placements`. A failed placement shows its error under the path. Hashes and
-paths copy on click.
+**Inspector:** switch, update with old and new version, source, path in the repo, what it follows, bundle hash, revision,
+then **"Enabled on machines"** with an `All`/`None` row and one switch per active machine, then "On disk" with one line
+per agent from `skills.get.placements`. A failed placement shows its error under the path. Hashes and paths copy on click.
 
 **Add a skill.** The dialog resolves first and adds second, so nobody installs an unseen folder.
 
@@ -636,13 +661,13 @@ paths copy on click.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ desk  Full   ●━━━━━● sync.example.com  Live                                 Search  Ctrl+K    [Sync now] │
+│ desk  ●━━━━━● sync.example.com  Live                                       Search  Ctrl+K    [Sync now] │
 ├─────────────────┬────────────────────────────────────────────────────────────────────────────────────────┤
 │                 │                                                                                        │
 │  Skills      18 │ Base                 r14 · every machine │ Result              [Claude Code ▾]  9.8 KB │
 │▐ AGENTS.md      │──────────────────────────────────────────│─────────────────────────────────────────────│
-│  Machines 1 new │  ## Commits                              │    <!-- transfuse:managed v1 … -->          │
-│  Sync       2 ◆ │                                          │    ## Commits                               │
+│  Machines 1 new │  ## Commits                              │    ## Commits                               │
+│  Sync       2 ◆ │                                          │                                             │
 │                 │  One change per commit. Say why          │                                             │
 │                 │  in the body, not what.                  │    One change per commit. Say why           │
 │                 │                                          │    in the body, not what.                   │
@@ -659,10 +684,11 @@ paths copy on click.
 
 The left pane holds what you write. The right pane is the file the agent reads.
 
-- **Base** goes to every machine. On a `node` it is read-only, with one line above it: "Only full machines can edit Base."
+- **Base** goes to every machine and is editable by any peer. There is no read-only mode.
 - **Local** stays here. An orange rule runs down its left edge.
-- **Result** comes from `agents.preview`. The same orange rule marks the lines that came from Local, so the source of each line
-  is visible in the output. Header lines are subtle.
+- **Result** comes from `agents.preview`, showing pure Markdown with no managed-comment header. The same orange rule marks
+  the lines that came from Local, so the source of each line is visible in the output. Cursor's `.mdc` frontmatter lines
+  are subtle; other targets have no header lines. When either Base or Local is empty there is no extra separator blank line.
 
 **Preview timing.** Call `agents.preview` 150 ms after the last change with a rising `generation`, and drop any reply with an older one.
 Keep the last good text on screen meanwhile.
@@ -708,44 +734,49 @@ only. A test confirms it: after focus, `Commit` and `Key` events leave the docum
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ desk  Full   ●━━━━━● sync.example.com  Live                                 Search  Ctrl+K    [Sync now] │
-├─────────────────┬────────────────────────────────────────────────────────────────────────────────────────┤
-│                 │                                                                                        │
-│  Skills      18 │ Machines                                                               [Create invite] │
-│  AGENTS.md      │                                                                                        │
-│▐ Machines 1 new │────────────────────────────────────────────────────────────────────────────────────────│
-│  Sync       2 ◆ │ prod-vps-1 wants to join                                                     4:12 left │
-│                 │                                                                                        │
-│                 │    K7M4-9P2X        linux x86_64                                                       │
-│                 │                                                                                        │
-│                 │ Check that prod-vps-1 shows the same code.                                             │
-│                 │                                           [Deny]  [Approve as full]  [Approve as node] │
-│                 │────────────────────────────────────────────────────────────────────────────────────────│
-│                 │ Machine                 Role    System            Seen          Behind                 │
-│                 │ desk · This machine     Full    linux x86_64      Online                     More…     │
-│                 │ laptop                  Full    macos arm64       Online                     More…     │
-│                 │ build-1                 Node    linux x86_64      Online                     More…     │
-│                 │ win-pc                  Full    windows x86_64    3 h ago       25 changes   More…     │
-│                 │────────────────────────────────────────────────────────────────────────────────────────│
-│                 │ old-laptop              Node    linux x86_64      Removed 12 Dec                       │
-│                 │                                                                                        │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+│ desk  ●━━━━━● sync.example.com  Live                                       Search  Ctrl+K    [Sync now] │
+├─────────────────┬─────────────────────────────────────────────────────┬──────────────────────────────────┤
+│                 │                                                     │ Machine Inspector                │
+│  Skills      18 │ Machines                             [Create invite] │ laptop                           │
+│  AGENTS.md      │                                                     │ macos arm64 · Online             │
+│▐ Machines 1 new │ prod-vps-1 wants to join                 4:12 left │                                  │
+│  Sync       2 ◆ │    K7M4-9P2X        linux x86_64                     │ All                        None │
+│                 │ Check that prod-vps-1 shows the same code.          │                                  │
+│                 │                            [Deny]  [Approve]        │ (━●) code-review          4/6    │
+│                 │─────────────────────────────────────────────────────│ (━●) codebase-design             │
+│                 │ Machine                 System          Skills Seen │ (● ) docx                        │
+│                 │ desk · This machine     linux x86_64    4/6    Onl… │ (━●) frontend-design             │
+│                 │▍laptop                  macos arm64     4/6    Onl… │ (━●) plannotator                 │
+│                 │ build-1                 linux x86_64    2/6    Onl… │ (● ) tdd                         │
+│                 │ win-pc                  windows x86_64  3/6    3 h…  │ (● ) xlsx                        │
+│                 │─────────────────────────────────────────────────────│                                  │
+│                 │ old-laptop              linux x86_64    Removed 12 Dec│                                │
+│                 │                                                     │ [Revoke laptop…]                 │
+└─────────────────┴─────────────────────────────────────────────────────┴──────────────────────────────────┘
 ```
 
-**Approving.** The code is the largest text in the view, because comparing it is the whole task. `Approve as node` is the filled button.
-`Approve as full` is a quiet button, since a full machine can change every other one. A stack of requests shows one at a time, oldest
-first, with `1 of 3`. When `expires_at` passes, the card leaves the list. A `410` reads "This request expired. Ask prod-vps-1 to try again."
+**Approving.** The code is the largest text in the view, because comparing it is the whole task. `Approve` is the view's filled
+button and `Deny` is quiet. A stack of requests shows one at a time, oldest first, with `1 of 3`. When `expires_at` passes,
+the card leaves the list. A `410` reads "This request expired. Ask prod-vps-1 to try again." Sign-in copy names
+`transfuse machines approve <code>` and `transfuse serve invite`.
 
 | Column | From `Presence` |
 |---|---|
-| Machine | `name`, orange with "This machine" for `session.machine_id` |
-| Role | `role` |
+| Machine | `name`, orange with "This machine" for `session.machine_id`; rows are selectable |
 | System | `os`, `arch` |
+| Skills | enabled/total skills on that machine (`4/6 skills`), from `Connection.machine_skill_count` |
 | Seen | `Online`, or `last_seen` as relative time |
 | Behind | `sync.seq - last_seq`. Empty when 0 |
 
-**Revoke** is in the row's menu, not in the row. The dialog says what happens: "Remove win-pc? It stops syncing at once. Files already on it stay."
-`[Cancel]` `[Remove win-pc]`. Cancel has the focus. Revoked machines drop below a divider.
+**Machine Inspector.** Selecting an active machine row opens a right-hand inspector (Wide) or `ui.kit.drawer` (Regular,
+`s.panel == "machine_inspector"`). It shows the machine name, OS/arch, online status (and
+`"Offline — changes apply when <name> reconnects"` when that peer is offline), `All`/`None` actions, and every skill
+with a switch. Switches for this machine are orange `.Local`; switches for a remote peer are blue `.Remote` and are
+disabled while this machine is offline. Changes to a remote peer are live-only.
+
+**Revoke** is in the row's menu and in the inspector, not in the row. The dialog says what happens: "Remove win-pc? It stops syncing at once. Files already on it stay."
+`[Cancel]` `[Remove win-pc]`. Cancel has the focus. Revoked machines drop below a divider. `Revoke` is hidden or disabled
+for this machine and for the last active machine; the hub also rejects both.
 
 **Invite:** the way in for a server without a screen.
 
@@ -754,7 +785,7 @@ first, with `1 of 3`. When `expires_at` passes, the card leaves the list. A `410
 │                                                            │
 │ Invite a machine                                           │
 │                                                            │
-│ Role      [ Node | Full ]      Lasts  [10 minutes ▾]       │
+│                           Lasts  [10 minutes ▾]            │
 │                                                            │
 │ Run this on the new machine:                               │
 │ ┌──────────────────────────────────────────────────────┐   │
@@ -768,7 +799,7 @@ first, with `1 of 3`. When `expires_at` passes, the card leaves the list. A `410
 └────────────────────────────────────────────────────────────┘
 ```
 
-Lifetimes: 10 minutes (default), 1 hour, 24 hours (the hub's maximum). Pick role and lifetime first; `Create` makes the code. The
+Lifetimes: 10 minutes (default), 1 hour, 24 hours (the hub's maximum). Pick the lifetime first; `Create` makes the code. The
 code is long, so the box cuts it in the middle and `Copy command` copies all of it. It works once, and it can't be shown
 again after the dialog closes. Copy goes through `ui.Window.clipboard_write`, reached with `Runner.with_window`
 after `Runner.next`. The button then reads `Copied` for two seconds.
@@ -777,7 +808,7 @@ after `Runner.next`. The button then reads `Copied` for two seconds.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ desk  Full   ●━━━━━● sync.example.com  Live                                 Search  Ctrl+K    [Sync now] │
+│ desk  ●━━━━━● sync.example.com  Live                                       Search  Ctrl+K    [Sync now] │
 ├─────────────────┬────────────────────────────────────────────────────────────────────────────────────────┤
 │                 │                                                                                        │
 │  Skills      18 │ Sync                                                                                   │
@@ -862,7 +893,7 @@ The mockups below are rendered output, not drawings.
 
 | Rows at 80×24 | Content |
 |---|---|
-| 1 | Header: name, this machine, role, line |
+| 1 | Header: name, this machine, line |
 | 2 | Tabs |
 | 3 | Rule |
 | 4 to 22 | Body, 19 rows |
@@ -879,7 +910,7 @@ Skill columns: bar 1, switch 4, slug 27, source 24, gap 2, version 9, status 11.
 80×24:
 
 ```
- transfuse  desk  full                                 hub ●━━━━━━● here   live
+ transfuse  desk                                       hub ●━━━━━━● here   live
  [1] Skills 18   [2] AGENTS.md   [3] Machines 1 waiting   [4] Conflicts 1
 ────────────────────────────────────────────────────────────────────────────────
  / filter                  All 18  On 14  Off 4  Updates 2  Custom 2  Plugins 2
@@ -897,24 +928,24 @@ Skill columns: bar 1, switch 4, slug 27, source 24, gap 2, version 9, status 11.
  [x] writing-for-agents         mattpocock/skills         a81d004  × Failed
  [x] xlsx                       anthropics/skills         19be7aa
 ────────────────────────────────────────────────────────────────────────────────
- code-review                                                on for this machine
+ code-review 3/4 machines                                 on for this machine
  Update    3f9c2e1 to 8d02b7c   u updates every machine
  Source    vercel-labs/agent-skills@main  skills/code-review
  Agents    Claude Code link, Codex CLI, OpenC…e, Cursor, Copilot read canonical
  Turned on tdd.                                                   1 to 12 of 18
- Space on/off  / filter  u update  a add  r sync  ? keys  q quit
+ Space on/off  m machines  / filter  u update  r sync  ? keys  q quit
 ```
 
 120×36:
 
 ```
- transfuse  desk  full                                                                         hub ●━━━━━━● here   live
+ transfuse  desk                                                                               hub ●━━━━━━● here   live
  [1] Skills 18   [2] AGENTS.md   [3] Machines 1 waiting   [4] Conflicts 1
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  / filter                                                          All 18  On 14  Off 4  Updates 2  Custom 2  Plugins 2
  + 2 skills on this machine are not synced: pdf-tools, triage                                                  i review
 ▍[x] code-review                vercel-labs/agent-skills  3f9c2e1  ↑ Update   │ code-review         on for this machine
- [x] codebase-design            mattpocock/skills         a81d004             │
+ [x] codebase-design            mattpocock/skills         a81d004             │ Fleet     3/4 machines
  [x] deploy-notes               custom                    r6       ◆ Conflict │ Update    3f9c2e1 to 8d02b7c
  [x] diagnosing-bugs            mattpocock/skills         a81d004             │ Source    vercel-labs/agent-skills
  [ ] docx                       anthropics/skills         19be7aa             │ Path      skills/code-review
@@ -943,17 +974,21 @@ Skill columns: bar 1, switch 4, slug 27, source 24, gap 2, version 9, status 11.
                                                                               │
                                                                               │
  Turned on tdd.
- Space on/off  / filter  u update  a add  r sync  ? keys  q quit
+ Space on/off  m machines  / filter  u update  a add  r sync  ? keys  q quit
 ```
 
 `Space` flips the switch for this machine. The message row confirms it, and offline it says when the hub will know.
+
+Press `m` on a skill to open the **skill machines** modal: it lists every active machine with `[x]`/`[ ]` checkboxes.
+`Space` toggles the highlighted machine (`skills.setEnabled` with `machine_id`); local toggles queue offline-first,
+remote toggles are live-only and fail cleanly when offline. The Skills inspector includes the fleet count (`3/4`).
 
 ### 5.3 AGENTS.md
 
 The preview opens at the seam between Base and Local. `▌` marks Local lines.
 
 ```
- transfuse  desk  full                                 hub ●━━━━━━● here   live
+ transfuse  desk                                       hub ●━━━━━━● here   live
  [1] Skills 18   [2] AGENTS.md   [3] Machines 1 waiting   [4] Conflicts 1
 ────────────────────────────────────────────────────────────────────────────────
  Base  r14, 212 lines, every machine         Local  38 lines, never leaves here
@@ -982,7 +1017,7 @@ The preview opens at the seam between Base and Local. `▌` marks Local lines.
 Edited outside:
 
 ```
- transfuse  desk  full                                 hub ●━━━━━━● here   live
+ transfuse  desk                                       hub ●━━━━━━● here   live
  [1] Skills 18  [2] AGENTS.md 1 edited  [3] Machines 1 waiting  [4] Conflicts 1
 ────────────────────────────────────────────────────────────────────────────────
  Base  r14, 212 lines, every machine         Local  38 lines, never leaves here
@@ -1011,7 +1046,7 @@ Edited outside:
 ### 5.4 Machines
 
 ```
- transfuse  desk  full                                 hub ●━━━━━━● here   live
+ transfuse  desk                                       hub ●━━━━━━● here   live
  [1] Skills 18   [2] AGENTS.md   [3] Machines 1 waiting   [4] Conflicts 1
 ────────────────────────────────────────────────────────────────────────────────
  A new machine wants to join                                    expires in 4:12
@@ -1020,12 +1055,12 @@ Edited outside:
 
  Approve only if prod-vps-1 shows this same code.   A approve   D deny
 ────────────────────────────────────────────────────────────────────────────────
- Machine             Role   System            Last seen        Synced to
- desk                full   linux x86_64      this machine     4127
-▍laptop              full   macos arm64       online           4127
- build-1             node   linux x86_64      online           4127
- win-pc              full   windows x86_64    3 h ago          4102, 25 behind
- old-laptop          node   linux x86_64      revoked 12 Dec
+ Machine           System          Skills   Last seen        Synced to
+ desk              linux x86_64    4/6      this machine     4127
+▍laptop            macos arm64     4/6      online           4127
+ build-1           linux x86_64    2/6      online           4127
+ win-pc            windows x86_64  3/6      3 h ago          4102, 25 behind
+ old-laptop        linux x86_64    revoked 12 Dec
 
 
 
@@ -1034,18 +1069,21 @@ Edited outside:
 
 
 
- j/k move  A approve  D deny  n new invite  X revoke  ? keys  q quit
+ j/k move  Enter skills  A approve  D deny  n invite  X revoke  ? keys
 ```
 
-`A` doesn't approve yet. It replaces the message row with `Approve prod-vps-1 as  n node  f full  Esc cancel`, so full access takes a second,
-different key. `D` denies after `y`. `X` revokes after `y`, naming the machine.
+Press `A` to approve the pending request; the message row asks for confirmation `y` (or `Esc`). `D` denies after `y`.
+`X` revokes after `y`, naming the machine; self and the last active machine cannot be revoked. `Enter` on an active
+machine opens the **machine skills** modal listing every skill with `[x]`/`[ ]`; `Space` toggles the highlighted
+skill on that machine (`skills.setEnabled` with `machine_id`). All machines are peers. Remote toggles are live-only,
+and an offline remote machine shows a notice instead of queuing.
 
 ### 5.5 Conflicts
 
 80×24, polling:
 
 ```
- transfuse  desk  full                              hub ●╍ ╍ ╍ ● here   polling
+ transfuse  desk                                    hub ●╍ ╍ ╍ ● here   polling
  [1] Skills 18   [2] AGENTS.md   [3] Machines 1 waiting   [4] Conflicts 1
 ────────────────────────────────────────────────────────────────────────────────
  ◆ base/AGENTS.md laptop's edit of r13 overlaps hub r14             part 1 of 2
@@ -1074,7 +1112,7 @@ different key. `D` denies after `y`. `X` revokes after `y`, naming the machine.
 120×36:
 
 ```
- transfuse  desk  full                                                                         hub ●━━━━━━● here   live
+ transfuse  desk                                                                               hub ●━━━━━━● here   live
  [1] Skills 18   [2] AGENTS.md   [3] Machines 1 waiting   [4] Conflicts 1
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  ◆ base/AGENTS.md laptop's edit of r13 overlaps hub r14                                                     part 1 of 2
@@ -1130,8 +1168,8 @@ different key. `D` denies after `y`. `X` revokes after `y`, naming the machine.
                               │    K7M4-9P2X    │
                               ╰─────────────────╯
 
-                Open transfuse on a full machine, or run there:
-                transfuse machines approve K7M4-9P2X --role node
+                Open transfuse on another enrolled machine, or run there:
+                transfuse machines approve K7M4-9P2X
 
                     Waiting for sync.example.com   4:12 left
 
@@ -1144,7 +1182,7 @@ different key. `D` denies after `y`. `X` revokes after `y`, naming the machine.
 ```
 
 ```
- transfuse  desk  full                                 hub ●━━━━━━● here   live
+ transfuse  desk                                       hub ●━━━━━━● here   live
  [1] Skills 18   [2] AGENTS.md   [3] Machines 1 waiting   [4] Conflicts 1
 ────────────────────────────────────────────────────────────────────────────────
  / filter                  All 18  On 14  Off 4  Updates 2  Custom 2  Plugins 2
@@ -1157,23 +1195,23 @@ different key. `D` denies after `y`. `X` revokes after `y`, naming the machine.
  [x] fr│  g G           first, last          Tab      next tab          │te
  [x] te│  Ctrl-d Ctrl-u half page            /        filter            │
  [x] pl│  Space         on or off here       Esc      clear, close      │ying
- [ ] re│  Enter         details              r        sync now          │
- [x] td│  u  U          update one, all      e        open $EDITOR      │
- [x] wr│  a             add a skill          A  D     approve, deny     │ed
- [x] xl│  i             review found skills  q        quit              │
+ [ ] re│  Enter         details, machine     r        sync now          │
+ [x] td│  m             skill machines       e        open $EDITOR      │
+ [x] wr│  u  U          update one, all      A  D     approve, deny     │ed
+ [x] xl│  a             add a skill          q        quit              │
 ───────╰────────────────────────────────────────────────────────────────╯───────
- code-review                                                on for this machine
+ code-review 3/4 machines                                 on for this machine
  Update    3f9c2e1 to 8d02b7c   u updates every machine
  Source    vercel-labs/agent-skills@main  skills/code-review
  Agents    Claude Code link, Codex CLI, OpenC…e, Cursor, Copilot read canonical
  Turned on tdd.
- Space on/off  / filter  u update  a add  r sync  ? keys  q quit
+ Space on/off  m machines  / filter  u update  a add  r sync  ? keys  q quit
 ```
 
 ASCII, no colour, offline (`TERM=dumb` or `BLOOD_TERM_GLYPHS=ascii`):
 
 ```
- transfuse  desk  full                    hub o--  --o here   offline, 3 queued
+ transfuse  desk                          hub o--  --o here   offline, 3 queued
  [1] Skills 18   [2] AGENTS.md   [3] Machines 1 waiting   [4] Conflicts 1
 --------------------------------------------------------------------------------
  / filter                  All 18  On 14  Off 4  Updates 2  Custom 2  Plugins 2
@@ -1191,12 +1229,12 @@ ASCII, no colour, offline (`TERM=dumb` or `BLOOD_TERM_GLYPHS=ascii`):
  [x] writing-for-agents         mattpocock/skills         a81d004  x Failed
  [x] xlsx                       anthropics/skills         19be7aa
 --------------------------------------------------------------------------------
- code-review                                                on for this machine
+ code-review 3/4 machines                                 on for this machine
  Update    3f9c2e1 to 8d02b7c   u updates every machine
  Source    vercel-labs/agent-skills@main  skills/code-review
  Agents    Claude Code link, Codex CLI, OpenC…e, Cursor, Copilot read canonical
  Turned on tdd. The hub gets it when you are back online.         1 to 12 of 18
- Space on/off  / filter  u update  a add  r sync  ? keys  q quit
+ Space on/off  m machines  / filter  u update  r sync  ? keys  q quit
 ```
 
 ### 5.7 Colour
@@ -1207,7 +1245,9 @@ ASCII, no colour, offline (`TERM=dumb` or `BLOOD_TERM_GLYPHS=ascii`):
 | 256 | 209 dark, 130 light | `tui.Theme` as is |
 | 16 and mono | Bold default ink | `tui.Theme` as is |
 
-Sixteen colours have no orange, and the nearest one, yellow, already means drift.
+Sixteen colours have no orange, and the nearest one, yellow, already means drift. Remote-peer switches use
+`tui.Theme`'s info/link blue where available (falling back to the accent ink in 16-colour and mono modes) so they
+stay distinct from the orange "this machine" markers.
 
 **Apply it with `View.with_theme`, not `Runtime.set_theme`.** `set_theme` marks the palette as custom, and from then on the runtime ignores the
 terminal's own light or dark report. Deriving from `v.theme()` on each frame keeps that.
@@ -1244,10 +1284,12 @@ from the hub always goes through `v.text_untrusted`.
 | `1` to `4`, `Tab` | Switch tab | Everywhere |
 | `/`, `Esc` | Filter, clear | Lists |
 | `Space` | Flip on this machine | Skills |
+| `m` | Skill machines modal (toggle across machines) | Skills |
 | `u`, `U` | Update one, all | Skills |
 | `a`, `i` | Add a skill, review found skills | Skills |
 | `b`, `e` | Edit Base, edit Local in `$EDITOR` | AGENTS.md |
 | `m`, `v`, `R` | Move lines to Local, diff, replace | AGENTS.md, after an outside edit |
+| `Enter` | Machine skills modal (toggle that machine's skills) | Machines |
 | `A`, `D`, `n`, `X` | Approve, deny, invite, revoke | Machines |
 | `[ ]`, `o`, `t`, `e`, `x` | Part, use edit, keep hub, write, abandon | Conflicts |
 | `r`, `?`, `q` | Sync, keys, quit | Everywhere |
@@ -1354,7 +1396,7 @@ The design works without these, except where noted.
 |---|---|---|
 | 1 | Make `sync.running` real. It is always `false` today | `Syncing` can otherwise show only syncs this client started |
 | 2 | Add a `connecting` transport | The start value `interval` looks the same as a working fallback |
-| 3 | Return each machine's switch from `skills.get` | Needed to show where else a skill is on |
+| 3 | Return each machine's switch from `skills.get` | Implemented: `ViewState.machine_toggles` supplies remote peer states and fleet counts |
 | 4 | Fill `OutboxRow.attempts` and `next_retry`. Add `outbox.retry` and `outbox.clear` | Both fields are always empty. Retry has no call. Clear works only through `cli.run` |
 | 5 | Return `segments` (header, Base, Local line ranges) from `agents.preview` | Until then the client counts lines to place the orange rule |
 | 6 | Return merge regions from `conflicts.get` and `conflicts.file` | Until then the client parses Diff3 markers, which breaks if a file contains marker text |

@@ -4,19 +4,16 @@ namespace transfuse
 struct Skill { skill_id: str, slug: str, kind: str, rev: i64, manifest: str, title: str }
 
 @derive(sql.Row, std.Json)
-struct Toggle { skill_id: str, enabled: i64, client_seq: i64 }
+struct Toggle { skill_id: str, enabled: i64 }
 
 @derive(sql.Row, std.Json)
 struct MachineToggle { machine_id: str, skill_id: str, enabled: i64 }
 
 @derive(std.Json)
 struct Snapshot { machine_toggles: Option<Vec<MachineToggle>> = .None, seq: i64, rev: i64, text: str, skills: Vec<Skill>, toggles: Vec<Toggle>, conflicts: Vec<Conflict>, pending_pairs: Vec<PendingPair>,
-    upstream_sources: Option<Vec<Source>> = .None, requests: Option<Vec<UpdateRequest>> = .None,
+    upstream_sources: Option<Vec<Source>> = .None,
     history: Option<Vec<History>> = .None, machines: Option<Vec<Presence>> = .None, name: Option<str> = .None
 }
-
-@derive(sql.Row, std.Json)
-struct UpdateRequest { skill_id: str, resolved_commit: str, upstream_folder_hash: str, version: str }
 
 @derive(sql.Row, std.Json)
 struct Change { seq: i64, entity_kind: str, entity_id: str, op: str, machine_id: str }
@@ -26,35 +23,25 @@ needs { sql.Db }
 fails { sql.Error } { sql"SELECT max(seq) FROM change_log".scalar_opt<i64>()? ?? 0 }
 
 fn changes(m: Machine, since: i64) -> Vec<Change> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM change_log WHERE seq>$since AND (entity_kind!='pair' OR ${m.role}='full') ORDER BY seq LIMIT 512".query_as<Change>()?
+    sql"SELECT * FROM change_log WHERE seq>$since ORDER BY seq LIMIT 512".query_as<Change>()?
 }
 
 fn snapshot(root: str, m: Machine) -> Snapshot
 needs { sql.Db, std.sys.Fs, std.sys.Clock }
 fails { sql.Error, std.sys.IoError, Problem } {
     let skills = sql"SELECT s.skill_id,slug,kind,COALESCE(s.title,slug) AS title,COALESCE(r.rev,0) AS rev,COALESCE(b.manifest_json,'[]') AS manifest FROM skills s LEFT JOIN skill_heads h ON h.skill_id=s.skill_id LEFT JOIN skill_revs r ON r.skill_id=s.skill_id AND r.rev=h.head_rev LEFT JOIN bundles b ON b.hash=r.bundle_hash ORDER BY slug".query_as<Skill>()?
-    let toggles = sql"SELECT * FROM machine_skill_state WHERE machine_id=${m.machine_id}".query_as<Toggle>()?
-    let machine_toggles: Option<Vec<MachineToggle>> = .None
-    let conflicts: Vec<Conflict> = []
-    let pending_pairs: Vec<PendingPair> = []
-    if m.role == "full" {
-        machine_toggles = .Some(sql"SELECT * FROM machine_skill_state".query_as<MachineToggle>()?)
-        conflicts = sql"SELECT * FROM conflicts WHERE status='open'".query_as<Conflict>()?
-        pending_pairs = sql"SELECT * FROM pair_requests WHERE status='pending' AND expires_at>${now()} AND code!='' ORDER BY created_at LIMIT 16".query_as<PendingPair>()?
-    }
+    let toggles = sql"SELECT skill_id, enabled FROM machine_skill_state WHERE machine_id=${m.machine_id}".query_as<Toggle>()?
+    let machine_toggles = sql"SELECT machine_id, skill_id, enabled FROM machine_skill_state".query_as<MachineToggle>()?
+    let conflicts = sql"SELECT * FROM conflicts WHERE status='open'".query_as<Conflict>()?
+    let pending_pairs = sql"SELECT * FROM pair_requests WHERE status='pending' AND expires_at>${now()} AND code!='' ORDER BY created_at LIMIT 16".query_as<PendingPair>()?
     let rev = head_rev("doc", "agents-base")?
     let text = if rev == 0 { "" } else { std.bytes.to_str(blob(root, revision(root, "doc", "agents-base", rev)?)?) ?? "" }
     let sources = sources()?
-    let machines: Vec<Presence> = []
-    let requests: Vec<UpdateRequest> = []
-    if m.role == "full" {
-        machines = sql"SELECT machine_id AS id,display_name AS name,os,arch,role,last_seen_at AS last_seen,last_seq,revoked_at,(revoked_at IS NULL AND last_seen_at>=${now()-45}) AS online FROM machines ORDER BY created_at".query_as<Presence>()?
-        requests = sql"SELECT * FROM update_requests".query_as<UpdateRequest>()?
-    }
+    let machines = sql"SELECT machine_id AS id,display_name AS name,os,arch,last_seen_at AS last_seen,last_seq,revoked_at,(revoked_at IS NULL AND last_seen_at>=${now()-45}) AS online FROM machines ORDER BY created_at".query_as<Presence>()?
     let history = sql"SELECT l.seq,l.created_at AS at,machine_id AS actor,entity_kind AS kind,entity_id,op,coalesce(d.rev,r.rev) AS rev FROM change_log l LEFT JOIN doc_revs d ON d.created_seq=l.seq LEFT JOIN skill_revs r ON r.created_seq=l.seq WHERE entity_kind!='pair' ORDER BY l.seq DESC LIMIT 50".query_as<History>()?
     let name = sql"SELECT display_name FROM machines WHERE machine_id=${m.machine_id}".scalar_opt<str>()?
-    Snapshot { seq: latest()?, rev, text, skills, toggles, machine_toggles, conflicts, pending_pairs, name,
-        upstream_sources: .Some(sources), requests: .Some(requests), history: .Some(history), machines: .Some(machines) }
+    Snapshot { seq: latest()?, rev, text, skills, toggles, machine_toggles: .Some(machine_toggles), conflicts, pending_pairs, name,
+        upstream_sources: .Some(sources), history: .Some(history), machines: .Some(machines) }
 }
 
 fn param(path: str, key: str) -> i64 {
@@ -66,18 +53,15 @@ fn param(path: str, key: str) -> i64 {
     0
 }
 
-fn toggle(m: Machine, id: str, j: std.json.Value) -> Reply
+fn toggle(m: Machine, target_id: str, id: str, j: std.json.Value) -> Reply
 needs { sql.Db, std.sys.Clock }
 fails { sql.Error, Problem } {
-    let n = number(j, "client_seq")
     let v = j.get("enabled") ?? std.json.Value.Null
     let .Some(on) = v.as_bool() else { fail bad("Expected enabled") }
-    if n < 1 || n == std.i64.MAX { fail bad("Expected positive client_seq") }
-    let old = sql"SELECT client_seq FROM machine_skill_state WHERE machine_id=${m.machine_id} AND skill_id=$id".scalar_opt<i64>()? ?? 0
-    if n > old {
-        let seq = change(Event { kind: "toggle", id: id.clone(), op: "set", actor: m.machine_id.clone() })?
-        let _ = sql"INSERT OR REPLACE INTO machine_skill_state VALUES(${m.machine_id},$id,$on,$n,$seq)".exec()?
-    }
+    let _ = sql"SELECT skill_id FROM skills WHERE skill_id=$id".scalar<str>()?
+    let _ = sql"SELECT machine_id FROM machines WHERE machine_id=$target_id AND revoked_at IS NULL".scalar<str>()?
+    let seq = change(Event { kind: "toggle", id: id.clone(), op: "set", actor: m.machine_id.clone() })?
+    let _ = sql"INSERT OR REPLACE INTO machine_skill_state(machine_id,skill_id,enabled,updated_seq) VALUES($target_id,$id,$on,$seq)".exec()?
     reply(200, "{}")
 }
 
@@ -90,17 +74,14 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let action = p.get(3) ?? ""
     let actor = m.machine_id
     if r.method == "PUT" && p.len() == 5 && p[1] == "machines" && action == "skills" {
-        if actor != id { fail forbidden() }
-        let _ = sql"SELECT skill_id FROM skills WHERE skill_id=${p[4]}".scalar<str>()?
-        return toggle(m, p[4], j)?
+        return toggle(m, id, p[4], j)?
     }
     if r.method == "PUT" && p.len() == 4 && p[1] == "skills" && action == "upstream" {
         return upstream(root, m, id, j)?
     }
-    if m.role != "full" { fail forbidden() }
     if r.method != "POST" { fail bad("Expected POST") }
     if path == "/invites" {
-        let code = mint("INV", field(j, "role", "node"), actor, number(j, "ttl", 600))?
+        let code = mint("INV", actor, number(j, "ttl", 600))?
         return reply(200, "{\"code\":\"$code\"}")
     }
     if path == "/docs/agents-base/revs" {
@@ -121,9 +102,12 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         return reply(200, "{\"skill_id\":\"$slug\"}")
     }
     if p.len() != 4 { fail bad("Unknown operation") }
-    if p[1] == "pair" && (action == "approve" || action == "deny") { return decide(actor, id, action == "approve", field(j, "role", "node"))? }
+    if p[1] == "pair" && (action == "approve" || action == "deny") { return decide(actor, id, action == "approve")? }
     if p[1] == "machines" && action == "revoke" {
+        if id == actor { fail bad("Cannot revoke this machine") }
         let target = sql"SELECT machine_id FROM machines WHERE machine_id=$id AND revoked_at IS NULL".scalar<str>()?
+        let remaining = sql"SELECT count(*) FROM machines WHERE revoked_at IS NULL AND machine_id!=$target".scalar<i64>()?
+        if remaining == 0 { fail bad("Cannot revoke the last active machine") }
         let _ = sql"UPDATE machines SET revoked_at=${now()} WHERE machine_id=$target".exec()?
         let _ = change(Event { kind: "machine", id: target.clone(), op: "revoked", actor: actor.clone() })?
         return reply(200, "{}")
@@ -158,8 +142,7 @@ fails { sql.Error, std.sys.IoError, Problem } {
         return (json(events), seq)
     }
     if path == "/machines" {
-        if m.role != "full" { fail forbidden() }
-        return (json(sql"SELECT machine_id,display_name,os,arch,role,created_at,COALESCE(last_seen_at,created_at) AS last_seen_at,COALESCE(last_seq,0) AS last_seq FROM machines WHERE revoked_at IS NULL".query_as<MachineInfo>()?), 0)
+        return (json(sql"SELECT machine_id,display_name,os,arch,created_at,COALESCE(last_seen_at,created_at) AS last_seen_at,COALESCE(last_seq,0) AS last_seq FROM machines WHERE revoked_at IS NULL".query_as<MachineInfo>()?), 0)
     }
     fail Problem { status: 404, message: "Unknown route" }
 }
@@ -198,7 +181,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         }
     }
     let result = if path.starts_with("/blobs/") {
-        if r.method != "PUT" || m.role != "full" { fail forbidden() }
+        if r.method != "PUT" { fail forbidden() }
         save_blob(root, path.strip_prefix("/blobs/") ?? "", r.body)?
         reply(200, "{}")
     } else {

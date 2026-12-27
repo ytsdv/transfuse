@@ -43,7 +43,6 @@ test "bootstrap clears all requests made before the first machine joined" {
 test "device approval delivers once and revocation prevents replay" {
     provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
         let a = first()?
-        assert a.role == "full"
         assert bootstrap()? is .None
         let start = SyncBackend.send(request("POST", "/pair/start"))?
         let code = field(decode<std.json.Value>(start.text())?, "code")
@@ -55,14 +54,15 @@ test "device approval delivers once and revocation prevents replay" {
         assert SyncBackend.send(request("POST", "/pair/$code/approve", a.token))?.status == 200
         assert SyncBackend.send(request("POST", "/pair/cancel", "", body: start.text()))?.status == 400
         let b = decode<Credentials>(SyncBackend.send(poll)?.text())?
-        assert b.role == "node"
         assert snapshot("/hub", auth(a.token)?)?.pending_pairs.len() == 0
         assert SyncBackend.send(poll)?.status == 403
-        assert SyncBackend.send(request("POST", "/skills", b.token))?.status == 403
-        assert SyncBackend.send(request("POST", "/invites", b.token))?.status == 403
+        assert SyncBackend.send(request("POST", "/skills", b.token, body: "{\"slug\":\"peer-skill\"}"))?.status == 200
+        assert SyncBackend.send(request("POST", "/invites", b.token, body: "{\"ttl\":60}"))?.status == 200
         assert SyncBackend.send(request("GET", "/snapshot", b.token))?.status == 200
-        assert SyncBackend.send(request("POST", "/machines/${b.machine_id}/revoke", a.token))?.status == 200
-        assert SyncBackend.send(request("GET", "/snapshot", b.token))?.status == 401
+        assert SyncBackend.send(request("GET", "/machines", b.token))?.status == 200
+        assert SyncBackend.send(request("POST", "/machines/${a.machine_id}/revoke", b.token))?.status == 200
+        assert SyncBackend.send(request("GET", "/snapshot", a.token))?.status == 401
+        assert SyncBackend.send(request("POST", "/machines/${b.machine_id}/revoke", b.token))?.status == 400
     }
 }
 
@@ -126,8 +126,9 @@ test "wire routes authenticate and verify binary uploads" {
     }
 }
 
-test "expiry, denial, role boundaries and stale toggles" {
-    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+test "expiry, denial and peer routes" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        provide { std.sys.MemFs(), Loopback("/hub") } {
         let a = first()?
         let denied = SyncBackend.send(request("POST", "/pair/start"))?
         let code = field(decode<std.json.Value>(denied.text())?, "code")
@@ -155,21 +156,77 @@ test "expiry, denial, role boundaries and stale toggles" {
         let redeem = request("POST", "/pair/redeem", "", body: fresh.text())
         let b = decode<Credentials>(SyncBackend.send(redeem)?.text())?
         assert SyncBackend.send(redeem)?.status == 401
-        assert doc(b.token, 0, "no")?.status == 403
-        assert SyncBackend.send(request("POST", "/machines/${a.machine_id}/revoke", b.token))?.status == 403
-        assert SyncBackend.send(request("POST", "/skills", a.token, body: "{\"slug\":\"sample\",\"kind\":\"upstream\"}"))?.status == 200
+        assert doc(b.token, 0, "peer doc")?.status == 200
+        assert SyncBackend.send(request("POST", "/skills", b.token, body: "{\"slug\":\"sample\",\"kind\":\"upstream\"}"))?.status == 200
         let source = "{\"source_url\":\"https://example.org/x\"}"
         let put = "/skills/sample/upstream"
-        assert SyncBackend.send(request("PUT", put, b.token, body: source.clone()))?.status == 403
         assert SyncBackend.send(request("PUT", put, a.token, body: source))?.status == 202
         assert SyncBackend.send(request("PUT", put, b.token))?.status == 202
-        let on = "{\"client_seq\":2,\"enabled\":true}"
+        let on = "{\"enabled\":true}"
         let own = "/machines/${b.machine_id}/skills/sample"
-        assert SyncBackend.send(request("PUT", own, a.token, body: on.clone()))?.status == 403
-        assert SyncBackend.send(request("PUT", own, b.token, body: on))?.status == 200
-        assert SyncBackend.send(request("PUT", own, b.token, body: "{\"client_seq\":1,\"enabled\":false}"))?.status == 200
-        assert sql"SELECT enabled FROM machine_skill_state".scalar<i64>()? == 1
-        for event in changes(auth(b.token)?, 0)? { assert event.entity_kind != "pair" }
+        assert SyncBackend.send(request("PUT", own, a.token, body: on))?.status == 200
+        assert sql"SELECT enabled FROM machine_skill_state WHERE machine_id=${b.machine_id} AND skill_id='sample'".scalar<i64>()? == 1
+        assert SyncBackend.send(request("PUT", own, b.token, body: "{\"enabled\":false}"))?.status == 200
+        assert sql"SELECT enabled FROM machine_skill_state WHERE machine_id=${b.machine_id} AND skill_id='sample'".scalar<i64>()? == 0
+        let has_pair = false
+        for event in changes(auth(b.token)?, 0)? { if event.entity_kind == "pair" { has_pair = true } }
+        assert has_pair
+        }
+    }
+}
+
+test "cross-machine toggles follow hub order and deduplicate retries" {
+    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+        let a = first()?
+        let b = decode<Credentials>(enroll(Device { name: "two", os: "Linux", arch: "arm64" })?.text())?
+        assert SyncBackend.send(request("POST", "/skills", a.token, body: "{\"slug\":\"demo\"}"))?.status == 200
+        let path = "/machines/${b.machine_id}/skills/demo"
+        let first = SyncBackend.send(request("PUT", path, a.token, body: "{\"enabled\":true}", key: "k1"))?
+        assert first.status == 200
+        let seq1 = sql"SELECT updated_seq FROM machine_skill_state WHERE machine_id=${b.machine_id} AND skill_id='demo'".scalar<i64>()?
+        let max_seq = sql"SELECT max(seq) FROM change_log".scalar<i64>()?
+        assert seq1 == max_seq
+        assert SyncBackend.send(request("PUT", path, b.token, body: "{\"enabled\":false}", key: "k2"))?.status == 200
+        let seq2 = sql"SELECT updated_seq FROM machine_skill_state WHERE machine_id=${b.machine_id} AND skill_id='demo'".scalar<i64>()?
+        assert seq2 > seq1
+        // Replaying an earlier idempotency key returns the cached result without changing hub state.
+        assert SyncBackend.send(request("PUT", path, a.token, body: "{\"enabled\":true}", key: "k1"))?.status == 200
+        assert sql"SELECT enabled FROM machine_skill_state WHERE machine_id=${b.machine_id} AND skill_id='demo'".scalar<i64>()? == 0
+        let snap = snapshot("/hub", auth(b.token)?)?
+        assert snap.toggles.len() == 1 && snap.toggles[0].enabled == 0
+        let switches = snap.machine_toggles ?? []
+        assert switches.len() == 1 && switches[0].machine_id == b.machine_id && switches[0].enabled == 0
+    }
+}
+
+test "peer revoke guardrails reject self, last active and invalid targets" {
+    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+        let a = first()?
+        let b = decode<Credentials>(enroll(Device { name: "two", os: "Linux", arch: "arm64" })?.text())?
+        let self_revoke = SyncBackend.send(request("POST", "/machines/${a.machine_id}/revoke", a.token))?
+        assert self_revoke.status == 400 && self_revoke.text().contains("Cannot revoke this machine")
+        assert SyncBackend.send(request("POST", "/machines/${b.machine_id}/revoke", a.token))?.status == 200
+        let call = request("POST", "/machines/${a.machine_id}/revoke", a.token)
+        let last_rejected = try {
+            let _ = mutate("/hub", Machine { machine_id: "other", last_seen_at: 0, last_seq: 0 }, call, .Null)?
+            false
+        } catch {
+            Problem { status, message } => {
+                if status != 400 || message != "Cannot revoke the last active machine" { fail bad("Unexpected error $status $message") }
+                true
+            },
+            _ => ?,
+        }
+        assert last_rejected
+        assert SyncBackend.send(request("POST", "/skills", a.token, body: "{\"slug\":\"demo\"}"))?.status == 200
+        let targets: Vec<str> = [b.machine_id.clone(), "nope"]
+        for target in targets {
+            let rejected = SyncBackend.send(request("PUT", "/machines/$target/skills/demo", a.token, body: "{\"enabled\":true}"))?
+            assert rejected.status == 404 || rejected.status == 400
+        }
+        let unknown_skill = SyncBackend.send(request("PUT", "/machines/${a.machine_id}/skills/nope", a.token, body: "{\"enabled\":true}"))?
+        assert unknown_skill.status == 404 || unknown_skill.status == 400
+        assert SyncBackend.send(request("GET", "/snapshot", b.token))?.status == 401
     }
 }
 

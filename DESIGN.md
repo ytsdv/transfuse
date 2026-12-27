@@ -8,7 +8,7 @@
 
 ## 1. Overview
 
-`transfuse` synchronizes AI coding agent **skills** and **global instructions (`AGENTS.md`)** across multiple machines, with per-machine skill toggling, local instruction appending, automatic background updates, and first-class support for both headless servers (CLI/TUI) and desktops (native GUI).
+`transfuse` synchronizes AI coding agent **skills** and **global instructions (`AGENTS.md`)** across multiple machines, with per-machine skill toggling from any peer, local instruction appending, automatic background updates, and first-class support for both headless servers (CLI/TUI) and desktops (native GUI).
 
 ### Non-Goals (v1)
 - No Git repository as the sync transport.
@@ -69,35 +69,35 @@ One Blood workspace produces two binaries sharing a single `core` library:
 - `transfuse serve` binds to `0.0.0.0:8787` inside the container with a single persistent `/data` volume (`sync.db` + `blobs/`).
 - **Caddy** (or an existing reverse proxy such as Traefik/nginx with `proxy_buffering off` for SSE) terminates HTTPS in front of `transfuse serve`. Blood never terminates server-side TLS.
 
-### Credentials & Roles
+### Credentials & Peer Trust
 - Every enrolled machine receives a **256-bit opaque bearer token** generated from the OS CSPRNG (e.g. `tf_live_<base64url>`).
 - The hub stores only `SHA-256(token)` and validates with constant-time comparison (no JWTs, no passwords).
-- **Roles:**
-  - `full`: edit shared `base/AGENTS.md`, publish custom skills, approve/revoke machines, manage own toggles.
-  - `node`: pull updates, trigger upstream skill updates, manage **its own** enabled skills only.
+- **Peers, not roles:** every enrolled machine is a full peer. Any active peer can edit shared `base/AGENTS.md`, publish custom skills, trigger upstream updates, approve/revoke machines, and toggle skills on any active machine.
+- **Revocation guardrails:** the hub blocks self-revocation (`Cannot revoke this machine`) and refuses to revoke the last active machine (`Cannot revoke the last active machine`), so a hub can never lock itself out of management.
 - **Storage:** OS keychain on desktop (macOS Keychain / Windows Credential Manager / Linux Secret Service with `0600` fallback); `~/.config/transfuse/credentials` (`0600`) on headless machines.
 
 ### Login Scenarios
 
 1. **First-Time Hub Bootstrap**
    - On first startup with `0` machines, `transfuse serve` prints a single-use bootstrap invite code (15-min TTL, e.g. `BOOT-7X4K-9M2Q`) to logs.
-   - Re-mint anytime via `docker compose exec hub transfuse serve invite --role full`.
-   - Redeem in GUI or CLI (`transfuse login <url> --code <invite>`) → creates first `full` machine.
+   - Re-mint anytime via `docker compose exec hub transfuse serve invite`.
+   - Redeem in GUI or CLI (`transfuse login <url> --code <invite>`) → creates the first peer machine.
 
 2. **Desktop GUI Login (Device-Code Flow)**
    - New GUI enters hub URL → `POST /api/v1/pair/start` → receives short pairing code (`K7M4-9P2X`, 5-min TTL) + in-memory `poll_secret` and starts long-polling `POST /api/v1/pair/poll`.
-   - Logged-in `full` desktops receive an immediate SSE event and show an approval banner (`[Approve as Full]`, `[Approve as Node]`, `[Deny]`). Logged-in CLIs can also run `transfuse machines approve K7M4-9P2X`.
+   - Any logged-in desktop peer receives an immediate SSE event and shows an approval banner (`[Approve]`, `[Deny]`). Logged-in CLIs can also run `transfuse machines approve K7M4-9P2X`.
    - On approval, the new GUI receives `{ machine_id, token }` once, saves it, opens SSE, and syncs.
 
 3. **Headless SSH Login (Interactive)**
    - `transfuse login https://sync.example.com` runs the same device-code flow, prints `K7M4-9P2X`, waits for approval on your desktop GUI, writes credentials (`0600`), and starts syncing.
 
 4. **Headless Scripted Login (One-Time Invite)**
-   - Generate an invite code from desktop GUI or trusted CLI (`transfuse machines invite --role node --ttl 10m`).
+   - Generate an invite code from desktop GUI or CLI (`transfuse machines invite --ttl 10m`).
    - Run `transfuse login https://sync.example.com --code INV-... --name prod-vps-1`.
 
 5. **Revocation**
    - `transfuse machines revoke <name>` (or GUI button) sets `revoked_at`, immediately closes the machine's SSE stream, and rejects future requests with `401`.
+   - The hub rejects revoking the calling machine or the last active machine.
 
 ---
 
@@ -106,7 +106,7 @@ One Blood workspace produces two binaries sharing a single `core` library:
 ### Ordering & Conflict Rules
 - **Server `seq`** (`change_log.seq`, monotonic `AUTOINCREMENT`): drives delta sync (`GET /api/v1/sync/changes?since=<seq>`) and SSE event IDs.
 - **Per-entity `rev`** (`base_rev` optimistic CAS): used for shared mutable documents (`base/AGENTS.md`) and custom skill bundles.
-- **Per-machine state:** scoped to `(machine_id, skill_id)` with a client HLC (`client_seq`). Only that machine writes its own rows — toggles across machines can **never** conflict.
+- **Per-machine state:** scoped to `(machine_id, skill_id)`. Any active peer may toggle any active peer's skills. Rows are ordered by hub arrival (`updated_seq`, i.e. `change_log.seq`, last-write-wins) rather than client clocks, so clock skew cannot suppress a toggle; `Idempotency-Key` handles retries. Local toggles are **offline-first** (written locally immediately and queued in the outbox), while remote toggles are **live-only** (require hub connectivity; toggling an offline remote machine succeeds on the hub and applies when that machine reconnects).
 - **Three-way merge, never silent LWW:**
   - When a `base/AGENTS.md` or custom-skill write has `base_rev < head_rev`, the hub runs `pkg/diff` 3-way merge against the stored `base_rev` ancestor.
   - Clean merge → advances `head_rev` with a merge revision.
@@ -165,13 +165,12 @@ CREATE TABLE doc_heads (
 CREATE TABLE machines (
   machine_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
   os TEXT NOT NULL, arch TEXT NOT NULL,
-  role TEXT NOT NULL CHECK(role IN ('full', 'node')),
   token_hash BLOB UNIQUE NOT NULL,
   created_at INTEGER NOT NULL, last_seen_at INTEGER, last_seq INTEGER, revoked_at INTEGER
 );
 CREATE TABLE machine_skill_state (
   machine_id TEXT NOT NULL, skill_id TEXT NOT NULL,
-  enabled INTEGER NOT NULL, client_seq INTEGER NOT NULL, updated_seq INTEGER NOT NULL,
+  enabled INTEGER NOT NULL, updated_seq INTEGER NOT NULL,
   PRIMARY KEY (machine_id, skill_id)
 );
 
@@ -183,7 +182,7 @@ CREATE TABLE pair_requests (
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
 );
 CREATE TABLE invite_codes (
-  code_hash BLOB PRIMARY KEY, role TEXT NOT NULL,
+  code_hash BLOB PRIMARY KEY,
   created_by TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER
 );
 
@@ -210,7 +209,7 @@ CREATE TABLE client_requests (
 - **Sync:** `GET /snapshot`, `GET /sync/changes?since=<seq>&wait=<0..25>`, `GET /events?since=<seq>` (SSE with `id: <seq>` + 15s heartbeat)
 - **Blobs:** `GET /blobs/{sha256}`, `PUT /blobs/{sha256}` (idempotent, server verifies SHA-256)
 - **Catalog & Docs:** `POST /skills`, `POST /skills/{id}/revs`, `PUT /skills/{id}/upstream`, `POST /docs/agents-base/revs`
-- **Machine State:** `PUT /machines/{id}/skills/{skill_id}`, `GET /machines`, `POST /machines/{id}/revoke`
+- **Machine State:** `PUT /machines/{id}/skills/{skill_id}` (any active peer may toggle any active peer's skills; ordered by hub arrival `updated_seq`), `GET /machines`, `POST /machines/{id}/revoke` (blocks self-revocation and revoking the last active machine)
 - **Conflicts:** `POST /conflicts/{id}/resolve`, `POST /conflicts/{id}/abandon`
 
 All mutating endpoints accept `Idempotency-Key`. The daemon exposes a Blood `service SyncBackend` (`HubHttp` + `Loopback` layers) with SSE push → long-poll fallback → interval poll fallback, plus a local SQLite outbox for offline edits.
@@ -246,9 +245,10 @@ base/AGENTS.md (synced via hub)
   + ~/.config/transfuse/AGENTS.local.md (machine-private, never synced)
 ```
 
-- Stamped with a compact HTML comment header containing a **recipe hash** (`<!-- transfuse:managed v1 recipe=sha256:... -->`).
+- **Pure Markdown output:** compiled `AGENTS.md` / `CLAUDE.md` files contain no managed-comment header. The extra separator newline is omitted when either `base` or `local` is empty, so the joined text is exactly `base`, `local`, or `base + "\n" + local`.
+- Cursor's `.mdc` target keeps its `---\nalwaysApply: true\n---\n` frontmatter prefix; it is not part of the Markdown formats.
 - Written atomically (temp file + fsync + OS-appropriate replace) as a real file (never symlinked, since Claude's Edit/Write tools refuse symlinked `CLAUDE.md`).
-- **Drift protection:** Before writing, compare the on-disk file hash to the last applied hash recorded in local SQLite. If externally modified, back it up, pause updates for that target only, and prompt to **Import diff into `AGENTS.local.md`** or **Regenerate**. Never silently overwrite.
+- **Drift protection:** Relies strictly on local SQLite content hashes. Before writing, compare the on-disk file hash to the last applied hash recorded in local SQLite. If externally modified, back it up, pause updates for that target only, and prompt to **Import diff into `AGENTS.local.md`** or **Regenerate**. Never silently overwrite.
 - Warns if compiled output exceeds an agent's configured `max_bytes` budget or if a shadow file (e.g. `~/.codex/AGENTS.override.md`) exists.
 
 ---
@@ -304,21 +304,24 @@ On Windows, `SymlinkToCanonical` creates NTFS **directory junctions** (no elevat
 ## 8. CLI, TUI & Desktop GUI Surface
 
 ### Core CLI Commands
-- `transfuse serve [--bind 0.0.0.0:8787] [--data /data]` / `serve invite [--role full|node]`
+- `transfuse serve [--bind 0.0.0.0:8787] [--data /data]` / `serve invite`
 - `transfuse login <url> [--code INV-...] [--name NAME]`
 - `transfuse status [--json]`
-- `transfuse list [--enabled | --disabled] [--json]`
-- `transfuse enable <skill...>` / `transfuse disable <skill...>`
+- `transfuse list [--machine <name|id>] [--enabled | --disabled] [--json]`
+- `transfuse enable <skill...> [--machine <name|id|all>]` / `transfuse disable <skill...> [--machine <name|id|all>]`
 - `transfuse add <owner/repo[@ref]> [--skill NAME]` / `transfuse update [skill...]` / `transfuse check`
 - `transfuse agents show [--base | --local | --effective]` / `transfuse agents edit-base` / `transfuse agents edit-local`
 - `transfuse sync` / `transfuse conflicts` / `transfuse resolve <id> [--ours | --theirs | --edit]`
 - `transfuse machines list | approve <code> | invite | revoke <name>`
 - `transfuse daemon status | install | uninstall | run`
-- `transfuse` (no args in TTY) → launches **`pkg/tui`** (80×24 SSH-friendly: Skills, `AGENTS.md`, Sync/Conflicts tabs)
+- `transfuse` (no args in TTY) → launches **`pkg/tui`** (80×24 SSH-friendly: Skills, `AGENTS.md`, Machines, Conflicts tabs; `m` on a skill toggles it across machines, `Enter` on a machine toggles its skills)
+
+Without `--machine`, `enable`/`disable` act on this machine and stay offline-first (queued in the outbox). `--machine` targeting another peer is live-only and requires hub connectivity; `--machine all` applies to every active peer, using the offline-first path for this machine and live updates for the rest.
 
 ### Desktop GUI (`transfuse-gui`)
 - Built in Blood (`pkg/ui` + `pkg/ui.app`), speaking to the local daemon via JSON-RPC.
-- Views: **Skills** (search + toggle grid + update badges), **`AGENTS.md`** (split-pane Base + Local Append → live daemon-rendered Effective preview + drift banner), **Machines** (approval banners, invite generator, revoke), **Sync & Conflicts** (3-way diff resolution).
+- Views: **Skills** (search + toggle list + update badges, focused on this machine with a fleet count badge), **`AGENTS.md`** (split-pane Base + Local Append → live daemon-rendered Effective preview + drift banner), **Machines** (approval banners, invite generator, machine list + Machine Inspector for per-machine skill switches, revoke with self/last-machine guards), **Sync & Conflicts** (3-way diff resolution).
+- The Skills Inspector adds an **"Enabled on machines"** section: orange switches for this machine, blue switches for remote peers (live-only, disabled while offline), with `All`/`None` quick actions. The Machines view has a right-hand Machine Inspector listing every skill with switches for the selected machine.
 
 ---
 

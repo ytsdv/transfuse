@@ -47,10 +47,15 @@ fn detected(home: str) -> Vec<AgentSpec> needs { std.sys.Env, std.sys.Fs } fails
     active
 }
 
+fn join_instructions(base: str, local: str) -> str {
+    if base == "" { return local.clone() }
+    if local == "" { return base.clone() }
+    "$base\n$local"
+}
+
 fn compile_instructions(a: AgentSpec, base: str, local: str) -> str {
     let prefix = if a.instruction_format is .MdcAlwaysApply { "---\nalwaysApply: true\n---\n" } else { "" }
-    let recipe = sha("$prefix${base.len()}:$base\n$local")
-    "${prefix}<!-- transfuse:managed v1 recipe=sha256:$recipe -->\n$base\n$local"
+    "$prefix${join_instructions(base, local)}"
 }
 
 @derive(sql.Row, std.Json)

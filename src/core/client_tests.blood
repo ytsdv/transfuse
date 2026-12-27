@@ -6,7 +6,7 @@ test "atomic credentials, target warnings and drift isolation" {
         defer tmp.close_quiet()
         let root = tmp.path()
         local_schema()?
-        let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", role: "node", token: "secret" } }
+        let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", token: "secret" } }
         save_session(root, session, .File)?
         assert std.sys.Fs.stat("$root/credentials")?.mode & 511 == 384
         assert decode<Session>(load_session(root)?)?.auth.token == "secret"
@@ -15,13 +15,12 @@ test "atomic credentials, target warnings and drift isolation" {
         assert specs[0].skill_root == "$root/custom/skills"
         let codex = specs[1].clone()
         assert codex.max_instruction_bytes == 32768
-        codex.max_instruction_bytes = 12
+        codex.max_instruction_bytes = 5
         write_file("$root/code/AGENTS.override.md", "shadow")?
         assert apply_doc(root, codex, "base", "local")?.len() == 2
         let path = codex.instruction_path
         let text = read_text(path)?
-        assert text.starts_with("<!-- transfuse:managed v1 recipe=sha256:")
-        assert text.ends_with("\nbase\nlocal")
+        assert text == "base\nlocal" && !text.contains("transfuse:managed")
         write_file(path, "$text\nexternal\n")?
         assert apply_doc(root, codex, "new", "local")?.len() == 3
         let row = sql"SELECT * FROM applied WHERE path=$path".query_one<Applied>()?
@@ -29,8 +28,7 @@ test "atomic credentials, target warnings and drift isolation" {
         assert read_text(path)? == read_text(row.backup)?
         let _ = apply_doc(root, specs[3], "new", "local")?
         let cursor = read_text(specs[3].instruction_path)?
-        assert cursor.starts_with("---\nalwaysApply: true\n---\n<!--")
-        assert cursor.ends_with("new\nlocal")
+        assert cursor == "---\nalwaysApply: true\n---\nnew\nlocal"
         import_diff(root, row)?
         assert read_text("$root/AGENTS.local.md")?.contains("external")
         let _ = apply_doc(root, codex, "new", "local", true)?
@@ -40,6 +38,22 @@ test "atomic credentials, target warnings and drift isolation" {
 
 layer Offline: SyncBackend {
     fn send(_r: Call) -> Reply fails { Problem } { fail Problem { status: 503, message: "offline" } }
+}
+
+test "instructions compile as pure markdown and join empty parts cleanly" {
+    let specs = registry("/home", "", "")
+    let codex = specs[1]
+    let cursor = specs[3]
+    assert join_instructions("base", "local") == "base\nlocal"
+    assert join_instructions("", "local") == "local"
+    assert join_instructions("base", "") == "base"
+    assert join_instructions("", "") == ""
+    assert compile_instructions(codex, "base", "local") == "base\nlocal"
+    assert compile_instructions(codex, "", "local") == "local"
+    assert compile_instructions(codex, "base", "") == "base"
+    assert compile_instructions(codex, "", "") == ""
+    assert compile_instructions(cursor, "base", "local") == "---\nalwaysApply: true\n---\nbase\nlocal"
+    assert compile_instructions(cursor, "", "") == "---\nalwaysApply: true\n---\n"
 }
 
 test "offline publish and toggle replay materializes real skills and preserves other entries" {
@@ -60,7 +74,7 @@ test "offline publish and toggle replay materializes real skills and preserves o
         provide { Loopback(home.clone()) } {
             provide { sql.sqlite.Memory } {
                 local_schema()?
-                let _ = sql"INSERT INTO account(machine_id,hub,role) VALUES(${c.session.auth.machine_id},'loop','full')".exec()?
+                let _ = sql"INSERT INTO account(machine_id,hub) VALUES(${c.session.auth.machine_id},'loop')".exec()?
                 provide { Offline } {
                     publish_dir(c, "$home/source", "sample")?
                     send_pending(c)?
@@ -91,6 +105,57 @@ test "offline publish and toggle replay materializes real skills and preserves o
                 assert !std.sys.Fs.exists("$home/copy/sample")?
                 assert read_text("$home/.agents/skills/other/SKILL.md")? == "mine"
                 assert read_text("$home/.claude/skills/synced/SKILL.md")? == "reserved"
+            }
+        }
+    }
+}
+
+test "local offline toggles flush on reconnect and remote toggles apply live" {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let hub_root = "$base/hub"
+        let a = first()?
+        let b = decode<Credentials>(enroll(Device { name: "two", os: "linux", arch: "arm64" })?.text())?
+        let home_a = "$base/a"
+        let home_b = "$base/b"
+        let agents: Vec<AgentSpec> = []
+        provide { Loopback(hub_root.clone()) } {
+            provide { sql.sqlite.Memory } {
+                local_schema()?
+                let cb = Client { home: home_b.clone(), root: "$home_b/config", session: Session { url: "loop", auth: b.clone() }, agents: agents.clone() }
+                use_account(cb)?
+                write_file("$home_b/source/SKILL.md", "# Demo")?
+                publish_dir(cb, "$home_b/source", "demo")?
+                sync(cb)?
+                assert load_skill("demo")?.rev == 1
+                provide { Offline } {
+                    set_enabled(cb, "demo", true)?
+                    send_pending(cb)?
+                    assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 1
+                }
+                assert sql"SELECT enabled FROM toggles WHERE skill_id='demo'".scalar<i64>()? == 1
+                sync(cb)?
+                assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
+                assert read_text("$home_b/.agents/skills/demo/SKILL.md")? == "# Demo"
+                set_remote_enabled(cb, a.machine_id, "demo", true)?
+                assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
+                let snap = decode<Snapshot>(api(cb, "GET", "/snapshot")?.text())?
+                let remote_on = false
+                for t in snap.machine_toggles ?? [] {
+                    if t.machine_id == a.machine_id && t.skill_id == "demo" { remote_on = t.enabled == 1 }
+                }
+                assert remote_on
+                assert sql"SELECT enabled FROM toggles WHERE skill_id='demo'".scalar<i64>()? == 1
+            }
+            provide { sql.sqlite.Memory } {
+                local_schema()?
+                let ca = Client { home: home_a.clone(), root: "$home_a/config", session: Session { url: "loop", auth: a.clone() }, agents: agents.clone() }
+                use_account(ca)?
+                sync(ca)?
+                assert sql"SELECT enabled FROM toggles WHERE skill_id='demo'".scalar<i64>()? == 1
+                assert read_text("$home_a/.agents/skills/demo/SKILL.md")? == "# Demo"
             }
         }
     }
@@ -161,7 +226,7 @@ test "a failed credential rename leaves no temporary file" {
         defer tmp.close_quiet()
         let root = tmp.path()
         std.sys.Fs.create_dir("$root/credentials")?
-        let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", role: "node", token: "secret" } }
+        let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", token: "secret" } }
         let saved = try { save_session(root, session, .File)?; true } catch {
             std.sys.IoError { .. } => false,
             _ => ?,
@@ -171,7 +236,7 @@ test "a failed credential rename leaves no temporary file" {
     }
 }
 
-test "a forbidden request stays available for inspection and later edits sync" {
+test "a rejected request stays available for inspection and later edits sync" {
     provide { Junction, std.sys.Host, sql.sqlite.Memory } {
         let auth = first()?
         let c = Client { home: "/home", root: "/home/config", session: Session { url: "loop", auth }, agents: [] }
@@ -184,11 +249,11 @@ test "a forbidden request stays available for inspection and later edits sync" {
                     Problem { status, .. } => status,
                     _ => ?,
                 }
-                assert status == 403
+                assert status == 400
                 sync(c)?
                 assert base_text()? == "accepted"
                 let failed = sql"SELECT * FROM outbox".query_as<Pending>()?
-                assert failed.len() == 1 && failed[0].error.starts_with("403")
+                assert failed.len() == 1 && failed[0].error.starts_with("400")
             }
         }
     }
@@ -246,7 +311,7 @@ test "desktop stores a key reference and falls back on a failed write" {
         let root = home.path()
         let data = std.sync.Shared.new_mutex<str>("")
         defer data.release_mutex()
-        let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", role: "node", token: "secret" } }
+        let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", token: "secret" } }
         provide { TestVault(data,true) } {
             save_session(root,session,.Keychain)?
             let ref = read_text("$root/credentials")?
@@ -272,7 +337,7 @@ test "legacy manifest entries are not executable" {
 }
 
 fn test_client(home: str) -> Client {
-    let auth = Credentials { machine_id: "one", role: "full", token: "secret" }
+    let auth = Credentials { machine_id: "one", token: "secret" }
     Client { home: home.clone(), root: "$home/config", agents: [], session: Session { url: "loop", auth } }
 }
 
@@ -311,7 +376,7 @@ test "snapshot rollback uses the restored document and preserves a pending toggl
         set_enabled(c,"one",true)?
         s.rev = 2
         s.text = "restored"
-        s.toggles.push(Toggle { skill_id: "one", enabled: 0, client_seq: 2 })
+        s.toggles.push(Toggle { skill_id: "one", enabled: 0 })
         cache_snapshot(c,s)?
         let inputs = decode<std.json.Value>(agents_rpc(c,"agents.read",.Null)?)?
         assert field(inputs,"base") == "restored" && number(inputs,"base_rev") == 2
@@ -427,7 +492,7 @@ test "sync continues after unreadable instructions and an unreadable skill" {
         s.text = "shared"
         for id in ["bad","good"] {
             s.skills.push(Skill { skill_id: id.clone(), slug: id.clone(), kind: "custom", rev: 1, manifest: pack(c.root,dir)?, title: "" })
-            s.toggles.push(Toggle { skill_id: id.clone(), enabled: 1, client_seq: 1 })
+            s.toggles.push(Toggle { skill_id: id.clone(), enabled: 1 })
         }
         provide { StaticHub(json(s)), DenyRead } { sync(c)? }
         assert read_text("$home/.codex/AGENTS.md")?.contains("shared")

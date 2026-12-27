@@ -12,7 +12,7 @@ fn sync_view(s: App, mut v: ui.View<Msg>, k: Skin) {
             ink(mut v,"pid","Service running · pid ${s.pid}",.Small,k.base.muted)
         }
         if view.sync.error is .Some(err) { body(mut v,err,k.danger) }
-        if full(s) && view.conflicts.len() > 0 {
+        if view.conflicts.len() > 0 {
             divider(mut v,"conflict-edge",k)
             ink(mut v,"conflicts","Needs a decision",.Heading,k.base.text)
             for c in view.conflicts {

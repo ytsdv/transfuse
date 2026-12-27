@@ -133,18 +133,6 @@ needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     dirty
 }
 
-fn fulfill_request(c: Client, s: Source, pending: UpdateRequest)
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
-fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
-    if s.plugin_id != "" && pending.version == "" { fail bad("Missing requested plugin version") }
-    // Resolve the tracked ref again. It can advance after the node requested an update.
-    let result = check_one(c,s,true)?
-    if result.status == "current" {
-        let rev = load_skill(s.skill_id)?.rev
-        let _ = api(c,"PUT","/skills/${s.skill_id}/upstream","{\"base_rev\":$rev,\"clear_request\":${std.json.encode(pending)}}")?
-    }
-}
-
 fn refresh(mut d: Daemon)
 needs { Junction, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
@@ -155,25 +143,6 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         sync(c)?
         d.last_ok = .Some(now())
         d.error = .None
-        let updated = false
-        for pending in cached_snapshot()?.requests ?? [] {
-            let id = pending.skill_id
-            if (d.retry.get(id) ?? 0) > now() { continue }
-            let .Some(s) = source_for(id)? else { continue }
-            let error = try {
-                fulfill_request(c,s,pending)?
-                updated = true
-                continue
-            } catch {
-                Problem { message, .. } => message,
-                std.sys.IoError { path, .. } => "I/O error at $path",
-                std.os.Errno { .. } => "Operating system error",
-                _ => ?,
-            }
-            d.retry.insert(id.clone(),now()+300)
-            record_update(failed_check(s,error))?
-        }
-        if updated { sync(c)? }
     }
 }
 
@@ -422,7 +391,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let peers: Vec<Peer> = []
     defer close_peers(peers)
     let raw = load_session(root)?
-    let session = if raw == "" { Session { url: "", auth: Credentials { machine_id: "", token: "", role: "" } } } else { decode<Session>(raw)? }
+    let session = if raw == "" { Session { url: "", auth: Credentials { machine_id: "", token: "" } } } else { decode<Session>(raw)? }
     let c = Client { home: home.clone(), root: root.clone(), session, agents: detected(home)? }
     local_schema()?
     if c.session.auth.token != "" { use_account(c)? }

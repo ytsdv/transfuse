@@ -24,16 +24,13 @@ fn draft_pane(s: App, mut v: ui.View<Msg>, k: Skin, d: Draft, local: bool) {
             let scope = if local { "stays on ${fit(local_name(s),18)}" } else { "r${d.stamp} · every machine" }
             ink(mut v,"scope",scope,.Small,k.base.muted)
         }
-        if !local && !full(s) { body(mut v,"Only full machines can edit Base.",k.base.muted) }
         well(mut v,"draft",d.text,k,0,if local { 0 } else { std.u64.MAX })
-        if local || full(s) {
-            v.row("actions",row()) { mut v =>
-                btn(mut v,"edit","Edit",k,.Edit(pane.clone()),d.stamp == "")
-                space(mut v)
-                ink(mut v,"state",if dirty(d) { "Unsaved" } else { "Saved" },.Small,k.base.muted)
-                if d.newer != "" { btn(mut v,"compare","Compare",k,.Compare(pane.clone())) }
-                else if dirty(d) { btn(mut v,"save","Save",k,.Save(pane.clone()),d.submitting is .Some(_)) }
-            }
+        v.row("actions",row()) { mut v =>
+            btn(mut v,"edit","Edit",k,.Edit(pane.clone()),d.stamp == "")
+            space(mut v)
+            ink(mut v,"state",if dirty(d) { "Unsaved" } else { "Saved" },.Small,k.base.muted)
+            if d.newer != "" { btn(mut v,"compare","Compare",k,.Compare(pane.clone())) }
+            else if dirty(d) { btn(mut v,"save","Save",k,.Save(pane.clone()),d.submitting is .Some(_)) }
         }
     }
 }

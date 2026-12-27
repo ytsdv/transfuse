@@ -28,11 +28,11 @@ fn overlay(s: App, mut v: tui.View<u8>) {
                     for line in [
                         " j k Up Down move    g G first/last   Ctrl-d/u half page",
                         " 1 2 3 4 or Tab switch tab   / filter   Esc clear/close",
-                        " Space on/off here   Left/Right chips   Enter details",
+                        " Space on/off here   m machines   Enter details",
                         " u U update one/all  a add   i review (Enter adopt, d skip)",
                         " b e edit Base/Local    PgUp/Dn text    w wrap",
                         " m move to Local    v diff    R replace",
-                        " A approve (n node, f full)   D deny   n invite   X revoke",
+                        " Machine Enter skills   A approve   D deny   n invite   X revoke",
                         " [ ] part   o edit side   t hub   e write   f files",
                         " Enter save   x abandon   Left/Right sync sections",
                         " Outbox  t retry   x clear failed     r sync   ? keys   q quit",
@@ -62,10 +62,53 @@ fn overlay(s: App, mut v: tui.View<u8>) {
                     }
                     picker(s,mut v,rows," Enter open file   Esc cancel")
                 },
+                "skill machines" => {
+                    let machines = active_machines(s)
+                    let count = std.num.min(10u64,s.height-7)
+                    let from = start(clamp(s.option,machines.len()),count)
+                    if machines.len() == 0 { cell(mut v," No active machines.") }
+                    for i in from..std.num.min(from+count,machines.len()) {
+                        let m = machines[i]
+                        let check = if s.conn.enabled_on(s.skill_id,m.id) { "[x]" } else { "[ ]" }
+                        let here = m.id == s.conn.view.session.machine_id
+                        let pen = if here { v.theme().accent } else { v.theme().link }
+                        v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+                            bar(mut v,s,i == s.option)
+                            cell(mut v,check,4,pen)
+                            cell(mut v,m.name,22,pen)
+                            let status = if here {
+                                if m.online { "this machine   online" }
+                                else { "this machine   ${transfuse.client.Status.Offline.mark(s.ascii)} offline" }
+                            } else if m.online { "online" }
+                            else { "${transfuse.client.Status.Offline.mark(s.ascii)} offline" }
+                            cell(mut v,status,0,v.theme().quiet)
+                        }
+                    }
+                    cell(mut v," Space toggle   Esc close",0,v.theme().quiet)
+                },
+                "machine skills" => {
+                    let list = s.conn.view.skills
+                    let count = std.num.min(10u64,s.height-7)
+                    let from = start(clamp(s.option,list.len()),count)
+                    if list.len() == 0 { cell(mut v," No skills yet.") }
+                    let remote = s.machine_id != s.conn.view.session.machine_id
+                    let pen = if remote { v.theme().link } else { v.theme().accent }
+                    for i in from..std.num.min(from+count,list.len()) {
+                        let row = list[i]
+                        let check = if s.conn.enabled_on(row.id,s.machine_id) { "[x]" } else { "[ ]" }
+                        v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+                            bar(mut v,s,i == s.option)
+                            cell(mut v,check,4,pen)
+                            cell(mut v,row.slug,22,pen)
+                            cell(mut v,row.title,0,v.theme().quiet)
+                        }
+                    }
+                    cell(mut v," Space toggle   Esc close",0,v.theme().quiet)
+                },
                 "invite" => {
                     cell(mut v," 1 ten minutes   2 one hour   3 one day")
                     cell(mut v," Selected  ${s.ttl/60} minutes")
-                    cell(mut v," Create invite   n node   f full   Esc cancel")
+                    cell(mut v," Enter create invite   Esc cancel")
                 },
                 "invite code" => {
                     cell(mut v," c copy code   Esc close")
