@@ -279,6 +279,19 @@ fn save_dismissed_update(root: str, version: str) needs { std.sys.Fs } fails { s
     write_file("$root/update-dismissed", version.trim())?
 }
 
+fn load_failed_update(root: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = (std.sys.Fs.read_text("$root/update-failed-version") ?? "").trim()
+    if raw == "" { .None } else { .Some(raw) }
+}
+
+fn save_failed_update(root: str, version: str) needs { std.sys.Fs } {
+    if (try write_file("$root/update-failed-version", version.trim())) is .Err(_) {}
+}
+
+fn clear_failed_update(root: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove("$root/update-failed-version")) is .Err(_) {}
+}
+
 fn cli_binary_name() -> str {
     if std.os.target() is .Windows { "transfuse.exe" } else { "transfuse" }
 }
@@ -394,7 +407,7 @@ fails { Problem } {
 
 fn fetch_manifest(feed: FeedConfig, target_version: str = "") -> (ReleaseManifest, bool)
 needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
-fails { Problem, std.sys.IoError } {
+fails { Problem } {
     let base = feed.base_url.strip_suffix("/") ?? feed.base_url.clone()
     let pubkey_hex = feed.pubkey_hex
     let root = feed.root
@@ -579,7 +592,7 @@ fn prune_old_staged(root: str, keep_version: str) needs { std.sys.Fs } {
     let keep = "v$keep_version"
     for item in entries {
         if item.name != keep && item.name.starts_with("v") {
-            let _ = try std.sys.Fs.remove_tree("$dir/${item.name}")
+            if (try std.sys.Fs.remove_tree("$dir/${item.name}")) is .Err(_) {}
         }
     }
 }
@@ -675,7 +688,9 @@ fails { std.sys.IoError } {
             rename_with_retry(target_path, backup)?
         }
         try { write_executable_atomic(target_path, new_bytes)? } catch { e => {
-            if std.sys.Fs.exists(backup) ?? false { let _ = try rename_with_retry(backup, target_path) }
+            if std.sys.Fs.exists(backup) ?? false {
+                if (try rename_with_retry(backup, target_path)) is .Err(_) {}
+            }
             fail e
         } }
         return backup
@@ -692,10 +707,15 @@ fails { std.sys.IoError } {
     backup
 }
 
-fn rollback_binary(backup_path: str, target_path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn rollback_binary(backup_path: str, target_path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     if backup_path == "" || target_path == "" || !(std.sys.Fs.exists(backup_path) ?? false) { return false }
     if std.os.target() is .Windows {
-        if (try std.sys.Fs.remove(target_path)) is .Err(e) { std.sys.Stdio.eprintln("Rollback remove failed at ${e.path}") }
+        if std.sys.Fs.exists(target_path) ?? false {
+            let bad_path = "$target_path.bad-${std.sys.Process.pid()}"
+            if (try rename_with_retry(target_path, bad_path)) is .Err(_) {
+                if (try std.sys.Fs.remove(target_path)) is .Err(e) { std.sys.Stdio.eprintln("Rollback remove failed at ${e.path}") }
+            }
+        }
         if (try rename_with_retry(backup_path, target_path)) is .Err(e) {
             std.sys.Stdio.eprintln("Rollback rename failed at ${e.path}")
             return false
@@ -717,7 +737,8 @@ fn cleanup_old_backups(exe_path: str) needs { std.sys.Fs } {
     for item in entries {
         let name = item.name
         if name == "transfuse.prev" || name == "transfuse-gui.prev" ||
-           name.starts_with("transfuse.exe.old-") || name.starts_with("transfuse-gui.exe.old-") {
+           name.starts_with("transfuse.exe.old-") || name.starts_with("transfuse-gui.exe.old-") ||
+           name.starts_with("transfuse.exe.bad-") || name.starts_with("transfuse-gui.exe.bad-") {
             if (try std.sys.Fs.remove("$dir/$name")) is .Err(_) {}
         }
     }
@@ -853,7 +874,7 @@ needs { Transport, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.
         let resumed: Option<std.json.Value> = try local_call(plan.root, "daemon.cancelUpdate", std.json.object().finish())
         if resumed is .Some(_) { return }
     }
-    let _ = restart_managed_daemon(plan.home, plan.root, plan.cli_target, mgr)
+    let _ = restart_managed_daemon(RestartTarget { home: plan.home.clone(), root: plan.root.clone(), cli_path: plan.cli_target.clone(), mgr: mgr.clone() })
 }
 
 fn apply_staged_update(plan: ApplyPlan) -> str
@@ -872,13 +893,19 @@ fails { Problem, std.sys.IoError } {
         if (try std.sys.Fs.remove_tree(plan.stage_dir)) is .Err(_) {}
         fail e
     } }
-    let was_running = plan.restart_daemon && (daemon_lock_held(plan.root) || daemon_is_running(plan.root))
+    let lock_held = daemon_lock_held(plan.root)
+    let daemon_up = daemon_is_running(plan.root)
+    if lock_held && !daemon_up {
+        fail bad("Another transfuse process (such as sync --watch) is running. Stop it before upgrading.")
+    }
+    let was_running = plan.restart_daemon && (lock_held || daemon_up)
     let mgr = detect_service_manager(plan.home, plan.cli_target)
     let swap_first = mgr == "systemd" || mgr == "launchd"
+    let restart_target = RestartTarget { home: plan.home.clone(), root: plan.root.clone(), cli_path: plan.cli_target.clone(), mgr: mgr.clone() }
     if was_running {
-        let _: Option<std.json.Value> = try local_call(plan.root, "daemon.prepareUpdate", std.json.object().finish())
+        try { let _ = local_call(plan.root, "daemon.prepareUpdate", std.json.object().finish())? } catch { _ => std.sys.Stdio.eprintln("Could not pause daemon before update") }
         if !swap_first {
-            let _: Option<std.json.Value> = try local_call(plan.root, "daemon.stop", std.json.object().finish())
+            try { let _ = local_call(plan.root, "daemon.stop", std.json.object().finish())? } catch { _ => std.sys.Stdio.eprintln("Could not stop daemon before update") }
             let _ = wait_owner_released(plan.root, 5000)
         }
     }
@@ -895,12 +922,16 @@ fails { Problem, std.sys.IoError } {
         } }
     }
     if was_running {
-        let restarted = restart_managed_daemon(plan.home, plan.root, plan.cli_target, mgr)
+        let restarted = restart_managed_daemon(restart_target)
         if !restarted || !poll_daemon_version(plan.root, meta.version, 8000) {
+            // Stop any running bad daemon before rolling back so Windows can replace the .exe cleanly.
+            try { let _ = local_call(plan.root, "daemon.stop", std.json.object().finish())? } catch { _ => std.sys.Stdio.eprintln("Could not stop new daemon before rollback") }
+            let _ = wait_owner_released(plan.root, 3000)
             let gui_ok = gui_backup == "" || rollback_binary(gui_backup, plan.gui_target)
             let cli_ok = rollback_binary(cli_backup, plan.cli_target)
+            save_failed_update(plan.root, meta.version)
             if (try std.sys.Fs.remove_tree(plan.stage_dir)) is .Err(_) {}
-            let _ = restart_managed_daemon(plan.home, plan.root, plan.cli_target, mgr)
+            let _ = restart_managed_daemon(restart_target)
             if cli_ok && gui_ok {
                 fail bad("Updated daemon failed health check; rolled back to previous version.")
             }
@@ -912,6 +943,7 @@ fails { Problem, std.sys.IoError } {
         if gui_backup != "" && (try std.sys.Fs.remove(gui_backup)) is .Err(_) {}
     }
     cleanup_old_backups(plan.cli_target)
+    clear_failed_update(plan.root)
     if (try std.sys.Fs.remove_tree(plan.stage_dir)) is .Err(_) {}
     if (try std.sys.Fs.remove("${plan.root}/update-last-error")) is .Err(_) {}
     meta.version
@@ -933,7 +965,7 @@ needs { std.sys.Process } fails { std.sys.IoError, Problem } {
 
 fn apply_helper_command(home: str, root: str, args: Vec<str>)
 needs { Transport, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio }
-fails { Problem, std.sys.IoError } {
+fails { Problem } {
     let stage_dir = flag(args, "--staged")
     let target = flag(args, "--target")
     let gui_target = flag(args, "--gui")
@@ -999,6 +1031,11 @@ fails { Problem, std.sys.IoError } {
             fail bad("Unexpected argument $a. Run transfuse upgrade --help for usage.")
         }
         i += 1
+    }
+    let last_err = (std.sys.Fs.read_text("$root/update-last-error") ?? "").trim()
+    if last_err != "" {
+        if !as_json { std.sys.Stdio.eprintln("Previous background update failed: $last_err") }
+        if (try std.sys.Fs.remove("$root/update-last-error")) is .Err(_) {}
     }
     let info = detect_install()
     let base_url = if url_override != "" { url_override.strip_suffix("/") ?? url_override.clone() } else { effective_update_url() }

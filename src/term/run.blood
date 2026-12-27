@@ -20,7 +20,7 @@ fn tick(mut s: App) needs { transfuse.Transport, std.sys.Clock, std.sys.Stdio } 
     if s.conn.wire.fd < 0 {
         if s.now > s.reconnect { return }
         if (try s.conn.connect(s.root)) is .Err(_) { return }
-        s.message = ""
+        if s.message == "Disconnected" || s.message == "Working..." { s.message = "" }
         s.reconnect = 0
     }
     try {
@@ -69,6 +69,11 @@ pub fn run(root: str) needs { std.sys.Stdio, transfuse.Transport, std.sys.Env, s
 fails { transfuse.Problem, std.os.Errno } {
     let s = App { root: root.clone(), name: transfuse.machine_name(),
         conn: transfuse.client.Connection { prefix: transfuse.secret()? }, reconnect: transfuse.now()+2 }
+    let last_err = (std.sys.Fs.read_text("$root/update-last-error") ?? "").trim()
+    if last_err != "" {
+        s.message = "Update failed: $last_err"
+        if (try std.sys.Fs.remove("$root/update-last-error")) is .Err(_) {}
+    }
     defer s.conn.close()
     let inbox = std.sync.Channel.new<u8>(8)
     defer inbox.release()
@@ -95,7 +100,7 @@ fails { transfuse.Problem, std.os.Errno } {
                             cli_target: info.cli_path, gui_target: info.gui_path ?? "",
                             restart_daemon: true, relaunch_gui: false
                         }
-                        let _: Option<()> = try transfuse.spawn_apply_helper(plan, meta, std.sys.Process.pid().to_i64())
+                        try { transfuse.spawn_apply_helper(plan, meta, std.sys.Process.pid().to_i64())? } catch { _ => std.sys.Stdio.eprintln("Cannot launch update helper on quit.") }
                     }
                 }
             }
@@ -112,7 +117,7 @@ fails { transfuse.Problem, std.os.Errno } {
             let self_opt: Option<str> = try std.os.self_path()
             let exe_path = if cli_path != "" { cli_path } else { self_opt ?? "transfuse" }
             let mgr = transfuse.detect_service_manager(home, exe_path)
-            if transfuse.restart_managed_daemon(home, root, exe_path, mgr) {
+            if transfuse.restart_managed_daemon(transfuse.RestartTarget { home, root: root.clone(), cli_path: exe_path, mgr }) {
                 s.mismatch = false
                 s.reconnect = transfuse.now()+3
             } else { s.message = "Cannot restart daemon." }
@@ -134,7 +139,7 @@ fails { transfuse.Problem, std.os.Errno } {
                 if std.os.target() is .Windows {
                     let spawned: Option<()> = try transfuse.spawn_apply_helper(plan, meta, std.sys.Process.pid().to_i64())
                     if spawned is .Some(_) {
-                        let _ = try transfuse.print_line("Applying transfuse ${meta.version}... Restart transfuse in a moment.")
+                        if (try transfuse.print_line("Applying transfuse ${meta.version}... Restart transfuse in a moment.")) is .Err(_) {}
                         return
                     }
                     s.message = "Cannot launch update helper."
@@ -148,7 +153,7 @@ fails { transfuse.Problem, std.os.Errno } {
                     }
                     if err_msg == "" {
                         if current_env_map() is .Some(env_map) {
-                            let _ = try std.sys.exec_replace(info.cli_path, [info.cli_path.clone()], env_map)
+                            if (try std.sys.exec_replace(info.cli_path, [info.cli_path.clone()], env_map)) is .Err(_) {}
                         }
                         return
                     }

@@ -119,19 +119,21 @@ fn detect_service_manager(home: str, cli_path: str = "") -> str needs { std.sys.
     }
 }
 
-fn restart_managed_daemon(home: str, root: str, cli_path: str, mgr: str) -> bool
+struct RestartTarget { home: str, root: str, cli_path: str, mgr: str }
+
+fn restart_managed_daemon(target: RestartTarget) -> bool
 needs { Transport, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
-    if mgr == "systemd" {
+    if target.mgr == "systemd" {
         if (try run_tool("systemctl", ["--user", "restart", "transfuse.service"])) is .Ok(_) { return true }
-    } else if mgr == "launchd" {
-        let target = "gui/${std.os.current_euid() ?? 0}/dev.transfuse.daemon"
-        if (try run_tool("launchctl", ["kickstart", "-k", target])) is .Ok(_) { return true }
-    } else if mgr == "schtasks" {
+    } else if target.mgr == "launchd" {
+        let domain = "gui/${std.os.current_euid() ?? 0}/dev.transfuse.daemon"
+        if (try run_tool("launchctl", ["kickstart", "-k", domain])) is .Ok(_) { return true }
+    } else if target.mgr == "schtasks" {
         if (try run_tool("schtasks", ["/Run", "/TN", "Transfuse"])) is .Ok(_) { return true }
     }
     // Fallback / unmanaged: ensure any old daemon is stopped and spawn detached.
-    let _: Option<std.json.Value> = try local_call(root, "daemon.stop", std.json.object().finish())
-    let _ = wait_owner_released(root, 5000)
-    let started: Option<()> = try spawn_detached_exec([cli_path.clone(), "daemon", "run"], "$root/daemon.log")
+    let stopped = try { let _ = local_call(target.root, "daemon.stop", std.json.object().finish())?; true } catch { Problem { .. } | std.sys.IoError { .. } => false }
+    let _ = wait_owner_released(target.root, if stopped { 5000 } else { 1000 })
+    let started: Option<()> = try spawn_detached_exec([target.cli_path.clone(), "daemon", "run"], "${target.root}/daemon.log")
     started is .Some(_)
 }

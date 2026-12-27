@@ -205,7 +205,7 @@ def cmd_verify_source(args):
 
 def verify_binary_version(binary_path: Path, expected_version: str, expected_target: str, is_gui: bool):
     flag = ["--version", "--json"] if is_gui else ["version", "--json"]
-    out = subprocess.check_output([str(binary_path), *flag], text=True, timeout=10)
+    out = subprocess.check_output([str(binary_path.resolve()), *flag], text=True, timeout=10)
     info = json.loads(out)
     if info.get("version") != expected_version:
         raise SystemExit(f"{binary_path} reported version {info.get('version')!r}, expected {expected_version!r}")
@@ -247,7 +247,7 @@ def cmd_package(args):
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     else:
-        notes_url = args.notes_url or f"{args.base_url.rstrip('/')}/releases/v{version}"
+        notes_url = args.notes_url or f"https://github.com/ytsdv/transfuse/releases/tag/v{version}"
         manifest = {
             "schema": 1,
             "channel": "stable",
@@ -283,6 +283,8 @@ def cmd_package(args):
 
 def cmd_promote(args):
     version = validate_version(args.version)
+    if "-" in version and not args.allow_prerelease:
+        raise SystemExit(f"Refusing to promote prerelease version {version!r} to stable.json (pass --allow-prerelease to override).")
     seed = load_seed_arg(args.key)
     out_root = Path(args.out)
     rel_dir = out_root / "releases" / f"v{version}"
@@ -332,6 +334,7 @@ def main():
     p_prom.add_argument("--version", required=True, help="Release semver (e.g. 0.1.0)")
     p_prom.add_argument("--key", default="", help="Ed25519 private seed file (or omit to read RELEASE_SIGNING_KEY)")
     p_prom.add_argument("--out", default="dist", help="Output feed directory")
+    p_prom.add_argument("--allow-prerelease", action="store_true", help="Allow promoting prerelease semver tags")
     p_prom.set_defaults(func=cmd_promote)
 
     args = parser.parse_args()

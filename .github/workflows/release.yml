@@ -3,7 +3,7 @@ name: Release to R2
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       version:
@@ -19,9 +19,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   BLOOD_VERSION: 0.0.23
   UPDATE_BASE_URL: https://transfuse-releases.dstyv.lol
+  TRANSFUSE_CREDENTIAL_STORE: file
 
 jobs:
   preflight:
@@ -34,12 +39,28 @@ jobs:
         id: meta
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          GITHUB_REF: ${{ github.ref }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VER="${{ inputs.version }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "Non-dry-run manual releases must run from refs/heads/main (got $GITHUB_REF)." >&2
+              exit 1
+            fi
+            VER="${INPUT_VERSION#v}"
           else
             VER="${GITHUB_REF_NAME#v}"
           fi
+          case "$VER" in
+            *-*)
+              if [ "$DRY_RUN" != "true" ]; then
+                echo "Refusing to promote prerelease version $VER to stable channel." >&2
+                exit 1
+              fi
+              ;;
+          esac
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           python3 scripts/release.py verify-source --version "$VER" --version-file gui/client/src/version.blood
 
@@ -55,10 +76,6 @@ jobs:
             windows: false
           - os: macos-15
             target: macos-arm64
-            desktop: true
-            windows: false
-          - os: macos-15-intel
-            target: macos-x86_64
             desktop: true
             windows: false
           - os: windows-2025
@@ -107,12 +124,15 @@ jobs:
         run: |
           sudo sh .github/linux-ui.sh
           echo "BLOOD_CC=$GITHUB_WORKSPACE/gui/clang-linux" >> "$GITHUB_ENV"
-      - name: Build headless binary
+      - name: Test and build headless binary
         shell: bash
         env:
-          BLOOD_CPU: ${{ runner.os == 'Linux' && 'generic' || '' }}
+          BLOOD_CPU: ${{ (runner.os == 'Linux' || runner.os == 'Windows') && 'generic' || '' }}
         run: |
           blood pkg fetch
+          blood check
+          blood test
+          blood lint
           OUT="transfuse${{ matrix.windows && '.exe' || '' }}"
           blood build --release transfuse.main -o "$OUT"
           if [ "$RUNNER_OS" = Linux ]; then
@@ -122,7 +142,7 @@ jobs:
           "./$OUT" version --json
           mkdir -p "release-stage/${{ matrix.target }}"
           mv "$OUT" "release-stage/${{ matrix.target }}/$OUT"
-      - name: Build desktop binary
+      - name: Test and build desktop binary
         if: matrix.desktop
         working-directory: gui
         shell: bash
@@ -130,12 +150,15 @@ jobs:
           BLOOD_CPU: ${{ runner.os == 'Linux' && 'generic' || '' }}
         run: |
           blood pkg fetch
+          blood check
+          blood test
+          blood lint
           blood build --release transfuse.gui.main -o transfuse-gui
           if [ "$RUNNER_OS" = Linux ]; then ldd ./transfuse-gui | grep libwgpu_native; fi
           ./transfuse-gui --version --json
           mv transfuse-gui "../release-stage/${{ matrix.target }}/transfuse-gui"
       - name: Upload built binaries for packaging
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: binaries-${{ matrix.target }}
           path: release-stage/${{ matrix.target }}
@@ -147,7 +170,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Download all target binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: staged
           pattern: binaries-*
@@ -155,6 +178,7 @@ jobs:
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           VERSION: ${{ needs.preflight.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           for dir in staged/binaries-*; do
             target="${dir#staged/binaries-}"
@@ -178,9 +202,11 @@ jobs:
               "${gui_args[@]}" \
               --base-url "$UPDATE_BASE_URL"
           done
-          python3 scripts/release.py promote --version "$VERSION" --out dist
+          PROMOTE_ARGS=()
+          if [ "$DRY_RUN" = "true" ]; then PROMOTE_ARGS=(--allow-prerelease); fi
+          python3 scripts/release.py promote --version "$VERSION" --out dist "${PROMOTE_ARGS[@]}"
           ls -la dist "dist/releases/v$VERSION"
-      - name: Upload to Cloudflare R2 (immutable release files first, then stable.json)
+      - name: Upload to Cloudflare R2 (refuse overwrite, immutable release files first, then stable.json)
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -188,7 +214,12 @@ jobs:
           AWS_DEFAULT_REGION: auto
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
+          if aws s3api head-object --bucket "$R2_BUCKET" --key "releases/v$VERSION/manifest.json" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>&1; then
+            echo "Release v$VERSION already exists in R2. Cut a new version instead of overwriting immutable archives." >&2
+            exit 1
+          fi
           aws s3 sync dist/releases/ "s3://$R2_BUCKET/releases/" \
             --endpoint-url "$R2_ENDPOINT" \
             --cache-control "public, max-age=31536000, immutable"

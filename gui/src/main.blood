@@ -149,6 +149,8 @@ fn disconnect(mut s: App) needs { transfuse.Transport } {
     s.base.submitting = .None
     s.local.submitting = .None
     s.retry_subscription = false
+    s.applying_update = false
+    s.pending_update_launch = .None
 }
 
 fn poll(mut s: App) -> bool needs { transfuse.Transport, std.sys.Fs } {
@@ -174,10 +176,14 @@ fn poll(mut s: App) -> bool needs { transfuse.Transport, std.sys.Fs } {
 }
 
 fn spawn_gui_update_helper(root: str, gui_pid: i64, plan: UpdateLaunch) -> bool
-needs { std.os.Libc, std.sys.Process } {
+needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if plan.helper == "" || plan.stage_dir == "" || plan.cli_target == "" { return false }
     let self_opt: Option<str> = try std.os.self_path()
-    let self_gui = self_opt ?? plan.gui_target.clone()
+    let raw_gui = self_opt ?? plan.gui_target.clone()
+    let self_gui = if raw_gui.ends_with(" (deleted)") {
+        let stripped = raw_gui.strip_suffix(" (deleted)") ?? ""
+        if stripped != "" && (std.sys.Fs.exists(stripped) ?? false) { stripped } else { plan.gui_target.clone() }
+    } else { raw_gui }
     let args: Vec<str> = [plan.helper.clone(), "__apply-update", "--wait-pid", "$gui_pid",
         "--staged", plan.stage_dir.clone(), "--target", plan.cli_target.clone(), "--relaunch-daemon"]
     if plan.gui_target != "" { args.push("--gui"); args.push(plan.gui_target.clone()) }
@@ -299,7 +305,7 @@ pub fn main() -> u8 {
         if args.len() > 0 && (args[0] == "--version" || args[0] == "-V" || args[0] == "version") {
             let line = if args.contains("--json") { transfuse.version_json("transfuse-gui") }
                 else { "transfuse-gui ${transfuse.APP_VERSION} (${transfuse.current_target()})" }
-            let _ = try std.sys.Stdio.write_out("$line\n")
+            if (try std.sys.Stdio.write_out("$line\n")) is .Err(_) {}
             return 0
         }
         let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""

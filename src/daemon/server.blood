@@ -225,6 +225,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env, http.Tls, http.Host
             let (manifest, _) = fetch_manifest(FeedConfig { base_url: base_url.clone(), pubkey_hex: pubkey, root: job.root.clone() })?
             let checked: Option<i64> = .Some(now())
             let is_dismissed = job.dismissed != "" && job.dismissed == manifest.version
+            let is_failed = (load_failed_update(job.root) ?? "") == manifest.version
             if !is_newer_version(manifest.version, APP_VERSION) {
                 AppUpdateEvent {
                     state: "idle",
@@ -233,7 +234,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env, http.Tls, http.Host
                     checked_at: checked,
                     done: true
                 }
-            } else if job.kind == "stage" || (job.auto_stage && !is_dismissed) {
+            } else if job.kind == "stage" || (job.auto_stage && !is_dismissed && !is_failed) {
                 let ver = manifest.version.clone()
                 let notes = manifest.notes_url.clone()
                 let _ = events.try_send(AppUpdateEvent {
@@ -399,6 +400,10 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         }
         if watcher.take_overflow(mut overflow) > 0 { next_scan = 0; scan_plugins = true; dirty = true }
         let time = now()
+        if d.update_draining && d.update_draining_until > 0 && time >= d.update_draining_until {
+            d.update_draining = false
+            d.update_draining_until = 0
+        }
         while changes.try_recv() is .Ok(mode) {
             if mode == "revoked" { d.revoked = true }
             dirty = true
@@ -485,7 +490,8 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                         if peers[i].fd < 0 { d.running = false; break }
                     }
                     process_rpc(mut d,mut peers[i],text)?
-                    if d.stop { drain_output(mut peers[i])?; return }
+                    drain_output(mut peers[i])?
+                    if d.stop { return }
                     d.running = false
                     if writes_state(method) && cli != "status" && cli != "list" {
                         dirty = true
@@ -565,6 +571,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         d.update_busy = false
         d.update_job = ""
         d.update_draining = false
+        d.update_draining_until = 0
         if d.app_update.state == "checking" || d.app_update.state == "downloading" {
             let (reset_update, reset_reason) = init_app_update(root)
             d.app_update = reset_update

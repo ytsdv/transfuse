@@ -197,7 +197,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn app_update_rpc(mut d: Daemon, method: str, j: std.json.Value) -> str
-needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Process }
+needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Env }
 fails { std.sys.IoError, Problem } {
     match method {
         "app.checkUpdate" => {
@@ -232,7 +232,11 @@ fails { std.sys.IoError, Problem } {
             if policy != "" {
                 save_update_policy(d.client.root, policy)?
                 d.app_update.policy = policy.clone()
-                if policy == "auto" && d.app_update.state == "available" && d.app_update.install_method == "self" && !d.update_busy {
+                let latest = d.app_update.latest_version ?? ""
+                let dismissed = d.app_update.dismissed_version ?? ""
+                let failed_ver = load_failed_update(d.client.root) ?? ""
+                let blocked = auto_update_disabled_env() || (latest != "" && (latest == dismissed || latest == failed_ver))
+                if policy == "auto" && d.app_update.state == "available" && d.app_update.install_method == "self" && !d.update_busy && !blocked {
                     d.app_update.state = "downloading"
                     d.update_job = "stage"
                 }
@@ -255,25 +259,8 @@ fails { std.sys.IoError, Problem } {
                 fail bad("Staged update ${meta.version} is missing transfuse-gui; refusing partial upgrade.")
             }
             let helper = "$stage_dir/${meta.cli_name}"
-            let spawn_here = (j.get("spawn") ?? .Null).as_bool() ?? true
-            if !spawn_here {
-                return "{\"ready\":true,\"helper\":${std.json.encode(helper)},\"stage_dir\":${std.json.encode(stage_dir)},\"cli_target\":${std.json.encode(info.cli_path)},\"gui_target\":${std.json.encode(gui_target)},\"version\":${std.json.encode(meta.version)}}"
-            }
-            let caller_pid = number(j, "caller_pid", 0)
-            let relaunch_gui = (j.get("relaunch_gui") ?? .Null).as_bool() ?? false
-            let relaunch_gui_bin = field(j, "relaunch_gui_bin")
-            let plan = ApplyPlan {
-                home: d.client.home.clone(),
-                root: d.client.root.clone(),
-                stage_dir,
-                cli_target: info.cli_path,
-                gui_target,
-                restart_daemon: true,
-                relaunch_gui,
-                relaunch_gui_bin
-            }
-            spawn_apply_helper(plan, meta, caller_pid)?
-            "{\"applying\":true,\"version\":${std.json.encode(meta.version)}}"
+            // Always return the verified helper launch plan so callers spawn outside the daemon's service cgroup.
+            "{\"ready\":true,\"helper\":${std.json.encode(helper)},\"stage_dir\":${std.json.encode(stage_dir)},\"cli_target\":${std.json.encode(info.cli_path)},\"gui_target\":${std.json.encode(gui_target)},\"version\":${std.json.encode(meta.version)}}"
         },
         _ => fail Problem { status: 404, message: "Unknown method" },
     }
@@ -288,10 +275,12 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if method == "daemon.stop" { d.stop = true; return "{}" }
     if method == "daemon.prepareUpdate" {
         d.update_draining = true
+        d.update_draining_until = now() + 60
         return "{\"drained\":true,\"running\":${d.running},\"version\":${std.json.encode(APP_VERSION)}}"
     }
     if method == "daemon.cancelUpdate" {
         d.update_draining = false
+        d.update_draining_until = 0
         return "{\"drained\":false}"
     }
     if method == "daemon.status" {

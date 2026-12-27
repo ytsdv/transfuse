@@ -155,11 +155,29 @@ test "app update RPCs work even when signed out and expose daemon version" {
 
         process_rpc(mut d, mut p, r#"{"jsonrpc":"2.0","id":5,"method":"daemon.prepareUpdate","params":{}}"#)?
         let _ = next_frame(mut p.tx)?
-        assert d.update_draining
+        assert d.update_draining && d.update_draining_until > 0
 
         process_rpc(mut d, mut p, r#"{"jsonrpc":"2.0","id":6,"method":"daemon.cancelUpdate","params":{}}"#)?
         let _ = next_frame(mut p.tx)?
-        assert !d.update_draining
+        assert !d.update_draining && d.update_draining_until == 0
+
+        // Switching policy to auto must NOT stage a dismissed or previously failed version.
+        d.app_update.state = "available"
+        d.app_update.install_method = "self"
+        d.app_update.latest_version = .Some("0.2.0")
+        d.update_job = ""
+        process_rpc(mut d, mut p, r#"{"jsonrpc":"2.0","id":7,"method":"app.setUpdatePolicy","params":{"policy":"auto"}}"#)?
+        let _ = next_frame(mut p.tx)?
+        assert d.update_job == "" && d.app_update.state == "available"
+
+        save_failed_update(root, "0.3.0")
+        assert load_failed_update(root) == .Some("0.3.0")
+        d.app_update.latest_version = .Some("0.3.0")
+        process_rpc(mut d, mut p, r#"{"jsonrpc":"2.0","id":8,"method":"app.setUpdatePolicy","params":{"policy":"auto"}}"#)?
+        let _ = next_frame(mut p.tx)?
+        assert d.update_job == "" && d.app_update.state == "available"
+        clear_failed_update(root)
+        assert load_failed_update(root) is .None
 
         let state = decode<ViewState>(view_state(d)?)?
         assert state.session.state == "signed_out"

@@ -973,7 +973,7 @@ def app_updates(root):
     repo_root = Path(__file__).resolve().parent.parent
     release_script = repo_root / "scripts" / "release.py"
 
-    home = root / "updater-home"
+    home = root / "uh"
     home.mkdir()
     ver_info = json.loads(cli(home, "version", "--json"))
     assert ver_info["name"] == "transfuse" and ver_info["version"] == "0.1.0"
@@ -1116,8 +1116,8 @@ def app_updates(root):
 
         # Running-daemon rollback check with a real daemon that starts with wrong version (0.1.0 instead of 9.9.9).
         # Verifies: new daemon does NOT delete .prev, health check detects wrong version, rollback restores BOTH
-        # original 0.1.0 CLI binary and old GUI, deletes bad staged dir, and brings original daemon back up.
-        rb_home = root / "rollback-home"
+        # original 0.1.0 CLI binary and old GUI, deletes bad staged dir, records failed version, and brings original daemon back up.
+        rb_home = root / "rb"
         rb_home.mkdir()
         rb_env = dict(environment(rb_home), TRANSFUSE_UPDATE_URL=feed_url, TRANSFUSE_UPDATE_PUBKEY=pubkey, TRANSFUSE_DISABLE_AUTOUPDATE="1")
         daemon_proc = subprocess.Popen([str(inst_cli), "daemon", "run"], env=rb_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1135,6 +1135,7 @@ def app_updates(root):
             assert hashlib.sha256(inst_cli.read_bytes()).hexdigest() == orig_cli_sha
             assert "old-gui" in inst_gui.read_text()
             assert not (rb_home / ".config/transfuse/updates/v9.9.9").exists()
+            assert (rb_home / ".config/transfuse/update-failed-version").read_text().strip() == "9.9.9"
             for _ in range(50):
                 st_after = json.loads(subprocess.check_output([str(inst_cli), "daemon", "status"], env=rb_env, text=True, timeout=10))
                 if st_after.get("running") and st_after.get("version") == "0.1.0":
@@ -1153,6 +1154,53 @@ def app_updates(root):
             if daemon_proc.poll() is None:
                 daemon_proc.terminate()
                 daemon_proc.wait(timeout=5)
+
+        # Hung-hub check (H3): a signed-in daemon pointed at a TCP hub that accepts connections and never
+        # replies must still flush daemon.status immediately on startup before the deferred sync blocks.
+        hung_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        hung_sock.bind(("127.0.0.1", 0))
+        hung_sock.listen(8)
+        hung_port = hung_sock.getsockname()[1]
+        hung_conns = []
+        hung_stop = threading.Event()
+        def accept_hung():
+            hung_sock.settimeout(0.2)
+            while not hung_stop.is_set():
+                try:
+                    c, _ = hung_sock.accept()
+                    hung_conns.append(c)
+                except OSError:
+                    pass
+        hung_thread = threading.Thread(target=accept_hung, daemon=True)
+        hung_thread.start()
+        hh_home = root / "hh"
+        (hh_home / ".config/transfuse").mkdir(parents=True)
+        (hh_home / ".config/transfuse/credentials").write_text(json.dumps({
+            "url": f"http://127.0.0.1:{hung_port}",
+            "auth": {"machine_id": "hung-test", "token": "tok"},
+        }))
+        hh_env = dict(environment(hh_home), TRANSFUSE_DISABLE_AUTOUPDATE="1")
+        hh_daemon = subprocess.Popen([str(inst_cli), "daemon", "run"], env=hh_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            answered = 0
+            for _ in range(40):
+                res = subprocess.run([str(inst_cli), "daemon", "status"], env=hh_env, text=True, capture_output=True, timeout=3)
+                if res.returncode == 0:
+                    st = json.loads(res.stdout)
+                    if st.get("running") and st.get("version") == "0.1.0":
+                        answered += 1
+                        if answered >= 2:
+                            break
+                time.sleep(0.05)
+            assert answered >= 2, "Daemon failed to answer daemon.status promptly with hung hub"
+        finally:
+            if hh_daemon.poll() is None:
+                hh_daemon.terminate()
+                hh_daemon.wait(timeout=5)
+            hung_stop.set()
+            hung_sock.close()
+            for c in hung_conns:
+                c.close()
 
         # Full stopped-daemon self-upgrade swaps both CLI and sibling GUI atomically and supports --json.
         up_info = json.loads(subprocess.check_output([str(inst_cli), "upgrade", "--json"], env=env, text=True, timeout=20))
