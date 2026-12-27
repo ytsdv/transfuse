@@ -179,7 +179,7 @@ fails { std.os.Errno, std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(root) ?? ".")?
     if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root,448)? }
     let s = App { root: root.clone(), started: std.sys.Clock.now(), clock: std.sys.Clock.now(),
-        name: std.sys.Env.var("HOSTNAME") ?? std.sys.Env.var("COMPUTERNAME") ?? "machine",
+        name: transfuse.default_machine_name(),
         conn: transfuse.client.Connection { prefix: transfuse.secret()? } }
     load_settings(mut s)
     let mode = s.skin.mode

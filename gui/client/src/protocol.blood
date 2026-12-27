@@ -165,3 +165,30 @@ pub fn pump(mut p: Peer) needs { Transport } fails { Problem } {
     if count < 0 { fail bad("Disconnected") }
     p.rx.truncate(start+count.to_u64())
 }
+
+pub fn sanitize_machine_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = ""
+    let i = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        let width = if b < 128 { 1u64 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        if i + width > trimmed.len() { break }
+        if width == 1 && (b < 32 || b == 127) {
+            i += 1
+            continue
+        }
+        if out.len() + width > 64 { break }
+        out.push(trimmed[i..i+width])
+        i += width
+    }
+    out.trim().clone()
+}
+
+pub fn default_machine_name() -> str needs { std.sys.Env } {
+    for raw in [std.sys.Env.hostname() ?? "", std.sys.Env.var("HOSTNAME") ?? "", std.sys.Env.var("COMPUTERNAME") ?? ""] {
+        let clean = sanitize_machine_name(raw)
+        if clean != "" { return clean }
+    }
+    "machine"
+}

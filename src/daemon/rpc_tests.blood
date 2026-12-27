@@ -227,6 +227,15 @@ test "skills.check queues a lookup and backs off after an upstream failure" {
     }
 }
 
+fn test_file_url(path: str) -> str {
+    let slashed = ""
+    for part in path.split("\\") {
+        if slashed != "" { slashed.push("/") }
+        slashed.push(part)
+    }
+    if slashed.starts_with("/") { "file://$slashed" } else { "file:///$slashed" }
+}
+
 test "upstream updates publish directly from any peer" {
     provide { Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
         let tmp = std.test.TempDir.new()?
@@ -241,7 +250,7 @@ test "upstream updates publish directly from any peer" {
         let c = Client { root: "$home/client", home: home.clone(), session: Session { url: "loop", auth: first()? }, agents: [] }
         std.sys.Fs.make_dir_all(c.root)?
         provide { Loopback("$home/hub") } {
-            let source = Source { skill_id: "demo", source_kind: "git", source_url: repo.clone(), resolved_commit: "old" }
+            let source = Source { skill_id: "demo", source_kind: "git", source_url: test_file_url(repo), resolved_commit: "old" }
             let _ = api(c,"POST","/skills","{\"slug\":\"demo\",\"kind\":\"upstream\",\"upstream\":${std.json.encode(source)}}")?
             provide { sql.sqlite.Memory } {
                 local_schema()?

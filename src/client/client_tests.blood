@@ -58,3 +58,15 @@ test "subscription replaces state, reports pairing and resubscribes on reset" {
     assert c.view.session.state == "starting"
     assert (transfuse.next_frame(mut c.wire.tx)? ?? "").contains("view.subscribe")
 }
+
+test "machine name sanitization enforces hub byte and control bounds" {
+    assert transfuse.sanitize_machine_name("") == ""
+    assert transfuse.sanitize_machine_name("   \n\t ") == ""
+    assert transfuse.sanitize_machine_name("  mac\nbook\x7f  ") == "macbook"
+    let long = "runner-mac-1234567890-abcdefghijklmnopqrstuvwxyz-0123456789-extra-tail"
+    let truncated = transfuse.sanitize_machine_name(long)
+    assert truncated.len() == 64 && long.starts_with(truncated)
+    let multi = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé"
+    let safe = transfuse.sanitize_machine_name(multi)
+    assert safe.len() == 63
+}

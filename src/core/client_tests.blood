@@ -8,7 +8,9 @@ test "atomic credentials, target warnings and drift isolation" {
         local_schema()?
         let session = Session { url: "https://hub", auth: Credentials { machine_id: "one", token: "secret" } }
         save_session(root, session, .File)?
-        assert std.sys.Fs.stat("$root/credentials")?.mode & 511 == 384
+        if !(std.os.target() is .Windows) {
+            assert std.sys.Fs.stat("$root/credentials")?.mode & 511 == 384
+        }
         assert decode<Session>(load_session(root)?)?.auth.token == "secret"
         let specs = registry(root, "$root/custom", "$root/code")
         assert specs.len() == 7
@@ -171,7 +173,10 @@ test "regeneration replaces a link without changing its destination" {
         let path = agent.instruction_path
         write_file("$home/original", "keep")?
         std.sys.Fs.make_dir_all("$home/.claude")?
-        std.sys.Fs.symlink("../original", path)?
+        if (try std.sys.Fs.symlink("../original", path)) is .Err(err) {
+            if std.os.target() is .Windows { return }
+            fail err
+        }
         assert apply_doc(home, agent, "base", "")?.len() == 1
         assert file_kind(path)? is .Some(.Symlink)
         let _ = apply_doc(home, agent, "base", "", true)?

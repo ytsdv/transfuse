@@ -12,7 +12,7 @@ fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn machine_name() -> str needs { std.sys.Env } {
-    std.sys.Env.hostname() ?? std.sys.Env.var("HOSTNAME") ?? "machine"
+    default_machine_name()
 }
 
 fn login(args: Vec<str>, root: str, url: str) -> Session
