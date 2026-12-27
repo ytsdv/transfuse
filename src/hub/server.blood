@@ -6,7 +6,8 @@ struct Subscription {
 }
 
 fn wire_call(req: http.Request) -> Call {
-    let path = (std.bytes.to_str(req.path()) ?? "").strip_prefix("/api/v1") ?? ""
+    let raw = std.bytes.to_str(req.path()) ?? ""
+    let path = raw.strip_prefix("/api/v1") ?? raw.clone()
     let query = std.bytes.to_str(req.query()) ?? ""
     if path == "/events" && !"&$query".contains("&since=") {
         if req.header("Last-Event-ID") is .Some(id) {
@@ -25,6 +26,7 @@ fn wire_call(req: http.Request) -> Call {
 layer Api(root: str, subs: std.sync.Shared<std.sync.Mutex<Vec<Subscription>>>): http.StreamApp
 needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 20)?
         b.add_stream(.Get, "/api/v1/events", 1)?
         b.add_stream(.Get, "/api/v1/sync/changes", 2)?
         b.add(.Get, "/api/v1/snapshot", 3)?
@@ -33,11 +35,12 @@ needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net } {
         b.add(.Put, "/api/v1/blobs/{hash}", 6)?
         b.add(.Put, "/api/v1/machines/{id}/skills/{skill}", 7)?
         b.add(.Put, "/api/v1/skills/{id}/upstream", 8)?
-        b.add(.Post, "/api/v1/pair/start", 9)?
-        b.add(.Post, "/api/v1/pair/redeem", 17)?
-        b.add_stream(.Post, "/api/v1/pair/poll", 18)?
-        b.add(.Post, "/api/v1/pair/cancel", 19)?
-        b.add(.Post, "/api/v1/pair/{code}/{op}", 10)?
+        let pair = http.RoutePolicy { max_body: .Some(4096) }
+        b.add(.Post, "/api/v1/pair/start", 9, pair)?
+        b.add(.Post, "/api/v1/pair/redeem", 17, pair)?
+        b.add(.Post, "/api/v1/pair/poll", 18, http.RoutePolicy { route_kind: .Sse, max_body: pair.max_body })?
+        b.add(.Post, "/api/v1/pair/cancel", 19, pair)?
+        b.add(.Post, "/api/v1/pair/{code}/{op}", 10, pair)?
         b.add(.Post, "/api/v1/invites", 11)?
         b.add(.Post, "/api/v1/machines/{id}/revoke", 12)?
         b.add(.Post, "/api/v1/skills", 13)?
@@ -129,8 +132,10 @@ needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sy
 }
 
 fn listen(root: str, bind: str)
-needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll }
+needs { std.sys.Signals, std.sys.Stdio, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll }
 fails { std.sys.IoError, http.RouteConflict, Problem } {
+    let signals = std.sys.Signals.open([.Int,.Term])?
+    defer std.sys.Signals.close(move signals)?
     let addr = bind.split(":")
     if addr.len() != 2 { fail bad("Expected IPv4:port") }
     let ip = try { std.sys.Ipv4Addr.parse(addr[0])? } catch { _ => fail bad("Invalid IPv4 address") }
@@ -148,7 +153,12 @@ fails { std.sys.IoError, http.RouteConflict, Problem } {
     provide { Api(root, subs) } {
         let router = http.compile_stream_app()?
         let date = http.DateCache.new()
-        while true {
+        let next_purge = 0i64
+        while std.sys.Signals.try_recv(signals)? is .None {
+            if now() >= next_purge {
+                try { purge_requests()? } catch { _ => std.sys.Stdio.eprintln("Cannot purge expired requests") }
+                next_purge = now()+60
+            }
             reactor.wait_capped(date.now().ms, 200)?
             let tick = date.now()
             reactor.dispatch_stream_service_sockets(sockets, router, tick)?

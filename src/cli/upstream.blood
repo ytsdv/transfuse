@@ -58,11 +58,14 @@ struct Update { id: str, current: str, candidate: str, available: bool, status: 
 
 struct Review { candidate: str = "", op: str = "", npx: bool = false }
 
-fn check_one(c: Client, s: Source, apply: bool, review: Review = Review {}) -> Update
-needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
-fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+@derive(Copy)
+enum UpdateMode { Check, Request, Publish }
+
+fn lookup_update(root: str, s: Source, mode: UpdateMode = .Check, review: Review = Review {}, manifest: str = "") -> (Fetch, Update)
+needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { std.sys.IoError, std.os.Errno, Problem } {
     let id = s.skill_id
-    let rev = load_skill(id)?.rev
+    let apply = !(mode is .Check)
     let current = s.resolved_commit.clone()
     let candidate = ""
     let changed = false
@@ -98,22 +101,36 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     } else {
         if review.npx {
             let raw = if s.track_ref == "" || s.track_ref == "HEAD" { s.source_url.clone() } else { "${s.source_url}@${s.track_ref}" }
-            item = npx_fetch(c.root,raw,id)?
-            changed = item.manifest != load_skill(id)?.manifest
-        } else { item = fetch(c.root,s,apply && c.session.auth.role == "full")? }
+            item = npx_fetch(root,raw,id)?
+            changed = item.manifest != manifest
+        } else { item = fetch(root,s,mode is .Publish)? }
         candidate = item.source.resolved_commit.clone()
         if review.candidate != "" && candidate != review.candidate { fail stale() }
         changed = changed || candidate != current || item.source.upstream_folder_hash != s.upstream_folder_hash
     }
     let status = if changed { "available" } else if !apply && !known { "unknown" } else { "current" }
-    if apply && changed {
-        publish_source(c,item,rev,review.op)?
-        status = if c.session.auth.role == "full" { "updated" } else { "requested" }
-    }
-    let value = if changed && status != "updated" { candidate.clone() } else { "" }
+    (item, Update { id: id.clone(), current, candidate, available: changed, status })
+}
+
+fn record_update(result: Update) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = result.id
+    let value = if result.available && result.status != "updated" { result.candidate.clone() } else { "" }
     let _ = sql"UPDATE upstream_sources SET last_checked_at=${now()} WHERE skill_id=$id".exec()?
-    let _ = sql"INSERT OR REPLACE INTO candidates VALUES($id,$value,'')".exec()?
-    Update { id: id.clone(), current, candidate, available: changed, status }
+    let _ = sql"INSERT OR REPLACE INTO candidates VALUES($id,$value,${result.error})".exec()?
+}
+
+fn check_one(c: Client, s: Source, apply: bool, review: Review = Review {}) -> Update
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let skill = load_skill(s.skill_id)?
+    let mode: UpdateMode = if !apply { .Check } else if c.session.auth.role == "full" { .Publish } else { .Request }
+    let (item,result) = lookup_update(c.root,s,mode,review,skill.manifest)?
+    if apply && result.available {
+        publish_source(c,item,skill.rev,review.op)?
+        result.status = if c.session.auth.role == "full" { "updated" } else { "requested" }
+    }
+    record_update(result)?
+    result
 }
 
 fn updates(c: Client, args: Vec<str>)

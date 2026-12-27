@@ -1,6 +1,10 @@
 namespace transfuse
 
-struct Daemon { stop: bool = false, client: Client, transport: str = "connecting", running: bool = false, last_ok: Option<i64> = .None, error: Option<str> = .None, revoked: bool = false }
+struct Daemon {
+    stop: bool = false, client: Client, transport: str = "connecting", running: bool = false,
+    last_ok: Option<i64> = .None, error: Option<str> = .None, revoked: bool = false,
+    checks: Vec<str> = [], checking: str = "", retry: Map<str,i64> = Map.new<str,i64>()
+}
 
 fn cached_snapshot() -> Snapshot needs { sql.Db } fails { sql.Error, Problem } {
     let raw = sql"SELECT value FROM state WHERE name='snapshot'".scalar_opt<str>()?
@@ -9,19 +13,26 @@ fn cached_snapshot() -> Snapshot needs { sql.Db } fails { sql.Error, Problem } {
 }
 
 fn target_row(a: AgentSpec, active: bool, bytes: u64 = 0) -> TargetRow
-needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let path = a.instruction_path
     let backup = sql"SELECT backup FROM applied WHERE path=$path AND backup!=''".scalar_opt<str>()?
-    let shadow = false
-    for name in a.shadow_paths { if std.sys.Fs.exists(name)? { shadow = true } }
-    let disk = match file_kind(path)? {
-        .Some(.File) => sha(std.sys.Fs.read(path)?),
-        .Some(.Symlink) => sha(std.sys.Fs.read_link(path)?),
-        _ => "",
-    }
-    TargetRow { bytes, id: a.id.clone(), name: a.display_name.clone(), detected: active, path: path.clone(),
+    let row = TargetRow { bytes, id: a.id.clone(), name: a.display_name.clone(), detected: active, path: path.clone(),
         format: if a.instruction_format is .Markdown { "markdown" } else { "mdc" }, max_bytes: a.max_instruction_bytes,
-        shadow, drift: backup is .Some(_), backup, disk_hash: disk }
+        shadow: false, drift: backup is .Some(_), backup, disk_hash: "" }
+    try {
+        for name in a.shadow_paths { if std.sys.Fs.exists(name)? { row.shadow = true } }
+        match file_kind(path)? {
+            .Some(.File) => {
+                let data = std.sys.Fs.read(path)?
+                row.disk_hash = sha(data)
+                if (try std.bytes.to_str(data)) is .Err(_) { row.error = .Some("Expected UTF-8 at $path") }
+            },
+            .Some(.Symlink) => row.disk_hash = sha(std.sys.Fs.read_link(path)?),
+            .Some(_) => row.error = .Some("Expected a file at $path"),
+            .None => {},
+        }
+    } catch { std.sys.IoError { path, .. } => row.error = .Some("Cannot read $path") }
+    row
 }
 
 fn optional_text(s: str) -> Option<str> { if s == "" { .None } else { .Some(s.clone()) } }
@@ -102,7 +113,7 @@ fn skill_details(c: Client, id: str) -> str needs { sql.Db, std.sys.Fs } fails {
 }
 
 fn view_state(d: Daemon) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env }
-fails { sql.Error, std.sys.IoError, Problem } {
+fails { sql.Error, Problem } {
     let c = d.client
     let auth = c.session.auth
     let s = cached_snapshot()?
@@ -118,11 +129,18 @@ fails { sql.Error, std.sys.IoError, Problem } {
     if state != "ready" { return std.json.encode(result) }
     for skill in s.skills { result.skills.push(skill_row(c,skill)?) }
     let base = base_text()?
-    let local = read_text("${c.root}/AGENTS.local.md")?
+    let local_error: Option<str> = .None
+    let local = try { read_text("${c.root}/AGENTS.local.md")? } catch {
+        Problem { message, .. } => { local_error = .Some(message); "" },
+        std.sys.IoError { path, .. } => { local_error = .Some("Cannot read $path"); "" },
+    }
     for a in registry(c.home,claude_home(c.home),std.sys.Env.var("CODEX_HOME") ?? "") {
         let active = false
         for spec in c.agents { if spec.id == a.id { active = true } }
-        result.targets.push(target_row(a,active,compile_instructions(a,base,local).len())?)
+        let bytes = if local_error is .None { compile_instructions(a,base,local).len() } else { 0u64 }
+        let row = target_row(a,active,bytes)?
+        if row.error is .None { row.error = local_error.clone() }
+        result.targets.push(move row)
     }
     result.discoveries = discoveries()?
     result.changes = s.history ?? []

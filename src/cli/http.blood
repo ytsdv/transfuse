@@ -18,7 +18,8 @@ fails { http.ClientError, http.InvalidHeader, Problem } {
         req = req.with_header("Content-Type", ct)?
     }
     let config = http.StreamConfig { allow_http: allow_http(url), allow_private_ips: true }
-    if call.path == "/pair/poll" || call.path == "/pair/cancel" { req.timeout.total_ms = 2000 }
+    if call.path == "/pair/poll" { req.timeout.total_ms = 10000 }
+    if call.path == "/pair/cancel" { req.timeout.total_ms = 2000 }
     if events {
         req.timeout.total_ms = 0
         req = req.with_header("Accept", "text/event-stream")?

@@ -83,3 +83,165 @@ test "outbox reports retries and clears only failed changes" {
         assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
     }
 }
+
+fn daemon_fixture(home: str) -> Daemon {
+    let auth = Credentials { machine_id: "one", role: "full", token: "secret" }
+    Daemon { client: Client { home: home.clone(), root: home.clone(), session: Session { url: "loop", auth }, agents: [] } }
+}
+
+test "bad instruction files leave the other targets and subscriptions available" {
+    provide { NativeVault, SystemVault, Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        let home = std.test.TempDir.new()?
+        defer home.close_quiet()
+        local_schema()?
+        let d = daemon_fixture(home.path())
+        let invalid: Vec<u8> = [255,254]
+        let path = "${home.path()}/.config/opencode/AGENTS.md"
+        write_file(path,invalid)?
+        let state = decode<ViewState>(view_state(d)?)?
+        assert state.targets[2].error == .Some("Expected UTF-8 at $path")
+        assert state.targets[3].error is .None && state.sync.error is .None
+        write_file("${home.path()}/AGENTS.local.md",invalid)?
+        let p = peer(9)
+        process_rpc(mut d,mut p,r#"{"jsonrpc":"2.0","id":1,"method":"view.subscribe","params":{"version":1}}"#)?
+        let response = decode<std.json.Value>(next_frame(mut p.tx)? ?? "")?
+        assert p.subscribed && response.get("result")?.encode().contains("AGENTS.local.md")
+        assert !response.get("result")?.encode().contains("Unsupported view version")
+        process_rpc(mut d,mut p,r#"{"jsonrpc":"2.0","id":2,"method":"view.subscribe","params":{"version":2}}"#)?
+        let mismatch = decode<std.json.Value>(next_frame(mut p.tx)? ?? "")?
+        assert number(mismatch.get("error")?,"code") == -32007
+        std.sys.Fs.remove("${home.path()}/AGENTS.local.md")?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.create_dir(path)?
+        let next = decode<ViewState>(view_state(d)?)?
+        assert next.targets[2].error is .Some(_) && next.targets[3].error is .None
+    }
+}
+
+test "RPC conflicts have a readable message and a separate ID" {
+    let rpc = jsonrpc.Server.new(rpc_error(422,"conflict-123"))
+    let .Some(reply) = rpc.handle_bytes(r#"{"jsonrpc":"2.0","id":1,"method":"agents.saveBase"}"#) else { fail bad("No response") }
+    let err = decode<std.json.Value>(reply.to_str() ?? "")?.get("error")?
+    assert number(err,"code") == -32006
+    assert field(err,"message") == "Edit conflicted with hub changes. Open Conflicts to resolve."
+    assert field(err.get("data")?,"conflict_id") == "conflict-123"
+}
+
+test "only transport failures make a live connection offline" {
+    let d = daemon_fixture("/home")
+    d.transport = "sse"
+    sync_failure(mut d,403,"Edit forbidden")
+    assert transfuse.client.Link.of(d.transport,d.error is .Some(_)) == .Live
+    sync_failure(mut d,503,"Hub unavailable")
+    assert transfuse.client.Link.of(d.transport,d.error is .Some(_)) == .Broken
+    sync_failure(mut d,401,"Revoked")
+    assert d.revoked
+}
+
+test "skills.check queues a lookup and backs off after an upstream failure" {
+    provide { NativeVault, SystemVault, Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        local_schema()?
+        let d = daemon_fixture("/home")
+        let p = peer(9)
+        let s = Source { skill_id: "demo", source_kind: "git", source_url: "invalid" }
+        store_source(s)?
+        let jobs = std.sync.Channel.new<Source>(1)
+        defer jobs.release()
+        let results = std.sync.Channel.new<CheckResult>(1)
+        defer results.release()
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"skills.check","params":{"id":"demo"}}"#
+        process_rpc(mut d,mut p,request)?
+        let response = decode<std.json.Value>(next_frame(mut p.tx)? ?? "")?
+        assert number(response.get("result")?,"scheduled") == 1
+        assert !check_tick(mut d,jobs,results)?
+        let .Ok(job) = jobs.try_recv() else { fail bad("Expected a check") }
+        assert job.skill_id == "demo"
+        assert results.try_send(CheckResult { source: job.clone(), result: failed_check(job,"Unavailable") }) is .Ok(_)
+        assert check_tick(mut d,jobs,results)?
+        assert sql"SELECT error FROM candidates WHERE skill_id='demo'".scalar<str>()? == "Unavailable"
+        assert schedule_checks(mut d)? == 0
+        store_source(Source { skill_id: "other", source_kind: "git", source_url: "invalid" })?
+        assert schedule_checks(mut d)? == 1
+    }
+}
+
+test "a full machine publishes a superseding commit and clears requests for the current head" {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let repo = "$home/source"
+        write_file("$repo/SKILL.md","new version")?
+        let _ = run_tool("git",["init","-q"],repo)?
+        let _ = run_tool("git",["add","SKILL.md"],repo)?
+        let _ = run_tool("git",["-c","user.name=Test","-c","user.email=test@example.org","commit","-qm","latest"],repo)?
+        let latest = run_tool("git",["rev-parse","HEAD"],repo)?
+        let c = Client { root: "$home/client", home: home.clone(), session: Session { url: "loop", auth: first()? }, agents: [] }
+        std.sys.Fs.make_dir_all(c.root)?
+        provide { Loopback("$home/hub") } {
+            let source = Source { skill_id: "demo", source_kind: "git", source_url: repo.clone(), resolved_commit: "old" }
+            let _ = api(c,"POST","/skills","{\"slug\":\"demo\",\"kind\":\"upstream\",\"upstream\":${std.json.encode(source)}}")?
+            provide { sql.sqlite.Memory } {
+                local_schema()?
+                for _i in 0..2 {
+                    let _ = api(c,"PUT","/skills/demo/upstream",r#"{"resolved_commit":"superseded","upstream_folder_hash":"oldtree"}"#)?
+                    sync(c)?
+                    let pending = cached_snapshot()?.requests ?? []
+                    assert pending.len() == 1
+                    let .Some(s) = source_for("demo")? else { fail bad("Missing source") }
+                    fulfill_request(c,s,pending[0])?
+                    sync(c)?
+                    let snapshot = cached_snapshot()?
+                    assert (snapshot.requests ?? []).len() == 0
+                    assert (snapshot.upstream_sources ?? [])[0].resolved_commit == latest
+                    assert load_skill("demo")?.rev == 1
+                }
+            }
+        }
+    }
+}
+
+test "watchers skip session trees and attach newly detected instruction directories once" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.new()?
+        defer home.close_quiet()
+        let d = daemon_fixture(home.path())
+        let watcher = watch.Watch.open(watch_config())?
+        defer watcher.close()
+        let parents: Vec<str> = []
+        let before = watch_docs(d.client,mut watcher,mut parents)
+        let agent = registry(home.path(),"","")[1].clone()
+        assert !before.contains(agent.instruction_path)
+        std.sys.Fs.make_dir_all(agent.detect_dir)?
+        d.client.agents.push(agent.clone())
+        let after = watch_docs(d.client,mut watcher,mut parents)
+        assert after.contains(agent.instruction_path) && after.contains(agent.shadow_paths[0])
+        let count = watcher.count()
+        assert count >= 2
+        let _ = watch_docs(d.client,mut watcher,mut parents)
+        assert watcher.count() == count
+        let extra = "${home.path()}/extra"
+        std.sys.Fs.make_dir_all(extra)?
+        let .Some(id) = watcher.attach(extra) else { fail bad("Watch unavailable") }
+        for dir in ["projects","sessions","file-history","cache",".git","debug","logs","tmp"] {
+            assert watcher.is_ignored(id,dir,true)
+        }
+        assert !watcher.is_ignored(id,"skills",true)
+        assert !watcher.is_ignored(id,"plugins",true)
+        assert !watcher.is_ignored(id,"AGENTS.md",false)
+    }
+}
+
+test "conflict edits preserve executable flags for new text and existing blobs" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        provide { std.sys.MemFs(), Loopback("/hub") } {
+            let d = daemon_fixture("/home")
+            d.client.session.auth = first()?
+            let hash = sha("existing")
+            let items = decode<std.json.Value>("[{\"path\":\"SKILL.md\",\"hash\":\"$hash\"},{\"path\":\"run\",\"text\":\"edited\",\"exec\":true},{\"path\":\"other\",\"hash\":\"$hash\",\"exec\":true}]")?
+            let files = decode<Vec<Entry>>(edited_manifest(d.client,items)?)?
+            assert executable(files,"run") && executable(files,"other")
+            assert !executable(files,"SKILL.md")
+        }
+    }
+}

@@ -10,10 +10,11 @@ COPY src/ src/
 RUN blood pkg fetch && blood build --release transfuse.main -o /usr/local/bin/transfuse
 
 FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
     && mkdir /data && chown ubuntu:ubuntu /data
 COPY --from=compiler /usr/local/bin/transfuse /usr/local/bin/transfuse
 USER ubuntu
 EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=5s CMD curl -fsS http://127.0.0.1:8787/healthz || exit 1
 ENTRYPOINT ["transfuse"]
 CMD ["serve"]

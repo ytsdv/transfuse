@@ -72,7 +72,7 @@ pub struct Part { pub base: str = "", pub ours: str = "", pub theirs: str = "", 
 @derive(std.Json)
 pub struct TargetRow {
     pub id: str, pub name: str, pub detected: bool, pub path: str, pub format: str, pub bytes: u64, pub max_bytes: u64,
-    pub shadow: bool, pub drift: bool, pub backup: Option<str>, pub disk_hash: str
+    pub shadow: bool, pub drift: bool, pub backup: Option<str>, pub disk_hash: str, pub error: Option<str> = .None
 }
 
 @derive(std.Json)

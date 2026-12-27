@@ -70,6 +70,81 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     p.poll = ""
 }
 
+struct CheckResult { source: Source, result: Update }
+
+fn check_worker(root: str, jobs: std.sync.Channel<Source>, results: std.sync.Channel<CheckResult>)
+needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll } {
+    while (try jobs.recv()) is .Ok(s) {
+        let result = try {
+            let (_,update) = lookup_update(root,s)?
+            update
+        } catch {
+            Problem { message, .. } => failed_check(s,message),
+            std.sys.IoError { path, .. } => failed_check(s,"Cannot read $path"),
+            std.os.Errno { .. } => failed_check(s,"Operating system error"),
+        }
+        if results.send(CheckResult { source: s.clone(), result }) is .Err(_) { return }
+    }
+}
+
+fn failed_check(s: Source, error: str) -> Update {
+    Update { id: s.skill_id.clone(), current: s.resolved_commit.clone(), candidate: "", available: false, status: "failed", error: error.clone() }
+}
+
+fn schedule_checks(mut d: Daemon, id: str = "") -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error, Problem } {
+    let count = 0u64
+    if id != "" && source_for(id)? is .None { fail bad("Unknown upstream skill $id") }
+    for s in sources()? {
+        let key = s.skill_id
+        if id != "" && key != id { continue }
+        if key == d.checking || d.checks.contains(key) || (d.retry.get(key) ?? 0) > now() { continue }
+        d.checks.push(key.clone())
+        count += 1
+    }
+    count
+}
+
+fn next_check(interval: i64) -> i64 needs { std.sys.Clock, std.sys.Random } {
+    let jitter = std.sys.Random.bytes(1) ?? [128u8]
+    now() + interval + interval * (jitter[0].to_i64()-128) / 1280
+}
+
+fn check_tick(mut d: Daemon, jobs: std.sync.Channel<Source>, results: std.sync.Channel<CheckResult>) -> bool
+needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let dirty = false
+    if results.try_recv() is .Ok(done) {
+        d.checking = ""
+        let id = done.source.skill_id
+        if source_for(id)? is .Some(current) {
+            // A sync or a manual update may have replaced this source during the lookup.
+            if std.json.encode(current) == std.json.encode(done.source) {
+                record_update(done.result)?
+                if done.result.error != "" { d.retry.insert(id.clone(),now()+300) }
+                dirty = true
+            }
+        }
+    }
+    while d.checking == "" && d.checks.len() > 0 {
+        let .Ok(id) = (try d.checks.pop()) else { break }
+        if (d.retry.get(id) ?? 0) > now() { continue }
+        let .Some(s) = source_for(id)? else { continue }
+        if jobs.try_send(move s) is .Ok(_) { d.checking = id }
+    }
+    dirty
+}
+
+fn fulfill_request(c: Client, s: Source, pending: UpdateRequest)
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    if s.plugin_id != "" && pending.version == "" { fail bad("Missing requested plugin version") }
+    // Resolve the tracked ref again. It can advance after the node requested an update.
+    let result = check_one(c,s,true)?
+    if result.status == "current" {
+        let rev = load_skill(s.skill_id)?.rev
+        let _ = api(c,"PUT","/skills/${s.skill_id}/upstream","{\"base_rev\":$rev,\"clear_request\":${std.json.encode(pending)}}")?
+    }
+}
+
 fn refresh(mut d: Daemon)
 needs { Junction, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
@@ -83,23 +158,11 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         let updated = false
         for pending in cached_snapshot()?.requests ?? [] {
             let id = pending.skill_id
+            if (d.retry.get(id) ?? 0) > now() { continue }
             let .Some(s) = source_for(id)? else { continue }
             let error = try {
-                if s.plugin_id != "" {
-                    if pending.version == "" || plugin_info(s.plugin_id)?.is_null() { continue }
-                    let result = check_one(c,s,true)?
-                    if result.status == "updated" { updated = true }
-                    continue
-                }
-                let item = fetch(c.root,s,true)?
-                if pending.resolved_commit != "" && item.source.resolved_commit != pending.resolved_commit { continue }
-                if pending.upstream_folder_hash != "" && item.source.upstream_folder_hash != pending.upstream_folder_hash { continue }
-                let skill = load_skill(s.skill_id)?
-                if item.source.resolved_commit == s.resolved_commit && item.source.upstream_folder_hash == s.upstream_folder_hash {
-                    let _ = api(c,"PUT","/skills/${s.skill_id}/upstream","{\"base_rev\":${skill.rev},\"upstream\":${std.json.encode(s)}}")?
-                } else { publish_source(c,item,skill.rev)? }
+                fulfill_request(c,s,pending)?
                 updated = true
-                let _ = sql"DELETE FROM candidates WHERE skill_id=$id".exec()?
                 continue
             } catch {
                 Problem { message, .. } => message,
@@ -107,20 +170,37 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                 std.os.Errno { .. } => "Operating system error",
                 _ => ?,
             }
-            let _ = sql"INSERT OR REPLACE INTO candidates VALUES($id,'',$error)".exec()?
+            d.retry.insert(id.clone(),now()+300)
+            record_update(failed_check(s,error))?
         }
         if updated { sync(c)? }
     }
 }
 
-fn watch_roots(home: str, mut watcher: watch.Watch)
-needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let claude = claude_home(home)
-    let roots = ["$home/.agents","$home/.agents/skills","$claude/skills","$claude/plugins"]
-    for dir in roots {
-        if dir.starts_with("$home/.agents") || std.sys.Fs.exists(claude)? { std.sys.Fs.make_dir_all(dir)? }
-        if std.sys.Fs.exists(dir)? { let _ = watcher.attach(dir) }
+fn watch_config() -> watch.Config {
+    // At each root, recurse only into skills and plugins.
+    watch.Config { ignore: ["/*/","!/skills/","!/plugins/",".git","node_modules",".skill-lock.json.lock","client.db*"],
+        coalesce_ms: 100, gitignore: false }
+}
+
+fn watch_docs(c: Client, mut watcher: watch.Watch, mut parents: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let docs: Vec<str> = ["${c.root}/AGENTS.local.md"]
+    for a in c.agents {
+        if a.id == "claude" && !parents.contains(a.detect_dir) && (std.sys.Fs.exists(a.detect_dir) ?? false) {
+            for dir in ["skills","plugins"] {
+                try { std.sys.Fs.make_dir_all("${a.detect_dir}/$dir")? } catch {
+                    std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("Cannot create $path"),
+                }
+            }
+        }
+        docs.push(a.instruction_path.clone())
+        for shadow in a.shadow_paths { docs.push(shadow.clone()) }
     }
+    for path in docs {
+        let dir = std.path.parent(path) ?? ""
+        if dir != "" && !parents.contains(dir) && watcher.attach(dir) is .Some(_) { parents.push(dir.clone()) }
+    }
+    docs
 }
 
 fn needs_view(peers: Vec<Peer>, dirty: bool) -> bool {
@@ -131,9 +211,9 @@ fn needs_view(peers: Vec<Peer>, dirty: bool) -> bool {
 
 fn publish_view(d: Daemon, mut peers: Vec<Peer>, dirty: bool)
 needs { Transport, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env }
-fails { sql.Error, std.sys.IoError, Problem } {
+fails { sql.Error } {
     if !needs_view(peers,dirty) { return }
-    let view = view_state(d)?
+    let view = try { view_state(d)? } catch { Problem { .. } => return, _ => ? }
     let hash = sha(view)
     for p in mut peers {
         if p.fd < 0 || !p.subscribed || p.last == hash { continue }
@@ -163,6 +243,7 @@ fn sync_request(method: str) -> bool {
 }
 
 fn serve_clients(mut d: Daemon, mut peers: Vec<Peer>, mut listener: i64, mut watcher: watch.Watch,
+    mut parents: Vec<str>, jobs: std.sync.Channel<Source>, checked: std.sync.Channel<CheckResult>,
     signals: std.sys.SignalWatcher, changes: std.sync.Channel<str>, polls: std.sync.Channel<LoginPoll>, results: std.sync.Channel<LoginResult>)
 needs { Junction, Vault, sql.Db, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
@@ -178,11 +259,10 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let plugin_file: Option<std.sys.Stat> = .None
     let scan_plugins = true
     let dirty = false
-    let docs: Vec<str> = ["$root/AGENTS.local.md"]
-    for a in d.client.agents {
-        docs.push(a.instruction_path.clone())
-        for shadow in a.shadow_paths { docs.push(shadow.clone()) }
-    }
+    let docs = watch_docs(d.client,mut watcher,mut parents)
+    let seconds = std.num.parse_i64(std.sys.Env.var("TRANSFUSE_CHECK_INTERVAL_SECS") ?? "") ?? 1800
+    let interval = if seconds > 0 && seconds <= 86400 { seconds } else { 1800 }
+    let check_at = next_check(interval)
     while d.client.session.auth.machine_id == machine {
         if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
         let events: Vec<watch.Event> = []
@@ -213,15 +293,23 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             publish_view(d,mut peers,true)?
             try { refresh(mut d)? } catch {
                 Problem { status, message } => {
-                    d.error = .Some(message)
-                    if status == 401 { d.revoked = true }
+                    sync_failure(mut d,status,message)
+                    if d.error is .None { std.sys.Stdio.eprintln(message) }
                 },
-                _ => { std.sys.Stdio.eprintln("Cannot apply snapshot"); d.error = .Some("Cannot apply snapshot") },
+                _ => { std.sys.Stdio.eprintln("Cannot apply snapshot"); d.error = .None },
             }
+            docs = watch_docs(d.client,mut watcher,mut parents)
             d.running = false
             d.transport = transport.clone()
             next_sync = time + if d.error is .Some(_) { 10 } else { 60 }
             dirty = true
+        }
+        if machine != "" && !d.revoked && d.error is .None && d.last_ok is .Some(_) {
+            if time >= check_at {
+                let _ = schedule_checks(mut d)?
+                check_at = next_check(interval)
+            }
+            if check_tick(mut d,jobs,checked)? { dirty = true }
         }
         if time >= next_scan {
             let before = if needs_view(peers,true) { std.json.encode(discoveries()?) } else { "" }
@@ -339,15 +427,11 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     local_schema()?
     if c.session.auth.token != "" { use_account(c)? }
     let d = Daemon { client: c }
-    let watcher = watch.Watch.open(watch.Config { ignore: [".skill-lock.json.lock",".git","client.db*","blobs","backups"], coalesce_ms: 100, gitignore: false })?
+    let watcher = watch.Watch.open(watch_config())?
     defer watcher.close()
-    watch_roots(home,mut watcher)?
-    let _ = watcher.attach(root)
+    std.sys.Fs.make_dir_all("$home/.agents/skills")?
+    let _ = watcher.attach("$home/.agents")
     let parents: Vec<str> = []
-    for a in d.client.agents {
-        let dir = std.path.parent(a.instruction_path) ?? ""
-        if dir != "" && !parents.contains(dir) { let _ = watcher.attach(dir); parents.push(dir.clone()) }
-    }
     while true {
         let channel = std.sync.Channel.new<str>(16)
         defer channel.release()
@@ -355,6 +439,10 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         defer polls.release()
         let results = std.sync.Channel.new<LoginResult>(64)
         defer results.release()
+        let jobs = std.sync.Channel.new<Source>(1)
+        defer jobs.release()
+        let checked = std.sync.Channel.new<CheckResult>(1)
+        defer checked.release()
         let current = d.client.session.clone()
         let since = cached_snapshot()?.seq
         scope {
@@ -362,7 +450,9 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             defer std.tasks.Task.cancel(move worker)
             let login = fork { login_worker(polls,results) }
             defer std.tasks.Task.cancel(move login)
-            serve_clients(mut d,mut peers,mut listener,mut watcher,signals,channel,polls,results)?
+            let checks = fork { provide { std.sys.Env.Snapshot } { check_worker(root,jobs,checked) } }
+            defer std.tasks.Task.cancel(move checks)
+            serve_clients(mut d,mut peers,mut listener,mut watcher,mut parents,jobs,checked,signals,channel,polls,results)?
         }
         if current.auth.machine_id == d.client.session.auth.machine_id { return }
     }
@@ -381,7 +471,8 @@ fn finish_operations(mut p: Peer) needs { sql.Db } fails { sql.Error, Problem } 
         let status = if conflict is .Some(_) || error is .Some(_) { "failed" } else { "applied" }
         let receipt = std.json.encode(Receipt { op_id: op.id.clone(), status: status.clone() })
         let _ = sql"UPDATE operations SET receipt=$receipt WHERE id=${op.id}".exec()?
-        let data = "{\"op_id\":${std.json.encode(op.id)},\"entity_id\":${std.json.encode(op.entity)},\"status\":\"$status\",\"error\":${std.json.encode(error ?? conflict ?? "")}}"
+        let reason = if conflict is .Some(_) { conflict_message() } else { error ?? "" }
+        let data = "{\"op_id\":${std.json.encode(op.id)},\"entity_id\":${std.json.encode(op.entity)},\"status\":\"$status\",\"error\":${std.json.encode(reason)},\"conflict_id\":${std.json.encode(conflict)}}"
         notify_peer(mut p,"operation.finished",data)?
     }
     p.pending = pending

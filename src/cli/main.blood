@@ -38,7 +38,7 @@ fails { std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn serve(args: Vec<str>)
-needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Stdio }
+needs { std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Stdio }
 fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } {
     let dir = flag(args, "--data", "/data")
     std.sys.Fs.make_dir_all("$dir/blobs")?

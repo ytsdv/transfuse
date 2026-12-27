@@ -95,4 +95,13 @@ CREATE TABLE IF NOT EXISTS client_requests (
 "#)?
     let _ = sql.migrate([sql.Migration { version: 1, name: "pair_requests code",
         up: "ALTER TABLE pair_requests ADD COLUMN code TEXT NOT NULL DEFAULT ''" }])?
+    // The client uses migration numbers 2 and 3 in shared test databases.
+    sql.exec_script(r#"
+CREATE INDEX IF NOT EXISTS doc_revs_seq ON doc_revs(created_seq);
+CREATE INDEX IF NOT EXISTS skill_revs_seq ON skill_revs(created_seq);
+CREATE INDEX IF NOT EXISTS change_log_kind_seq ON change_log(entity_kind, seq);
+CREATE INDEX IF NOT EXISTS client_requests_created ON client_requests(created_at);
+DELETE FROM pair_requests WHERE length(CAST(display_name AS BLOB))>64
+  OR length(CAST(os AS BLOB))>64 OR length(CAST(arch AS BLOB))>64;
+"#)?
 }

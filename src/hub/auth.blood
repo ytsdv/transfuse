@@ -89,14 +89,30 @@ struct PendingPair {
 @derive(sql.Row)
 struct Pair { code_hash: str, poll_secret_hash: str, status: str, display_name: str, os: str, arch: str, approved_role: Option<str> }
 
+fn device_field(j: std.json.Value, key: str, fallback: str) -> str fails { Problem } {
+    if j.get_view(key) is .None { return fallback.clone() }
+    let raw = required(j,key)?
+    let value = raw.trim()
+    if value == "" || raw.len() > 64 { fail bad("Expected 1 to 64 bytes for $key") }
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { fail bad("Invalid character in $key") }
+    }
+    value.clone()
+}
+
+fn purge_requests() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"DELETE FROM pair_requests WHERE expires_at<=${now()}".exec()?
+    let _ = sql"DELETE FROM client_requests WHERE created_at<=${now()-86400}".exec()?
+}
+
 fn pairing(path: str, j: std.json.Value) -> Reply
 needs { sql.Db, std.sys.Clock, std.sys.Random }
 fails { sql.Error, std.os.Errno, Problem } {
     let code = field(j, "code")
     let hash = sha(code)
-    let name = field(j, "name", "machine")
-    let os = field(j, "os", "unknown")
-    let arch = field(j, "arch", "unknown")
+    let name = device_field(j, "name", "machine")?
+    let os = device_field(j, "os", "unknown")?
+    let arch = device_field(j, "arch", "unknown")?
     if path == "/pair/redeem" {
         let .Some(role) = sql"SELECT role FROM invite_codes WHERE code_hash=$hash AND expires_at>${now()} AND used_at IS NULL".scalar_opt<str>()? else { fail unauthorized() }
         let _ = sql"UPDATE invite_codes SET used_at=${now()} WHERE code_hash=$hash".exec()?
@@ -106,6 +122,15 @@ fails { sql.Error, std.os.Errno, Problem } {
         return enroll(Device { name, os, arch }, role)?
     }
     if path == "/pair/start" {
+        let time = now()
+        let _ = sql"DELETE FROM pair_requests WHERE expires_at<=$time".exec()?
+        if sql"SELECT count(*) FROM pair_requests WHERE status='pending'".scalar<i64>()? >= 16 {
+            return reply(429, "\"Too many pending pairing requests\"")
+        }
+        // Count denied and consumed requests too, so cancellation cannot bypass the limit.
+        if sql"SELECT count(*) FROM pair_requests WHERE created_at>${time-60}".scalar<i64>()? >= 24 {
+            return reply(429, "\"Too many pairing requests. Try again in one minute.\"")
+        }
         let bytes = std.sys.Random.bytes(8)?
         let code = ""
         for i in 0..8 {

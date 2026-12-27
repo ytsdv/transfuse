@@ -41,8 +41,8 @@ pub fn priority(flags: Flags) -> Status {
 @derive(Copy, Eq, Show)
 pub enum Link { Live, Polling, Broken }
 
-pub fn Link.of(transport: str, error: bool) -> Link {
-    if error || transport == "revoked" { return .Broken }
+pub fn Link.of(transport: str, transport_error: bool) -> Link {
+    if transport_error || transport == "revoked" { return .Broken }
     if transport == "sse" { .Live } else { .Polling }
 }
 

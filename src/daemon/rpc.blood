@@ -21,7 +21,7 @@ fn edited_manifest(c: Client, items: std.json.Value) -> str needs { SyncBackend 
             uploads.push(request("PUT","/blobs/$digest",c.session.auth.token,body: text))
             digest
         } else { required(item,"hash")? }
-        files.push(Entry { path, hash })
+        files.push(Entry { path, hash, exec: (item.get("exec") ?? .Null).as_bool() ?? false })
     }
     let content = manifest(files)?
     for upload in uploads { let _ = checked(SyncBackend.send(upload)?)? }
@@ -191,6 +191,9 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     d.error = .None
     d.last_ok = .None
     d.transport = "connecting"
+    d.checks = []
+    d.checking = ""
+    d.retry = Map.new<str,i64>()
 }
 
 fn dispatch_rpc(mut d: Daemon, mut p: Peer, req: jsonrpc.Request) -> str
@@ -202,7 +205,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     if method == "daemon.stop" { d.stop = true; return "{}" }
     if method == "daemon.status" { return "{\"running\":true,\"pid\":${std.sys.Process.pid()}}" }
     if method == "view.subscribe" {
-        if number(j,"version") != 1 { fail bad("Unsupported view version") }
+        if number(j,"version") != 1 { fail Problem { status: 426, message: "Unsupported view version" } }
         let state = view_state(d)?
         p.subscribed = true
         p.last = sha(state)
@@ -218,6 +221,10 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     }
     let result = if method.starts_with("login.") { login_rpc(mut d,mut p,method,j)? } else {
         if (d.client.session.auth.token == "" || d.revoked) && method != "outbox.clear" { fail unauthorized() }
+        if method == "skills.check" {
+            let count = schedule_checks(mut d,field(j,"id"))?
+            return "{\"scheduled\":$count}"
+        }
         provide { HubHttp(d.client.session.url) } { operation(d.client,method,j,op)? }
     }
     if sql"SELECT value FROM state WHERE name=${"conflict:$op"}".scalar_opt<str>()? is .Some(cid) {
@@ -249,10 +256,9 @@ fails { Problem } {
         response = try { RpcReply { result: dispatch_rpc(mut d,mut p,request)? } } catch {
             Problem { status, message } => {
                 if request.method == "sync.run" || request.method == "outbox.retry" {
-                    d.error = .Some(message.clone())
-                    if status == 401 { d.revoked = true }
+                    sync_failure(mut d,status,message)
                 }
-                rpc_error(status,message)
+                rpc_error(status,message,request.method)
             },
             sql.Error.NotFound => rpc_error(400,"Unknown record"),
             std.sys.IoError { path, .. } => rpc_error(500,"I/O error at $path"),
@@ -262,4 +268,9 @@ fails { Problem } {
     }
     let server = jsonrpc.Server.new(move response)
     if server.handle_bytes(text) is .Some(bytes) { frame(mut p,bytes.to_str() ?? "")? }
+}
+
+fn sync_failure(mut d: Daemon, status: u16, message: str) {
+    if status == 401 { d.revoked = true }
+    d.error = if status >= 500 || status == 408 { .Some(message.clone()) } else { .None }
 }

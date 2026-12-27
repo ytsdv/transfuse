@@ -74,9 +74,7 @@ static int endpoint(const char *path, size_t n, int server) {
     if (fd < 0) return -1;
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) goto error;
     if (server) {
-        mode_t old = umask(0177);
         int rc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
-        umask(old);
         if (rc || chmod(addr.sun_path, 0600) || listen(fd, 32)) goto error;
     } else if (connect(fd, (struct sockaddr *)&addr, sizeof(addr))) goto error;
     return fd;

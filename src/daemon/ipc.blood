@@ -54,13 +54,17 @@ impl jsonrpc.Handler for RpcReply {
     fn notify(mut _h: RpcReply, _req: jsonrpc.RequestView) {}
 }
 
-fn rpc_error(status: u16, message: str) -> RpcReply {
+fn rpc_error(status: u16, message: str, method: str = "") -> RpcReply {
     let (code,kind): (i32,str) = match status {
         401 => (-32001,"unauthorized"), 403 => (-32002,"forbidden"), 503 => (-32003,"offline"),
         409 => (-32004,"stale"), 410 => (-32005,"expired"), 422 => (-32006,"conflict"),
+        426 => if method == "view.subscribe" { (-32007,"version") } else { (-32602,"invalid") },
         404 => (-32601,"method"), 500 => (-32603,"internal"), _ => (-32602,"invalid"),
     }
     let data = "{\"kind\":\"$kind\",\"retryable\":${status == 503}}"
     if status == 422 { data = "{\"kind\":\"conflict\",\"retryable\":false,\"conflict_id\":${std.json.encode(message)}}" }
-    RpcReply { result: "", error: .Some(jsonrpc.RpcError { code, message: message.clone(), data: .Some(data) }) }
+    let detail = if status == 422 { conflict_message() } else { message.clone() }
+    RpcReply { result: "", error: .Some(jsonrpc.RpcError { code, message: detail, data: .Some(data) }) }
 }
+
+fn conflict_message() -> str { "Edit conflicted with hub changes. Open Conflicts to resolve." }

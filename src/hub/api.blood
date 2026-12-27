@@ -40,7 +40,7 @@ fails { sql.Error, std.sys.IoError, Problem } {
     if m.role == "full" {
         machine_toggles = .Some(sql"SELECT * FROM machine_skill_state".query_as<MachineToggle>()?)
         conflicts = sql"SELECT * FROM conflicts WHERE status='open'".query_as<Conflict>()?
-        pending_pairs = sql"SELECT * FROM pair_requests WHERE status='pending' AND expires_at>${now()} AND code!='' ORDER BY created_at".query_as<PendingPair>()?
+        pending_pairs = sql"SELECT * FROM pair_requests WHERE status='pending' AND expires_at>${now()} AND code!='' ORDER BY created_at LIMIT 16".query_as<PendingPair>()?
     }
     let rev = head_rev("doc", "agents-base")?
     let text = if rev == 0 { "" } else { std.bytes.to_str(blob(root, revision(root, "doc", "agents-base", rev)?)?) ?? "" }
@@ -168,6 +168,7 @@ fn dispatch(root: str, r: Call) -> Reply
 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let path = r.path.split("?")[0].clone()
+    if path.starts_with("/pair/") && r.body.len() > 4096 { return reply(413, "\"Pairing request too large\"") }
     let public = r.method == "POST" && (path == "/pair/start" || path == "/pair/poll" || path == "/pair/cancel" || path == "/pair/redeem")
     if public {
         let j = decode<std.json.Value>(std.bytes.to_str(r.body) ?? "")?
@@ -192,6 +193,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         if sql"SELECT response_json FROM client_requests WHERE idem_key=$key".scalar_opt<str>()? is .Some(saved) {
             let cached = decode<Cached>(saved)?
             if cached.digest != digest { fail Problem { status: 409, message: "Idempotency key reused for another request" } }
+            if path == "/invites" { return reply(409, "\"Invite already issued\"") }
             return cached.result
         }
     }
@@ -204,7 +206,8 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         mutate(root, m, r, j)?
     }
     if r.key != "" {
-        let cached = std.json.encode(Cached { digest, result: result.clone() })
+        let saved = if path == "/invites" { reply(409, "\"Invite already issued\"") } else { result.clone() }
+        let cached = std.json.encode(Cached { digest, result: saved })
         let _ = sql"INSERT INTO client_requests VALUES($key,${m.machine_id},${now()},$cached)".exec()?
     }
     result
@@ -215,6 +218,7 @@ struct Cached { digest: str, result: Reply }
 
 fn handle(root: str, r: Call) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
+        if r.method == "GET" && r.path == "/healthz" { return reply(200, "{\"ok\":true}") }
         if r.method == "GET" {
             let (m, result, seq) = sql.tx(|mut tx: sql.Tx| -> (Machine, Reply, i64) {
                 provide { sql.InTx(tx.id()) } {

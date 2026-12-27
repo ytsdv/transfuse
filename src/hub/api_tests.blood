@@ -106,6 +106,13 @@ test "wire routes authenticate and verify binary uploads" {
         let subs = std.sync.Shared.new_mutex<Vec<Subscription>>([])
         defer subs.release_mutex()
         provide { Api(tmp.path(), subs) } {
+            let health = http.call_stream(http.TestReq.get("/healthz"), .{})
+            assert health.status == 200 && health.body == std.bytes.of_str(r#"{"ok":true}"#)
+            let huge = ""
+            for _i in 0..4097 { huge.push("x") }
+            for route in ["start","poll","redeem","cancel","code/approve"] {
+                assert http.call_stream(http.TestReq.post("/api/v1/pair/$route").body_text(huge), .{}).status == 413
+            }
             let bytes: Vec<u8> = [0, 255, 42]
             let path = "/api/v1/blobs/${sha(bytes)}"
             assert http.call_stream(http.TestReq.get(path), .{}).status == 401
@@ -133,7 +140,15 @@ test "expiry, denial, role boundaries and stale toggles" {
         assert snapshot("/hub", auth(a.token)?)?.pending_pairs.len() == 0
         let invite = request("POST", "/invites", a.token, body: "{\"ttl\":300}", key: "once")
         let old = SyncBackend.send(invite)?
-        assert SyncBackend.send(invite)?.text() == old.text()
+        assert old.status == 200
+        assert SyncBackend.send(invite)?.status == 409
+        let saved = sql"SELECT response_json FROM client_requests WHERE idem_key=${"${a.machine_id}:once"}".scalar<str>()?
+        let replay = decode<Cached>(saved)?.result
+        assert replay.status == 409
+        assert !replay.text().contains(required(decode<std.json.Value>(old.text())?,"code")?)
+        let _ = sql"UPDATE client_requests SET created_at=${now()-86401}".exec()?
+        purge_requests()?
+        assert sql"SELECT count(*) FROM client_requests".scalar<i64>()? == 0
         let _ = sql"UPDATE invite_codes SET expires_at=0".exec()?
         assert SyncBackend.send(request("POST", "/pair/redeem", "", body: old.text()))?.status == 401
         let fresh = SyncBackend.send(request("POST", "/invites", a.token))?
@@ -203,5 +218,38 @@ test "snapshot refreshes machine activity and older change requests keep its cur
         let _ = sql"UPDATE machines SET last_seq=600".exec()?
         let _ = SyncBackend.send(request("GET", "/sync/changes?since=0", a.token))?
         assert auth(a.token)?.last_seq == 600
+    }
+}
+
+test "pairing bounds device fields and pending requests and purges expired requests" {
+    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+        let a = first()?
+        let long = ""
+        for _i in 0..33 { long.push("é") }
+        for key in ["name","os","arch"] {
+            assert SyncBackend.send(request("POST","/pair/start","",body: "{\"$key\":\"$long\"}"))?.status == 400
+        }
+        assert SyncBackend.send(request("POST","/pair/start","",body: r#"{"name":"a\nb"}"#))?.status == 400
+        assert SyncBackend.send(request("POST","/pair/start","",body: r#"{"name":"  one  "}"#))?.status == 200
+        assert snapshot("/hub",auth(a.token)?)?.pending_pairs[0].display_name == "one"
+        let _ = sql"UPDATE pair_requests SET expires_at=${now()}".exec()?
+        for _i in 0..16 { assert SyncBackend.send(request("POST","/pair/start"))?.status == 200 }
+        assert SyncBackend.send(request("POST","/pair/start"))?.status == 429
+        assert sql"SELECT count(*) FROM pair_requests".scalar<i64>()? == 16
+        assert snapshot("/hub",auth(a.token)?)?.pending_pairs.len() == 16
+    }
+}
+
+test "cancelling pairs does not reset the rolling one minute limit" {
+    provide { std.sys.Host, sql.sqlite.Memory, Loopback("/hub") } {
+        hub_schema()?
+        for _i in 0..24 {
+            let pair = SyncBackend.send(request("POST","/pair/start"))?
+            assert pair.status == 200
+            assert SyncBackend.send(request("POST","/pair/cancel","",body: pair.text()))?.status == 200
+        }
+        assert SyncBackend.send(request("POST","/pair/start"))?.status == 429
+        let _ = sql"UPDATE pair_requests SET created_at=${now()-60}".exec()?
+        assert SyncBackend.send(request("POST","/pair/start"))?.status == 200
     }
 }
