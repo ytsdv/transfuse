@@ -14,7 +14,6 @@ fn load_settings(mut s: App) needs { std.sys.Fs, std.sys.Env } {
     let motion = std.sys.Fs.read_text("$root/reduced-motion") ?? std.sys.Env.var("TRANSFUSE_REDUCED_MOTION") ?? ""
     s.reduced = motion == "1"
     s.default_editor = (std.sys.Env.var("VISUAL") ?? "").trim()
-    if s.default_editor == "" { s.default_editor = (std.sys.Env.var("EDITOR") ?? "").trim() }
     s.editor_command = (std.sys.Fs.read_text("$root/editor") ?? "").trim()
     s.editor_field.set(s.editor_command)
 }

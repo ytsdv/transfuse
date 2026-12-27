@@ -90,6 +90,22 @@ fn changed_line(mut v: ui.View<Msg>, line: str, original: str, k: Skin, width: f
     }
 }
 
+fn changed_lines(base: str, text: str, count: u64) -> Vec<Option<str>> {
+    let before = base.split("\n")
+    let changes = Vec.filled<Option<str>>(count,.None)
+    let removed = 0u64
+    for edit in diff.diff_lines(base,text) {
+        if edit.op is .Insert {
+            for i in 0..edit.b_len {
+                let old = if i < removed { before[edit.a_start-removed+i].clone() } else { "" }
+                changes[edit.b_start+i] = .Some(old)
+            }
+        }
+        removed = if edit.op is .Delete { edit.a_len } else { 0 }
+    }
+    changes
+}
+
 fn pane(mut v: ui.View<Msg>, key: str, title: str, part: transfuse.Part, k: Skin, action: str, width: f32, binary: bool) {
     let text = match key { "ours" => part.ours.clone(), "theirs" => part.theirs.clone(), _ => part.base.clone() }
     let base = part.base
@@ -100,13 +116,12 @@ fn pane(mut v: ui.View<Msg>, key: str, title: str, part: transfuse.Part, k: Skin
             let st = v.style(ui.Style { bg: .Some(k.well), pad: ui.Insets.all(8.0), radius: 6.0 })
             let tint = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(k.well,k.info,0.12)) })
             let lines = text.split("\n")
-            let before = base.split("\n")
+            let changes = changed_lines(base,text,lines.len())
             v.scroll("text",ui.Box { style: st, h: .Fill }) { mut v =>
                 for i in 0..lines.len() {
-                    let old = before.get(i) ?? ""
-                    let changed = lines[i] != old
+                    let changed = changes[i] is .Some(_)
                     v.col("line$i",ui.Box { style: if changed { tint } else { v.style(.{}) }, min_h: 18.0 }) { mut v =>
-                        if changed { changed_line(mut v,lines[i],old,k,width) }
+                        if changes[i] is .Some(old) { changed_line(mut v,lines[i],old,k,width) }
                         else { body(mut v,lines[i],k.base.text,.Code) }
                     }
                 }

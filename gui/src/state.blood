@@ -7,20 +7,22 @@ enum WinId { Main }
 enum Tab { Skills, Agents, Machines, Sync, Settings }
 
 enum Msg {
-    Tick, Poll, Resize { width: f32 }, Theme { mode: ui.tokens.Theme }, Motion, SaveEditor, Start, Restart, Close, Quit,
+    Tick, Poll, Resize { width: f32 }, Theme { mode: ui.tokens.Theme }, Motion, SaveEditor, Start, Restart, Subscribe, Close, Quit,
     Tab { tab: Tab }, Show { panel: str }, Escape, Copy { text: str }, Sync, New, Filter,
     Input { field: str, change: ui.FieldChange }, Login { step: str },
-    Move { down: bool }, Enter { toggle: bool }, Jump { item: Item },
+    Move { down: bool }, MoveRow { id: str, down: bool }, Enter { toggle: bool }, Jump { item: Item },
     Chip { index: u64 }, Inspect { id: str }, Toggle { id: str }, Update { id: str },
     Find, Pick { index: u64 }, Add, Publish, Discovery { id: str, ignore: bool },
-    Compare { pane: str }, Rebase, Target { index: u64 }, Edit { pane: str }, Save { pane: str }, Recover { choice: str },
+    Compare { pane: str }, UseNewer, Merge, Target { index: u64 }, Edit { pane: str }, Save { pane: str }, Recover { choice: str },
     Role { index: u64 }, Ttl { index: u64 }, Invite, Decide { id: str, decision: str, role: str },
     More { id: str }, Revoke { id: str }, Confirm, Retry { id: str },
     Resolve { id: str }, Part { next: bool }, Choose { side: str }, File { index: u64 }
 }
 
 struct Item { tab: Tab, id: str, label: str, kind: str }
+struct PartEdit { file: u64, part: u64, draft: Draft }
 struct Draft {
+    write_from: Option<str> = .None, merged_rev: str = "",
     newer: str = "", latest: str = "",
     text: str = "", saved: str = "", path: str = "", stamp: str = "", submitting: Option<str> = .None
 }
@@ -31,7 +33,7 @@ struct App {
     root: str = "", name: str = "machine", now: i64 = 0, clock: u64 = 0, started: u64 = 0,
     storage: str = "", editor_field: ui.TextField = .{}, editor_command: str = "", default_editor: str = "",
     save_editor: bool = false,
-    pid: i64 = 0, mismatch: bool = false, start: bool = false, restarting: bool = false,
+    pid: i64 = 0, mismatch: bool = false, retry_subscription: bool = false, start: bool = false, restarting: bool = false,
     clipboard: str = "", copied: i64 = 0, message: str = "", error: bool = false, until: i64 = 0,
     tab: Tab = .Skills, panel: str = "", selected: str = "", machine: str = "", menu: str = "",
     filter: ui.TextField = .{}, chip: u64 = 0, search: ui.TextField = .{}, cursor: u64 = 0,
@@ -43,7 +45,7 @@ struct App {
     base: Draft = .{}, local: Draft = .{}, active: str = "local", editing: str = "", cleanup: Vec<str> = [],
     generation: i64 = 0, due: u64 = 0, preview: std.json.Value = .Null, drift: std.json.Value = .Null,
     difference: str = "", resolver: transfuse.client.Resolver = .{}, author: str = "", ancestor: i64 = 0,
-    part: Draft = .{}, edit_file: u64 = 0, edit_part: u64 = 0
+    part_edits: Vec<PartEdit> = []
 }
 
 fn App.wide(s: App) -> bool { s.width >= 1040.0 }
@@ -103,9 +105,13 @@ fn close_panel(mut s: App) {
 
 fn dirty(d: Draft) -> bool { d.text != d.saved }
 
+fn clear_parts(mut s: App) {
+    for edit in s.part_edits { s.cleanup.push(edit.draft.path.clone()) }
+    s.part_edits.clear()
+}
+
 fn clear_edit(mut s: App) {
-    if s.part.path != "" { s.cleanup.push(s.part.path.clone()) }
-    s.part = Draft {}
+    clear_parts(mut s)
     s.resolver = transfuse.client.Resolver {}
 }
 
@@ -175,27 +181,52 @@ fn preview(mut s: App) {
     send(mut s,"agents.preview","{\"generation\":${s.generation},\"target\":${q(id)},\"base\":${q(s.base.text)},\"local\":${q(s.local.text)}}")
 }
 
+fn set_text(mut d: Draft, text: str) {
+    if d.text == text { return }
+    if d.path != "" && d.write_from is .None { d.write_from = .Some(d.text.clone()) }
+    d.text = text.clone()
+}
+
 fn load_draft(mut d: Draft, text: str, stamp: str) {
-    if !dirty(d) && d.path == "" || d.submitting == .Some(text.clone()) {
+    if !dirty(d) || d.text == text || d.submitting == .Some(text.clone()) {
         d.newer = ""
         d.latest = ""
-        if !dirty(d) || d.submitting == .Some(d.text.clone()) { d.text = text.clone() }
+        if !dirty(d) { set_text(mut d,text) }
         d.saved = text.clone()
         d.stamp = stamp.clone()
         d.submitting = .None
-    } else if stamp != d.stamp {
+        d.merged_rev = ""
+    } else if stamp != d.stamp && stamp != d.merged_rev {
         d.newer = stamp.clone()
         d.latest = text.clone()
+    } else {
+        d.newer = ""
+        d.latest = ""
     }
 }
 
 fn reply(mut s: App, e: transfuse.client.Event) {
     let j = e.data
     if e.error != "" {
-        if e.method == "view.subscribe" { s.mismatch = true }
+        if e.method == "view.subscribe" {
+            s.mismatch = e.code == -32007
+            s.retry_subscription = !s.mismatch
+            report(mut s,e.error)
+            return
+        }
         if e.method == "login.start" { s.step = "hub" }
         if e.method == "daemon.stop" { s.restarting = false; report(mut s,"Restart transfuse daemon run from the terminal."); return }
-        if e.method == "agents.saveBase" { s.base.submitting = .None }
+        if e.method == "agents.saveBase" {
+            let unchanged = s.base.submitting == .Some(s.base.text.clone())
+            s.base.submitting = .None
+            // A stale request can retry once against the revision already merged.
+            if e.code == -32004 && s.base.merged_rev != "" && s.base.newer == "" && unchanged {
+                s.base.stamp = s.base.merged_rev.clone()
+                s.base.merged_rev = ""
+                save(mut s,"base")
+                return
+            }
+        }
         if e.method == "agents.saveLocal" { s.local.submitting = .None }
         if e.method == "conflicts.resolve" && e.code == -32004 { send(mut s,"conflicts.get",by_id(e.entity)) }
         if e.method.starts_with("skills.") && e.code == -32004 { send(mut s,"view.subscribe","{\"version\":1}") }
@@ -230,6 +261,7 @@ fn reply(mut s: App, e: transfuse.client.Event) {
         },
         "view.subscribe" | "view.changed" => {
             s.mismatch = false
+            s.retry_subscription = false
             if s.conn.view.session.state == "ready" {
                 if s.panel == "review" && s.conn.view.discoveries.len() == 0 { close_panel(mut s) }
                 if !s.conn.view.sync.running || s.tab is .Settings && s.pid == 0 { refresh(mut s) }
@@ -261,15 +293,13 @@ fn reply(mut s: App, e: transfuse.client.Event) {
             let rev = num(j,"base_rev")
             load_draft(mut s.base,val(j,"base"),"$rev")
             load_draft(mut s.local,val(j,"local"),val(j,"local_hash"))
+            refresh_compare(mut s)
             if s.tab is .Agents { load_target(mut s) }
         },
         "agents.preview" => if num(j,"generation") == s.generation { s.preview = j.clone() },
         "agents.diff" => if s.target < s.conn.view.targets.len() && s.conn.view.targets[s.target].id == e.entity { s.drift = j.clone() },
         "conflicts.get" | "conflicts.file" => if s.resolver.id == e.entity {
-            if e.method == "conflicts.get" && s.part.path != "" {
-                s.cleanup.push(s.part.path.clone())
-                s.part = Draft {}
-            }
+            if e.method == "conflicts.get" { clear_parts(mut s) }
             try { transfuse.client.receive_parts(mut s.resolver,mut s.conn,e)? } catch {
                 transfuse.Problem { message, .. } => report(mut s,message),
             }

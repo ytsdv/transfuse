@@ -18,7 +18,7 @@ fn shell(s: App, mut sh: ui.app.Shell<WinId,Msg>) {
     if fd < 0 || std.os.target() is .Windows || s.conn.wire.tx.len() > 0 {
         sh.every("ipc",std.time.millis(if fd < 0 { 150 } else { 40 }),.Poll)
     }
-    if s.base.path != "" || s.local.path != "" || s.part.path != "" {
+    if s.base.path != "" || s.local.path != "" || s.part_edits.len() > 0 {
         sh.every("editor",std.time.millis(200),.Tick)
     }
     if s.due != 0 { sh.every("preview",std.time.millis(25),.Tick) }
@@ -77,18 +77,36 @@ fails { std.os.Errno, std.sys.IoError, transfuse.Problem } {
         launch(file_args("$dir/AGENTS.override.md",false,""))?
     }
     if pane == "part" {
-        let r = s.resolver
-        let p = r.files[r.file].parts[r.part]
-        if s.part.path != "" { s.cleanup.push(s.part.path.clone()) }
-        s.edit_file = r.file
-        s.edit_part = r.part
-        s.part = Draft { text: p.resolved.clone() ?? p.ours.clone() }
-        edit_draft(mut s.part,s.root,command)?
+        let index = part_edit(mut s)
+        edit_draft(mut s.part_edits[index].draft,s.root,command)?
     }
 }
 
+fn part_edit(mut s: App) -> u64 {
+    let r = s.resolver
+    for i in 0..s.part_edits.len() {
+        let edit = s.part_edits[i]
+        if edit.file == r.file && edit.part == r.part { return i }
+    }
+    let p = r.files[r.file].parts[r.part]
+    let draft = Draft { text: p.resolved.clone() ?? p.ours.clone() }
+    s.part_edits.push(PartEdit { file: r.file, part: r.part, draft })
+    s.part_edits.len()-1
+}
+
+fn write_draft(mut d: Draft) -> bool needs { std.sys.Fs } {
+    let .Some(previous) = d.write_from.clone() else { return true }
+    d.write_from = .None
+    let current: Option<str> = try std.sys.Fs.read_text(d.path)
+    if current == .Some(d.text.clone()) { return true }
+    if current == .Some(previous) && (try std.sys.Fs.write_atomic(d.path,d.text)) is .Ok(_) { return true }
+    // Leave unexpected editor changes on disk.
+    d.path = ""
+    false
+}
+
 fn reload(mut d: Draft) -> bool needs { std.sys.Fs } {
-    if d.path == "" { return false }
+    if d.path == "" || d.write_from is .Some(_) { return false }
     let content: Option<str> = try std.sys.Fs.read_text(d.path)
     let .Some(text) = content else { return false }
     if text == d.text { return false }
@@ -97,14 +115,17 @@ fn reload(mut d: Draft) -> bool needs { std.sys.Fs } {
 }
 
 fn read_edits(mut s: App) needs { std.sys.Fs } {
-    if reload(mut s.base) { s.active = "base"; schedule_preview(mut s) }
-    if reload(mut s.local) { s.active = "local"; schedule_preview(mut s) }
-    if reload(mut s.part) && s.edit_file < s.resolver.files.len() {
-        let f = s.resolver.files[s.edit_file]
-        if s.edit_part < f.parts.len() {
-            s.resolver.files[s.edit_file].parts[s.edit_part].resolved = .Some(s.part.text.clone())
-            s.resolver.files[s.edit_file].picks[s.edit_part] = "edit"
-        }
+    let base = reload(mut s.base)
+    let local = reload(mut s.local)
+    if base || local {
+        if s.panel == "compare" { refresh_compare(mut s) }
+        else { s.active = if local { "local" } else { "base" } }
+        schedule_preview(mut s)
+    }
+    for edit in mut s.part_edits {
+        if !reload(mut edit.draft) { continue }
+        s.resolver.files[edit.file].parts[edit.part].resolved = .Some(edit.draft.text.clone())
+        s.resolver.files[edit.file].picks[edit.part] = "edit"
     }
 }
 
@@ -115,27 +136,38 @@ fn remove_drafts(mut paths: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
     paths.clear()
 }
 
-fn poll(mut s: App) -> bool needs { transfuse.Transport } {
+fn disconnect(mut s: App) needs { transfuse.Transport } {
+    s.conn.close()
+    s.pid = 0
+    s.started = s.clock
+    s.conn.view.session.state = "starting"
+    close_panel(mut s)
+    s.attempt = ""
+    s.pair = ""
+    s.step = ""
+    if s.restarting { s.start = true; s.restarting = false }
+    s.base.submitting = .None
+    s.local.submitting = .None
+    s.retry_subscription = false
+}
+
+fn poll(mut s: App) -> bool needs { transfuse.Transport, std.sys.Fs } {
     let changed = s.conn.wire.fd < 0
     if changed {
         if (try s.conn.connect(s.root)) is .Err(_) { return false }
         s.mismatch = false
     }
     try {
-        for event in s.conn.poll()? { changed = true; reply(mut s,event) }
+        for event in s.conn.poll()? {
+            changed = true
+            if event.method == "agents.read" { read_edits(mut s) }
+            reply(mut s,event)
+        }
         transfuse.drain_output(mut s.conn.wire)?
     } catch {
         transfuse.Problem { .. } => {
             changed = true
-            s.conn.close()
-            s.pid = 0
-            s.started = s.clock
-            s.conn.view.session.state = "starting"
-            close_panel(mut s)
-            s.attempt = ""
-            s.pair = ""
-            s.step = ""
-            if s.restarting { s.start = true; s.restarting = false }
+            disconnect(mut s)
         },
     }
     changed
@@ -198,11 +230,14 @@ fails { std.os.Errno, std.sys.IoError } {
         remove_drafts(mut s.cleanup)
         if s.check_editor { read_edits(mut s); s.check_editor = false }
         if s.due > 0 && s.clock >= s.due { preview(mut s) }
-        if poll(mut s) || redraw { runner.invalidate(.Main) }
+        if poll(mut s) { redraw = true }
+        if !write_draft(mut s.base) { report(mut s,"Cannot update the Base file. Check your editor and reopen the draft."); redraw = true }
+        if !write_draft(mut s.local) { report(mut s,"Cannot update the Local file. Check your editor and reopen the draft."); redraw = true }
+        if redraw { runner.invalidate(.Main) }
     }
     s.cleanup.push(s.base.path.clone())
     s.cleanup.push(s.local.path.clone())
-    s.cleanup.push(s.part.path.clone())
+    clear_parts(mut s)
     remove_drafts(mut s.cleanup)
     0
 }

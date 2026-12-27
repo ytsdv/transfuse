@@ -49,7 +49,7 @@ test "layout across wide and regular windows" {
         let errors = 0u64
         for width in [880.0f32,1040.0,1120.0] {
             for mode in [ui.tokens.Theme.Dark,.Light] {
-                for screen in 0..19u64 {
+                for screen in 0..22u64 {
                     let s = sample()
                     s.width = width
                     s.skin = Skin.of(mode)
@@ -104,6 +104,18 @@ test "layout across wide and regular windows" {
                                 extra.enabled = false
                                 s.conn.view.skills.push(extra)
                             }
+                        },
+                        19 => {
+                            s.tab = .Agents
+                            s.local.text = "draft"
+                            load_draft(mut s.local,"import","2")
+                            let cmds = ui.Cmds.new<Msg>()
+                            update(mut s,.Compare("local"),mut cmds)
+                        },
+                        20 => show(mut s,"leave"),
+                        21 => {
+                            s.conn.view.session.state = "starting"
+                            reply(mut s,.{ method: "view.subscribe", error: "Cannot read the snapshot", code: -32603 })
                         },
                         _ => {},
                     }
@@ -260,7 +272,15 @@ test "editor reload preserves a local draft through concurrent changes" {
         assert s.conn.pending.len() == 0
         update(mut s,.Compare("local"),mut cmds)
         assert s.difference.contains("concurrent") && s.difference.contains("edited")
-        update(mut s,.Rebase,mut cmds)
+        update(mut s,.Merge,mut cmds)
+        assert s.local.text.contains("<<<<<<< your draft") && s.local.text.contains(">>>>>>> newer version")
+        assert s.local.text.contains("edited") && s.local.text.contains("concurrent")
+        update(mut s,.Save("local"),mut cmds)
+        assert !pending(s,"agents.saveLocal")
+        assert write_draft(mut s.local)
+        assert std.sys.Fs.read_text(s.local.path)? == s.local.text
+        std.sys.Fs.write_durable(s.local.path,"edited",.Stable)?
+        read_edits(mut s)
         update(mut s,.Save("local"),mut cmds)
         let j = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
         assert val(j,"method") == "agents.saveLocal"
@@ -389,11 +409,190 @@ test "appearance and editor preferences survive a restart" {
         assert args.len() == 3 && args[0] == "code" && args[1] == "--wait" && args[2] == "my draft.md"
         next.editor_field.set("")
         save_editor(mut next)
-        next.default_editor = "vim"
-        assert active_editor(next) == "vim"
+        assert active_editor(next) == (std.sys.Env.var("VISUAL") ?? "").trim()
+        next.default_editor = ""
+        let fallback = file_args("draft.md",true,active_editor(next))
+        match std.os.target() {
+            .MacOs => assert fallback == ["open","-t","draft.md"],
+            .Windows => assert fallback == ["notepad.exe","draft.md"],
+            _ => assert fallback == ["xdg-open","draft.md"],
+        }
         std.sys.Fs.write_durable("${s.root}/credentials","keychain:reference",.Stable)?
         assert credential_mode(s.root)? == "OS Keychain"
         std.sys.Fs.write_durable("${s.root}/credentials",r#"{"name":"desk"}"#,.Stable)?
         assert credential_mode(s.root)? == "File"
     }
+}
+
+test "a saved draft with an open editor accepts the next revision" {
+    let s = sample()
+    s.base.path = "draft.md"
+    s.base.text = "mine"
+    save(mut s,"base")
+    load_draft(mut s.base,"mine","2")
+    assert !dirty(s.base)
+    load_draft(mut s.base,"theirs","3")
+    assert s.base.text == "theirs" && s.base.stamp == "3" && s.base.newer == ""
+}
+
+test "only a version error blocks subscription" {
+    let s = sample()
+    reply(mut s,.{ method: "view.subscribe", error: "Cannot read the snapshot", code: -32602 })
+    assert !s.mismatch && s.error && s.message == "Cannot read the snapshot"
+    let cmds = ui.Cmds.new<Msg>()
+    assert s.retry_subscription
+    update(mut s,.Subscribe,mut cmds)
+    assert pending(s,"view.subscribe")
+    reply(mut s,.{ method: "view.subscribe", error: "Unsupported view version", code: -32007 })
+    assert s.mismatch
+}
+
+test "Back to Sync asks before discarding conflict decisions" {
+    let s = sample()
+    let cmds = ui.Cmds.new<Msg>()
+    s.resolver = transfuse.client.Resolver { id: "j", files: [transfuse.client.File { parts: [transfuse.Part { ours: "edited" }], picks: [""], loaded: true }] }
+    update(mut s,.Choose("ours"),mut cmds)
+    update(mut s,.Escape,mut cmds)
+    assert s.resolver.id == "j" && s.panel == "leave"
+    update(mut s,.Close,mut cmds)
+    assert s.resolver.files[0].picks == ["ours"]
+    update(mut s,.Escape,mut cmds)
+    update(mut s,.Confirm,mut cmds)
+    assert s.resolver.id == "" && s.panel == "" && s.conn.pending.len() == 0
+    s.resolver = transfuse.client.Resolver { id: "j", files: [transfuse.client.File { picks: ["clean",""] }] }
+    update(mut s,.Escape,mut cmds)
+    assert s.resolver.id == "" && s.panel == ""
+}
+
+test "Skills lets the focused Add skill button handle Space and Enter" {
+    for key in [ui.KeyIn.Space,.Enter] {
+        let s = sample()
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+        let list = ui.Id.root().child("root").child("shell").child("body").child("skills")
+        let add = list.child("header").child("add")
+        w.input_with(mut s,.Focus(add),scene_draw,scene_update)
+        assert w.focused() == add
+        w.input_with(mut s,.Key { key },scene_draw,scene_update)
+        assert s.panel == "add" && s.conn.enabled(s.conn.view.skills[0])
+    }
+}
+
+test "Use newer version updates the editor file and the next clean remote edit" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = sample()
+        let cmds = ui.Cmds.new<Msg>()
+        s.local.path = "${tmp.path()}/draft.md"
+        std.sys.Fs.write_durable(s.local.path,"edited",.Stable)?
+        read_edits(mut s)
+        load_draft(mut s.local,"import","new")
+        update(mut s,.Compare("local"),mut cmds)
+        update(mut s,.UseNewer,mut cmds)
+        assert write_draft(mut s.local)
+        assert std.sys.Fs.read_text(s.local.path)? == "import"
+        assert !dirty(s.local) && s.local.stamp == "new" && s.local.newer == ""
+        load_draft(mut s.local,"second","next")
+        assert write_draft(mut s.local)
+        read_edits(mut s)
+        assert std.sys.Fs.read_text(s.local.path)? == "second" && s.local.text == "second"
+        assert !dirty(s.local) && s.local.stamp == "next"
+    }
+}
+
+test "Merge keeps independent edits and sends the original Base revision" {
+    let s = sample()
+    let cmds = ui.Cmds.new<Msg>()
+    s.base.saved = "first\nmiddle\nlast\n"
+    s.base.text = "mine\nmiddle\nlast\n"
+    load_draft(mut s.base,"first\nmiddle\ntheirs\n","2")
+    update(mut s,.Compare("base"),mut cmds)
+    update(mut s,.Merge,mut cmds)
+    assert s.base.text == "mine\nmiddle\ntheirs\n" && dirty(s.base) && s.base.newer == ""
+    load_draft(mut s.base,"first\nmiddle\ntheirs\n","2")
+    assert s.base.newer == ""
+    update(mut s,.Save("base"),mut cmds)
+    let request = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+    let args = request.get("params") ?? .Null
+    assert num(args,"base_rev") == 1 && val(args,"text") == s.base.text
+    let stale = s.conn.receive(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32004,"message":"Stale"}} "#)?
+    reply(mut s,stale)
+    let retry = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?
+    assert val(retry,"method") == "agents.saveBase"
+    assert num(retry.get("params") ?? .Null,"base_rev") == 2
+    reply(mut s,.{ method: "agents.saveBase", code: -32004, error: "Stale" })
+    assert pending(s,"agents.read") && s.base.submitting is .None
+}
+
+test "disconnect lets both unsaved drafts retry" {
+    provide { transfuse.Transport } {
+        let s = sample()
+        s.base.text = "base edit"
+        s.local.text = "local edit"
+        save(mut s,"base")
+        save(mut s,"local")
+        assert s.base.submitting is .Some(_) && s.local.submitting is .Some(_)
+        disconnect(mut s)
+        assert s.base.submitting is .None && s.local.submitting is .None
+        assert s.base.text == "base edit" && s.local.text == "local edit"
+        assert dirty(s.base) && dirty(s.local)
+        save(mut s,"base")
+        save(mut s,"local")
+        assert pending(s,"agents.saveBase") && pending(s,"agents.saveLocal")
+    }
+}
+
+test "resolver tints inserted and replaced lines without tinting shifted lines" {
+    let changes = changed_lines("a\nb\nc\nd\n","new\na\nb\nchanged\nd\n",6)
+    assert changes == [.Some(""),.None,.None,.Some("c"),.None,.None]
+    assert changed_lines("a\nb\nc","b\nc",2) == [.None,.None]
+}
+
+test "editor changes in two conflict parts stay separate until the resolver closes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = sample()
+        s.resolver = transfuse.client.Resolver { id: "j", files: [transfuse.client.File {
+            parts: [transfuse.Part { ours: "a" },transfuse.Part { ours: "b" }], picks: ["",""], loaded: true }] }
+        for i in 0..2u64 {
+            s.resolver.part = i
+            let index = part_edit(mut s)
+            s.part_edits[index].draft.path = "${tmp.path()}/$i.md"
+            std.sys.Fs.write_durable(s.part_edits[index].draft.path,"edit $i",.Stable)?
+        }
+        s.resolver.part = 0
+        assert part_edit(mut s) == 0 && s.cleanup.len() == 0
+        read_edits(mut s)
+        assert s.resolver.files[0].parts[0].resolved == .Some("edit 0")
+        assert s.resolver.files[0].parts[1].resolved == .Some("edit 1")
+        clear_edit(mut s)
+        assert s.cleanup.len() == 2 && s.part_edits.len() == 0
+    }
+}
+
+test "skill shortcuts follow row focus" {
+    let s = sample()
+    s.width = 880.0
+    let other = s.conn.view.skills[0].clone()
+    other.id = "second"
+    other.slug = "second"
+    s.conn.view.skills.push(other)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,880.0,560.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let rows = ui.Id.root().child("root").child("shell").child("body").child("skills").child("rows")
+    w.input_with(mut s,.Focus(rows.child("second")),scene_draw,scene_update)
+    w.input_with(mut s,.Key { key: .Space },scene_draw,scene_update)
+    assert !s.conn.enabled(s.conn.view.skills[1]) && s.conn.enabled(s.conn.view.skills[0])
+    w.input_with(mut s,.Key { key: .Char('k') },scene_draw,scene_update)
+    assert s.selected == "review" && w.focused() == rows.child("review")
+    w.input_with(mut s,.Key { key: .Char('j') },scene_draw,scene_update)
+    assert s.selected == "second" && w.focused() == rows.child("second")
+    w.input_with(mut s,.Key { key: .Enter },scene_draw,scene_update)
+    assert s.panel == "inspector" && s.selected == "second"
 }

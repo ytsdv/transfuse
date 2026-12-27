@@ -70,8 +70,11 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
     if s.panel == "diff" || s.panel == "compare" {
         ui.kit.drawer(mut v,"diff",true,"Compare changes",k.mode,.{ size: 640.0 },.Close) { mut v =>
             if s.panel == "compare" {
-                body(mut v,"A newer version exists. Review the differences before you save your draft over it.",k.warn)
-                btn(mut v,"rebase","Keep my draft against the newer version",k,.Rebase)
+                body(mut v,"Merge both versions or replace your draft with the newer version.",k.warn)
+                v.row("choices",row()) { mut v =>
+                    btn(mut v,"merge","Merge changes",k,.Merge)
+                    btn(mut v,"newer","Use newer version",k,.UseNewer)
+                }
             }
             well(mut v,"diff",s.difference,k)
         }
@@ -81,7 +84,7 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
     let title = match s.panel {
         "invite" => "Invite a machine", "add" => "Add a skill", "publish" => "Publish folder",
         "review" => "Found on this machine", "drop" => "Drop ${s.author}'s edit?",
-        "quit" => "Close without saving?", "discard" => "Discard ${s.confirmed_ids.len()} changes?",
+        "leave" => "Discard conflict decisions?", "quit" => "Close without saving?", "discard" => "Discard ${s.confirmed_ids.len()} changes?",
         _ => "Remove $name?",
     }
     ui.kit.dialog(mut v,"dialog",true,title,k.mode,.Close) { mut v =>
@@ -93,6 +96,7 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
                 let warning = match s.panel {
                     "revoke" => "It stops syncing at once. Files already on it stay.",
                     "discard" => "These changes will not reach the hub.",
+                    "leave" => "The conflict will stay open. You will lose your choices and edits.",
                     "quit" => "You will lose your unsaved changes.",
                     _ => "The hub version will stay in use.",
                 }
@@ -104,7 +108,7 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
             space(mut v)
             btn(mut v,"cancel",if s.panel == "invite" || s.panel == "review" { "Close" } else { "Cancel" },k,.Close)
             let label = match s.panel {
-                "discard" => "Discard all", "drop" => "Drop edit", "quit" => "Close without saving",
+                "leave" => "Discard decisions", "discard" => "Discard all", "drop" => "Drop edit", "quit" => "Close without saving",
                 "revoke" => "Remove ${fit(name,20)}", _ => "",
             }
             if label != "" { ui.kit.button(mut v,"confirm",label,.{ kind: .Danger, size: .Sm },k.mode,.Confirm) }

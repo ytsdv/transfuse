@@ -27,10 +27,13 @@ fn skill_row(s: App, mut v: ui.View<Msg>, k: Skin, r: transfuse.SkillRow) {
         if state is .Update { v.on_click(.Update(r.id.clone())) }
     }
     v.on_click(.Inspect(r.id.clone()))
-    v.on_key(.Char('j'),.{},.Move(true))
-    v.on_key(.Char('k'),.{},.Move(false))
+    v.on_key(.Char('j'),.{},.MoveRow { id: r.id.clone(), down: true })
+    v.on_key(.Char('k'),.{},.MoveRow { id: r.id.clone(), down: false })
     v.on_key(.Char('/'),.{},.Filter)
-    v.on_key(.Space,.{},.Enter(true))
+    v.on_key(.Down,.{},.MoveRow { id: r.id.clone(), down: true })
+    v.on_key(.Up,.{},.MoveRow { id: r.id.clone(), down: false })
+    v.on_key(.Enter,.{},.Inspect(r.id.clone()))
+    v.on_key(.Space,.{},.Toggle(r.id.clone()))
 }
 
 const SKILLS_PAD: f32 = 14.0
@@ -100,10 +103,6 @@ fn skills(s: App, mut v: ui.View<Msg>, k: Skin) {
         v.scroll("rows",ui.Box.fill()) { mut v =>
             for i in rows { skill_row(s,mut v,k,s.conn.view.skills[i]) }
         }
-        v.key(.Down,.{},.Move(true))
-        v.key(.Up,.{},.Move(false))
-        v.key(.Enter,.{},.Enter(false))
-        v.key(.Space,.{},.Enter(true))
     }
     if show_detail {
         let st = v.style(ui.Style { bg: .Some(k.base.surface), pad: ui.Insets.all(16.0) })

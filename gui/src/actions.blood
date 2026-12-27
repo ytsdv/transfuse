@@ -132,7 +132,15 @@ fn publish(mut s: App) {
     close_panel(mut s)
 }
 
+fn has_markers(text: str) -> bool {
+    text.contains("<<<<<<< your draft") || text.contains(">>>>>>> newer version")
+}
+
 fn save(mut s: App, pane: str) {
+    if pane == "base" && has_markers(s.base.text) || pane == "local" && has_markers(s.local.text) {
+        report(mut s,"Resolve the conflict markers in the editor before saving.")
+        return
+    }
     if (pane == "base" && s.base.newer != "") || (pane == "local" && s.local.newer != "") {
         report(mut s,"Compare the newer version before saving.")
         return
@@ -148,11 +156,19 @@ fn save(mut s: App, pane: str) {
     }
 }
 
+fn has_decisions(r: transfuse.client.Resolver) -> bool {
+    for file in r.files {
+        for pick in file.picks { if pick != "" && pick != "clean" { return true } }
+    }
+    false
+}
+
 fn confirm(mut s: App, mut cmds: ui.Cmds<Msg>) {
     match s.panel {
         "discard" => send(mut s,"outbox.clear","{\"confirmed_ids\":${std.json.encode(s.confirmed_ids)}}",true),
         "revoke" => if s.confirm != s.conn.view.session.machine_id { send(mut s,"machines.revoke",by_id(s.confirm),true) },
         "drop" => send(mut s,"conflicts.abandon",by_id(s.resolver.id),true),
+        "leave" => clear_edit(mut s),
         "quit" => cmds.quit(),
         _ => {},
     }
@@ -182,6 +198,11 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Motion => s.reduced = !s.reduced,
         .SaveEditor => s.save_editor = true,
         .Start => s.start = true,
+        .Subscribe => {
+            s.retry_subscription = false
+            s.message = ""
+            send(mut s,"view.subscribe","{\"version\":1}")
+        },
         .Restart => { s.restarting = true; send(mut s,"daemon.stop") },
         .Close => close_panel(mut s),
         .Quit => show(mut s,"quit"),
@@ -193,6 +214,7 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Escape => {
             if s.panel != "" || s.menu != "" || s.picker { close_panel(mut s) }
+            else if has_decisions(s.resolver) { show(mut s,"leave") }
             else if s.resolver.id != "" { clear_edit(mut s) }
             else { s.filter = ui.TextField {}; s.chip = 0; load_skill(mut s) }
         },
@@ -206,6 +228,12 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Input { field, change } => input(mut s,field,change),
         .Login { step } => login(mut s,step),
         .Move { down } => move_selection(mut s,down),
+        .MoveRow { id, down } => {
+            s.selected = move id
+            move_selection(mut s,down)
+            let list = ui.Id.root().child("root").child("shell").child("body").child("skills")
+            cmds.focus(list.child("rows").child(s.selected))
+        },
         .Enter { toggle } => {
             if s.panel == "palette" {
                 if (try ranked(s).get(s.cursor)) is .Ok(item) {
@@ -238,14 +266,11 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Compare { pane } => {
             s.active = pane.clone()
-            let d = if pane == "base" { s.base.clone() } else { s.local.clone() }
-            s.difference = diff.format_unified(d.latest,d.text,"newer version","your draft",3).to_str() ?? ""
             show(mut s,"compare")
+            refresh_compare(mut s)
         },
-        .Rebase => {
-            if s.active == "base" { rebase(mut s.base) } else { rebase(mut s.local) }
-            close_panel(mut s)
-        },
+        .UseNewer => compare_choice(mut s,false),
+        .Merge => compare_choice(mut s,true),
         .Target { index } => {
             if s.target != index { s.drift = .Null }
             s.target = index
@@ -297,12 +322,33 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-fn rebase(mut d: Draft) {
+fn refresh_compare(mut s: App) {
+    if s.panel != "compare" { return }
+    let d = if s.active == "base" { s.base.clone() } else { s.local.clone() }
+    if d.newer == "" { close_panel(mut s); return }
+    s.difference = diff.format_unified(d.latest,d.text,"newer version","your draft",3).to_str() ?? ""
+}
+
+fn compare_choice(mut s: App, merge: bool) {
+    let base = s.active == "base"
+    let d = if base { s.base.clone() } else { s.local.clone() }
+    close_panel(mut s)
     if d.newer == "" { return }
-    d.stamp = d.newer.clone()
+    if merge {
+        let result = diff.merge_lines_3way(d.saved,d.text,d.latest,
+            .{ style: .Diff3, ours_label: "your draft", base_label: "original", theirs_label: "newer version" })
+        let .Ok(text) = (try std.bytes.to_str(result.bytes)) else { report(mut s,"Cannot merge these changes."); return }
+        set_text(mut d,text)
+        if result.conflicts > 0 { report(mut s,"Resolve the conflict markers in the editor before saving.") }
+    } else { set_text(mut d,d.latest.clone()) }
     d.saved = d.latest.clone()
+    if base && dirty(d) { d.merged_rev = d.newer.clone() }
+    else { d.stamp = d.newer.clone(); d.merged_rev = "" }
     d.newer = ""
     d.latest = ""
+    d.submitting = .None
+    if base { s.base = move d } else { s.local = move d }
+    schedule_preview(mut s)
 }
 
 fn oldest(s: App) -> Option<transfuse.Approval> {

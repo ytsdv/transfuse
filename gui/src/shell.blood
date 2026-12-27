@@ -164,11 +164,13 @@ fn draw(_id: WinId, s: App, mut v: ui.View<Msg>) {
             }
         }
         overlay(s,mut v,k)
-        if s.message != "" && s.panel == "" {
+        if (s.message != "" || s.retry_subscription) && s.panel == "" {
             let toast = v.style(ui.Style { overlay: true, bg: .Some(k.base.surface), radius: 6.0, pad: ui.Insets.all(10.0) })
             v.col("toast",ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(12.0) }) { mut v =>
-                v.row("notice",ui.Box { style: toast, w: .Hug }) { mut v =>
-                    ink(mut v,"message",fit(s.message,85),.Body,if s.error { k.danger } else { k.ok })
+                v.row("notice",ui.Box { style: toast, w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    let message = if s.message == "" { "Cannot load the sync view." } else { s.message.clone() }
+                    ink(mut v,"message",fit(message,78),.Body,if s.error { k.danger } else { k.ok })
+                    if s.retry_subscription { btn(mut v,"retry","Retry",k,.Subscribe) }
                 }
             }
         }
