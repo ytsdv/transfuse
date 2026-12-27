@@ -45,6 +45,15 @@ CREATE TABLE IF NOT EXISTS installed (path TEXT PRIMARY KEY, hash TEXT, target T
             up: "ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0; ALTER TABLE outbox ADD COLUMN next_retry INTEGER" }])?
 }
 
+/// `sql.Error.Internal` covers a full disk, an exhausted quota and a damaged file.
+fn database_message(place: str, e: sql.Error) -> str {
+    match e {
+        .Internal => "$place error $e. Check free space, disk quota and database integrity.",
+        .Connection => "$place error $e. Check file access and system logs.",
+        _ => "$place error $e",
+    }
+}
+
 fn valid_hash(s: str) -> bool {
     if s.len() != 64 { return false }
     for i in 0..s.len() {
@@ -81,4 +90,12 @@ test "hub and client schemas can reopen" {
         assert sql"SELECT count(*) FROM machines".scalar<i64>()? == 0
         assert valid_hash(sha("abc"))
     }
+}
+
+test "database errors name the place and the likely cause" {
+    let full = database_message("Hub database", .Internal)
+    assert full.starts_with("Hub database error")
+    assert full.contains("disk quota")
+    assert database_message("Database", .Connection).contains("file access")
+    assert !database_message("Database", .Busy).contains("Check")
 }

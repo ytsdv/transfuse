@@ -224,7 +224,7 @@ fn handle(root: str, r: Call) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock
         sql.Error.NotFound => reply(404, "\"Not found\""),
         sql.Error.UniqueViolation => reply(409, "\"Already exists\""),
         std.sys.IoError { .. } | std.os.Errno { .. } => reply(500, "\"Storage error\""),
-        err => reply(500, std.json.encode("Database error $err")),
+        err => reply(500, std.json.encode(database_message("Hub database", err))),
     }
 }
 

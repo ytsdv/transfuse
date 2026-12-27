@@ -263,7 +263,7 @@ fails { Problem } {
             sql.Error.NotFound => rpc_error(400,"Unknown record"),
             std.sys.IoError { path, .. } => rpc_error(500,"I/O error at $path"),
             std.os.Errno { .. } => rpc_error(500,"Operating system error"),
-            err => rpc_error(500,"Database error $err"),
+            err => rpc_error(500,database_message("Database",err)),
         }
     }
     let server = jsonrpc.Server.new(move response)

@@ -166,7 +166,8 @@ pub fn main() -> u8 {
             Problem { status, message } => { std.sys.Stdio.eprintln("transfuse ($status) $message"); 1 },
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("I/O error at $path"); 1 },
             sql.Error.NotFound => { std.sys.Stdio.eprintln("Record not found"); 1 },
-            _ => { std.sys.Stdio.eprintln("Cannot complete operation. Check database and system access."); 1 },
+            std.os.Errno { .. } | http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => { std.sys.Stdio.eprintln("Cannot complete operation. Check system access."); 1 },
+            err => { std.sys.Stdio.eprintln(database_message("Database", err)); 1 },
         }
     }
 }
