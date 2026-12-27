@@ -343,8 +343,9 @@ fn should_defer_while_syncing(d: Daemon, method: str, j: std.json.Value) -> bool
     if method == "cli.run" {
         let args = cli_args_of(j)
         let cmd = arg(args, 0)
+        if args == ["sync"] { return false }
         return match cmd {
-            "enable" | "disable" | "publish" | "import" | "update" | "add" | "adopt" | "dismiss" | "resolve" | "machines" => true,
+            "sync" | "check" | "enable" | "disable" | "publish" | "import" | "update" | "add" | "adopt" | "dismiss" | "resolve" | "machines" => true,
             _ => false,
         }
     }

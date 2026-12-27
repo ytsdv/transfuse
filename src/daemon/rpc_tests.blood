@@ -458,3 +458,69 @@ test "in-flight outbox rows block coalescing and clear, preserve local toggles, 
         assert err_reply.get_view("error") is .Some(_)
     }
 }
+
+test "repeated offline toggles after failed in-flight sync coalesce newest row without UniqueViolation and check defers" {
+    provide { NativeVault, SystemVault, Junction, std.os.Libc, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        local_schema()?
+        let d = daemon_fixture(tmp.path())
+        d.client.session.auth = Credentials { machine_id: "one", token: "secret" }
+        let _ = sql"INSERT INTO catalog VALUES('demo','demo','custom',0,'[]','Demo')".exec()?
+        let _ = sql"INSERT INTO toggles VALUES('demo',1)".exec()?
+        let sync_jobs = std.sync.Channel.new<SyncJob>(4)
+        defer sync_jobs.release()
+        let sync_results = std.sync.Channel.new<SyncResult>(4)
+        defer sync_results.release()
+
+        // 1. Toggle off and start sync (in_flight=1).
+        let p1 = peer(20)
+        process_rpc(mut d, mut p1, r#"{"jsonrpc":"2.0","id":1,"method":"skills.setEnabled","params":{"id":"demo","enabled":false,"op_id":"t1"}}"#)?
+        let no_peers: Vec<Peer> = []
+        assert ensure_sync_waiters(mut d, mut no_peers, sync_jobs)? && d.sync_busy
+        let _ = sync_jobs.try_recv()
+
+        // Verify cli.run ["check"] and ["sync", "--extra"] defer while sync is in flight.
+        let check_peer = peer(21)
+        process_rpc(mut d, mut check_peer, r#"{"jsonrpc":"2.0","id":2,"method":"cli.run","params":{"args":["check"]}}"#)?
+        assert next_frame(mut check_peer.tx)? is .None && d.deferred_rpcs.len() == 1
+        d.deferred_rpcs.clear()
+
+        // 2. Toggle on while first sync is in flight -> creates second outbox row.
+        let p2 = peer(22)
+        process_rpc(mut d, mut p2, r#"{"jsonrpc":"2.0","id":3,"method":"skills.setEnabled","params":{"id":"demo","enabled":true,"op_id":"t2"}}"#)?
+        assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 2
+
+        // 3. Hub returns 503 for first sync (and second sync), resetting both rows to in_flight=0.
+        assert sync_results.try_send(SyncResult {
+            outcomes: [SyncOutcome { idem: "t1", action: "attempted", next_retry: now() + 10 }],
+            failure: .Some(SyncFailure { status: 503, message: "Cannot reach hub" })
+        }) is .Ok(_)
+        let w1: Vec<Peer> = []
+        w1.push(p1)
+        assert sync_tick(mut d, mut w1, sync_jobs, sync_results, "interval")
+        assert d.sync_busy
+        let _ = sync_jobs.try_recv()
+        assert sync_results.try_send(SyncResult {
+            outcomes: [
+                SyncOutcome { idem: "t1", action: "attempted", next_retry: now() + 10 },
+                SyncOutcome { idem: "t2", action: "attempted", next_retry: now() + 10 }
+            ],
+            failure: .Some(SyncFailure { status: 503, message: "Cannot reach hub" })
+        }) is .Ok(_)
+        let w2: Vec<Peer> = []
+        w2.push(p2)
+        assert sync_tick(mut d, mut w2, sync_jobs, sync_results, "interval")
+        assert !d.sync_busy
+        assert sql"SELECT count(*) FROM outbox WHERE in_flight=0".scalar<i64>()? == 2
+
+        // 4. Toggle off again -> must coalesce into newest row without UniqueViolation.
+        let p3 = peer(23)
+        process_rpc(mut d, mut p3, r#"{"jsonrpc":"2.0","id":4,"method":"skills.setEnabled","params":{"id":"demo","enabled":false,"op_id":"t3"}}"#)?
+        assert next_frame(mut p3.tx)? is .None
+        assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 2
+        assert sql"SELECT idem FROM outbox ORDER BY position DESC LIMIT 1".scalar<str>()? == "t3"
+        assert sql"SELECT body FROM outbox ORDER BY position DESC LIMIT 1".scalar<str>()? == "{\"enabled\":false}"
+        assert sql"SELECT enabled FROM toggles WHERE skill_id='demo'".scalar<i64>()? == 0
+    }
+}

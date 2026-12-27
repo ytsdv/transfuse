@@ -21,7 +21,7 @@ fn queue(method: str, path: str, body: str, replace: bool = false, op: str = "")
 needs { sql.Db, std.sys.Random }
 fails { sql.Error, std.os.Errno } {
     let key = if op == "" { secret()? } else { op.clone() }
-    if replace && sql"UPDATE outbox SET idem=$key,body=$body,attempts=0,next_retry=NULL WHERE method=$method AND path=$path AND error='' AND in_flight=0".exec()? > 0 { return }
+    if replace && sql"UPDATE outbox SET idem=$key,body=$body,attempts=0,next_retry=NULL WHERE position=(SELECT max(position) FROM outbox WHERE method=$method AND path=$path AND error='' AND in_flight=0)".exec()? > 0 { return }
     let _ = sql"INSERT INTO outbox(idem,method,path,body) VALUES($key,$method,$path,$body)".exec()?
 }
 
