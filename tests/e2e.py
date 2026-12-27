@@ -563,7 +563,9 @@ def daemon_tests(root, a, b, full):
             assert daemon.poll() is None
             time.sleep(.05)
         assert sock.stat().st_mode & 0o777 == 0o600
-        assert json.loads(cli(a, "daemon", "status", "--json")) == {"running": True, "pid": daemon.pid}
+        daemon_status = json.loads(cli(a, "daemon", "status", "--json"))
+        assert daemon_status["running"] is True and daemon_status["pid"] == daemon.pid
+        assert daemon_status["version"] == "0.1.0" and daemon_status["protocol_version"] == 1
         assert "already running" in rejected(a, "daemon", "run")
         rpc = Rpc(sock)
         view = rpc.call("view.subscribe", version=1)
@@ -966,6 +968,205 @@ def exercise(root, code):
         assert error.code == 401
 
 
+def app_updates(root):
+    import shutil
+    repo_root = Path(__file__).resolve().parent.parent
+    release_script = repo_root / "scripts" / "release.py"
+
+    home = root / "updater-home"
+    home.mkdir()
+    ver_info = json.loads(cli(home, "version", "--json"))
+    assert ver_info["name"] == "transfuse" and ver_info["version"] == "0.1.0"
+    assert ver_info["protocol_version"] == 1
+    target = ver_info["target"]
+    assert "0.1.0" in cli(home, "--version")
+
+    # Generate an Ed25519 release signing keypair with strict 0600 permissions.
+    key_path = root / "release.key"
+    keygen_out = subprocess.check_output(
+        [sys.executable, str(release_script), "keygen", "--out", str(key_path)],
+        text=True, timeout=15
+    )
+    assert key_path.stat().st_mode & 0o777 == 0o600
+    pubkey = keygen_out.split('UPDATE_PUBKEY_HEX = "')[1].split('"')[0]
+    assert len(pubkey) == 64
+
+    # Prepare v9.9.9 CLI + sibling GUI mock binaries that pass preflight version checks.
+    # For the daemon rollback test, the CLI mock reports version 9.9.9 on `version --json`,
+    # but delegates `daemon run` to the real 0.1.0 binary so the new daemon actually starts
+    # with the wrong version (reproducing Opus Finding #1).
+    feed_dir = root / "feed"
+    new_cli = root / "new-transfuse"
+    new_cli.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = "version" ]; then echo \'{{"name":"transfuse","version":"9.9.9","protocol_version":1,"target":"{target}"}}\'; exit 0; fi\n'
+        f'if [ "$1" = "daemon" ] && [ "$2" = "run" ]; then exec "{exe}" daemon run; fi\n'
+        "echo upgraded-cli-9.9.9\n"
+    )
+    new_cli.chmod(0o755)
+    new_gui = root / "new-transfuse-gui"
+    new_gui.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = "--version" ]; then echo \'{{"name":"transfuse-gui","version":"9.9.9","protocol_version":1,"target":"{target}"}}\'; exit 0; fi\n'
+        "echo upgraded-gui-9.9.9\n"
+    )
+    new_gui.chmod(0o755)
+    subprocess.check_call([
+        sys.executable, str(release_script), "package",
+        "--version", "9.9.9",
+        "--key", str(key_path),
+        "--out", str(feed_dir),
+        "--target", target,
+        "--cli", str(new_cli),
+        "--gui", str(new_gui),
+        "--verify-binary",
+    ], timeout=15)
+    assert not (feed_dir / "stable.json").exists()
+    subprocess.check_call([
+        sys.executable, str(release_script), "promote",
+        "--version", "9.9.9",
+        "--key", str(key_path),
+        "--out", str(feed_dir),
+    ], timeout=15)
+    assert (feed_dir / "stable.json").is_file()
+
+    # Also package a CLI-only v9.9.8 release to verify matched-pair refusal when sibling GUI exists.
+    subprocess.check_call([
+        sys.executable, str(release_script), "package",
+        "--version", "9.9.8",
+        "--key", str(key_path),
+        "--out", str(feed_dir),
+        "--target", target,
+        "--cli", str(new_cli),
+    ], timeout=15)
+
+    # Serve the static feed over loopback HTTP with ETag / 304 support.
+    requests_seen = []
+    tamper = {"enabled": False}
+
+    class FeedHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            rel = self.path.lstrip("/")
+            requests_seen.append((rel, self.headers.get("If-None-Match", "")))
+            path = feed_dir / rel
+            if not path.is_file():
+                self.send_response(404)
+                self.end_headers()
+                return
+            data = path.read_bytes()
+            if tamper["enabled"] and rel == "stable.json":
+                data = data.replace(b"9.9.9", b"9.9.7")
+            etag = '"' + hashlib.sha256(data).hexdigest()[:16] + '"'
+            if self.headers.get("If-None-Match") == etag and not tamper["enabled"]:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("ETag", etag)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FeedHandler)
+    feed_url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Install isolated copies of transfuse + transfuse-gui to test full self-upgrade.
+        install_dir = root / "install-bin"
+        install_dir.mkdir()
+        inst_cli = install_dir / "transfuse"
+        inst_gui = install_dir / "transfuse-gui"
+        shutil.copy2(exe, inst_cli)
+        inst_cli.chmod(0o755)
+        inst_gui.write_text("#!/bin/sh\necho old-gui\n")
+        inst_gui.chmod(0o755)
+        orig_cli_sha = hashlib.sha256(inst_cli.read_bytes()).hexdigest()
+
+        env = dict(environment(home), TRANSFUSE_UPDATE_URL=feed_url, TRANSFUSE_UPDATE_PUBKEY=pubkey)
+
+        # CLI flag parsing: --help prints usage without upgrading, unknown flag fails cleanly.
+        help_out = subprocess.check_output([str(inst_cli), "upgrade", "--help"], env=env, text=True, timeout=10)
+        assert "Usage: transfuse upgrade" in help_out
+        bad_flag = subprocess.run([str(inst_cli), "upgrade", "--chek"], env=env, text=True, capture_output=True, timeout=10)
+        assert bad_flag.returncode == 1 and "unknown option" in bad_flag.stderr.lower(), bad_flag.stderr
+        assert hashlib.sha256(inst_cli.read_bytes()).hexdigest() == orig_cli_sha
+
+        # Matched-pair rule: upgrading to CLI-only v9.9.8 when sibling GUI exists must fail.
+        partial_res = subprocess.run([str(inst_cli), "upgrade", "9.9.8"], env=env, text=True, capture_output=True, timeout=15)
+        assert partial_res.returncode == 1 and "transfuse-gui" in partial_res.stderr.lower(), partial_res.stderr
+
+        # First check fetches 200; second check sends If-None-Match and uses 304 cached verified manifest.
+        check1 = json.loads(subprocess.check_output([str(inst_cli), "upgrade", "--check", "--json"], env=env, text=True, timeout=15))
+        assert check1["update_available"] is True and check1["latest_version"] == "9.9.9"
+        assert check1["install_method"] == "self" and check1["writable"] is True
+        check2 = json.loads(subprocess.check_output([str(inst_cli), "upgrade", "--check", "--json"], env=env, text=True, timeout=15))
+        assert check2["latest_version"] == "9.9.9"
+        assert any(rel == "stable.json" and etag != "" for rel, etag in requests_seen), requests_seen
+
+        # Tampered manifest must be rejected by Ed25519 signature verification.
+        tamper["enabled"] = True
+        tamper_res = subprocess.run([str(inst_cli), "upgrade", "--check"], env=env, text=True, capture_output=True, timeout=15)
+        assert tamper_res.returncode == 1 and "signature" in tamper_res.stderr.lower(), tamper_res.stderr
+        tamper["enabled"] = False
+
+        # Running-daemon rollback check with a real daemon that starts with wrong version (0.1.0 instead of 9.9.9).
+        # Verifies: new daemon does NOT delete .prev, health check detects wrong version, rollback restores BOTH
+        # original 0.1.0 CLI binary and old GUI, deletes bad staged dir, and brings original daemon back up.
+        rb_home = root / "rollback-home"
+        rb_home.mkdir()
+        rb_env = dict(environment(rb_home), TRANSFUSE_UPDATE_URL=feed_url, TRANSFUSE_UPDATE_PUBKEY=pubkey, TRANSFUSE_DISABLE_AUTOUPDATE="1")
+        daemon_proc = subprocess.Popen([str(inst_cli), "daemon", "run"], env=rb_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            for _ in range(50):
+                st = json.loads(subprocess.check_output([str(inst_cli), "daemon", "status"], env=rb_env, text=True, timeout=10))
+                if st.get("running"):
+                    assert st["version"] == "0.1.0"
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("Daemon did not start for rollback test")
+            rb_res = subprocess.run([str(inst_cli), "upgrade"], env=rb_env, text=True, capture_output=True, timeout=25)
+            assert rb_res.returncode == 1 and "rolled back" in rb_res.stderr.lower(), rb_res.stderr
+            assert hashlib.sha256(inst_cli.read_bytes()).hexdigest() == orig_cli_sha
+            assert "old-gui" in inst_gui.read_text()
+            assert not (rb_home / ".config/transfuse/updates/v9.9.9").exists()
+            for _ in range(50):
+                st_after = json.loads(subprocess.check_output([str(inst_cli), "daemon", "status"], env=rb_env, text=True, timeout=10))
+                if st_after.get("running") and st_after.get("version") == "0.1.0":
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(f"Rolled-back daemon did not come back up: {st_after}")
+        finally:
+            sock_path = rb_home / ".config/transfuse/daemon.sock"
+            if sock_path.exists():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(str(sock_path))
+                    payload = b'{"jsonrpc":"2.0","id":1,"method":"daemon.stop","params":{}}'
+                    s.sendall(len(payload).to_bytes(4, "big") + payload)
+                    time.sleep(0.2)
+            if daemon_proc.poll() is None:
+                daemon_proc.terminate()
+                daemon_proc.wait(timeout=5)
+
+        # Full stopped-daemon self-upgrade swaps both CLI and sibling GUI atomically and supports --json.
+        up_info = json.loads(subprocess.check_output([str(inst_cli), "upgrade", "--json"], env=env, text=True, timeout=20))
+        assert up_info["upgraded"] is True and up_info["from"] == "0.1.0" and up_info["to"] == "9.9.9"
+        assert up_info["gui_upgraded"] is True
+        assert subprocess.check_output([str(inst_cli)], text=True, timeout=5).strip() == "upgraded-cli-9.9.9"
+        assert subprocess.check_output([str(inst_gui)], text=True, timeout=5).strip() == "upgraded-gui-9.9.9"
+        assert not (install_dir / "transfuse.prev").exists()
+        assert not (install_dir / "transfuse-gui.prev").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 exe = str(Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
@@ -979,7 +1180,8 @@ with tempfile.TemporaryDirectory() as temp:
         code = hub.stdout.readline().strip().split()[-1]
         time.sleep(0.15)
         exercise(root, code)
-        print("HTTP, SSE and CLI test passed")
+        app_updates(root)
+        print("HTTP, SSE, CLI and App Updates test passed")
     finally:
         hub.terminate()
         hub.wait(timeout=5)

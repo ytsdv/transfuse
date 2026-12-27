@@ -292,6 +292,32 @@ common base and the hub version. Remove all conflict markers before you save.
 For skills, `--edit` opens the incoming manifest, a JSON array of paths and
 SHA-256 hashes of uploaded blobs.
 
+### App updates and releases
+
+```sh
+transfuse version [--json]
+transfuse upgrade --check [--json]
+transfuse upgrade [VERSION]
+```
+
+`transfuse upgrade` updates the standalone `transfuse` binary (and sibling
+`transfuse-gui` as a matched pair when present) from the signed static feed at
+`https://transfuse-releases.dstyv.lol`. In the TUI press `V` for App Updates;
+in `transfuse-gui` open **Settings → App Updates**.
+
+Update policy defaults to `notify` and can be set to `auto` or `disable` (plus
+optional **Install on quit**). Set `TRANSFUSE_DISABLE_AUTOUPDATE=1` to disable
+background checks and auto-staging while keeping manual checks available. For
+self-hosted feeds or tests, override `TRANSFUSE_UPDATE_URL` (and
+`TRANSFUSE_UPDATE_PUBKEY` alongside a custom URL). Container, Homebrew,
+system-package and read-only installs disable self-update automatically.
+
+To configure releases on Cloudflare R2:
+
+1. Generate an offline Ed25519 keypair once: `python3 scripts/release.py keygen --out release.key`
+2. Paste the printed `UPDATE_PUBKEY_HEX` into `gui/client/src/version.blood` and keep `release.key` outside git.
+3. Add repository secrets `RELEASE_SIGNING_KEY`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_BUCKET`, attach the custom domain `transfuse-releases.dstyv.lol` to your R2 bucket, and push a matching `vX.Y.Z` tag to trigger `.github/workflows/release.yml`.
+
 ### Verify
 
 ```sh

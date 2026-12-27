@@ -8,6 +8,7 @@ enum Tab { Skills, Agents, Machines, Sync, Settings }
 
 enum Msg {
     Tick, Poll, Resize { width: f32 }, Theme { mode: ui.tokens.Theme }, Motion, SaveEditor, Start, Restart, Subscribe, Close, Quit,
+    AppCheckUpdate, AppStageUpdate, AppApplyUpdate, AppDismissUpdate, AppUpdatePolicy { policy: str }, AppInstallOnQuit,
     Tab { tab: Tab }, Show { panel: str }, Escape, Copy { text: str }, Sync, New, Filter,
     Input { field: str, change: ui.FieldChange }, Login { step: str },
     Move { down: bool }, MoveRow { id: str, down: bool }, Enter { toggle: bool }, Jump { item: Item },
@@ -23,6 +24,7 @@ enum Msg {
 
 struct Item { tab: Tab, id: str, label: str, kind: str }
 struct PartEdit { file: u64, part: u64, draft: Draft }
+struct UpdateLaunch { helper: str, stage_dir: str, cli_target: str, gui_target: str, relaunch: bool }
 struct Draft {
     write_from: Option<str> = .None, merged_rev: str = "",
     newer: str = "", latest: str = "",
@@ -35,7 +37,9 @@ struct App {
     root: str = "", name: str = "machine", now: i64 = 0, clock: u64 = 0, started: u64 = 0,
     storage: str = "", editor_field: ui.TextField = .{}, editor_command: str = "", default_editor: str = "",
     save_editor: bool = false,
-    pid: i64 = 0, mismatch: bool = false, retry_subscription: bool = false, start: bool = false, restarting: bool = false,
+    pid: i64 = 0, gui_pid: i64 = 0, daemon_version: str = "", applying_update: bool = false, quit_for_update: bool = false,
+    pending_update_launch: Option<UpdateLaunch> = .None,
+    mismatch: bool = false, retry_subscription: bool = false, start: bool = false, restarting: bool = false,
     clipboard: str = "", copied: i64 = 0, message: str = "", error: bool = false, until: i64 = 0,
     tab: Tab = .Skills, panel: str = "", selected: str = "", machine: str = "", menu: str = "",
     filter: ui.TextField = .{}, chip: u64 = 0, search: ui.TextField = .{}, cursor: u64 = 0,
@@ -105,6 +109,21 @@ fn close_panel(mut s: App) {
 }
 
 fn dirty(d: Draft) -> bool { d.text != d.saved }
+
+fn has_unsaved_work(s: App) -> bool { dirty(s.local) || dirty(s.base) || s.resolver.id != "" }
+
+fn app_update_visible(u: transfuse.AppUpdateRow) -> bool {
+    if u.state == "staged" || u.state == "downloading" { return true }
+    if u.state == "available" {
+        if u.latest_version is .Some(v) { return (u.dismissed_version ?? "") != v }
+    }
+    false
+}
+
+fn app_update_pct(u: transfuse.AppUpdateRow) -> u64 {
+    if u.total_bytes == 0 { return 0 }
+    std.num.min(100u64, u.progress_bytes * 100 / u.total_bytes)
+}
 
 fn clear_parts(mut s: App) {
     for edit in s.part_edits { s.cleanup.push(edit.draft.path.clone()) }
@@ -232,6 +251,7 @@ fn reply(mut s: App, e: transfuse.client.Event) {
             return
         }
         if e.method == "login.start" { s.step = "hub" }
+        if e.method == "app.applyUpdate" { s.applying_update = false }
         if e.method == "daemon.stop" { s.restarting = false; report(mut s,"Restart transfuse daemon run from the terminal."); return }
         if e.method == "agents.saveBase" {
             let unchanged = s.base.submitting == .Some(s.base.text.clone())
@@ -246,7 +266,7 @@ fn reply(mut s: App, e: transfuse.client.Event) {
         }
         if e.method == "agents.saveLocal" { s.local.submitting = .None }
         if e.method == "conflicts.resolve" && e.code == -32004 { send(mut s,"conflicts.get",by_id(e.entity)) }
-        if e.method.starts_with("skills.") && e.code == -32004 { send(mut s,"view.subscribe","{\"version\":1}") }
+        if e.method.starts_with("skills.") && e.code == -32004 { send(mut s,"view.subscribe","{\"version\":${transfuse.PROTOCOL_VERSION}}") }
         if e.method.starts_with("agents.save") && e.code == -32004 {
             send(mut s,"agents.read")
             report(mut s,"A newer version exists. Your draft is still here.")
@@ -285,7 +305,29 @@ fn reply(mut s: App, e: transfuse.client.Event) {
                 if s.tab is .Machines { ensure_machine(mut s) }
             } else if s.hub.value == "" { s.hub.set(s.conn.view.session.hub) }
         },
-        "daemon.status" => s.pid = num(j,"pid"),
+        "daemon.status" => {
+            s.pid = num(j,"pid")
+            s.daemon_version = val(j,"version")
+        },
+        "app.checkUpdate" => report(mut s,"Checking for updates…",false),
+        "app.stageUpdate" => report(mut s,"Downloading update…",false),
+        "app.dismissUpdate" => { close_panel(mut s); report(mut s,"Update skipped.",false) },
+        "app.setUpdatePolicy" => report(mut s,"Update settings saved.",false),
+        "app.applyUpdate" => {
+            if (j.get("ready") ?? .Null).as_bool() == .Some(true) {
+                s.applying_update = true
+                s.pending_update_launch = .Some(UpdateLaunch {
+                    helper: val(j,"helper"),
+                    stage_dir: val(j,"stage_dir"),
+                    cli_target: val(j,"cli_target"),
+                    gui_target: val(j,"gui_target"),
+                    relaunch: true
+                })
+            } else {
+                s.applying_update = true
+                s.quit_for_update = true
+            }
+        },
         "login.start" => {
             s.attempt = val(j,"attempt_id")
             s.pair = val(j,"code")

@@ -50,7 +50,7 @@ fn ranked(s: App) -> Vec<Item> {
     for a in s.conn.view.targets { items.push(Item { tab: .Agents, id: a.id.clone(), label: a.name.clone(), kind: "Agent" }) }
     for m in s.conn.view.machines { items.push(Item { tab: .Machines, id: m.id.clone(), label: m.name.clone(), kind: "Machine" }) }
     items.push(Item { tab: .Settings, id: "", label: "Settings", kind: "Command" })
-    for label in ["Toggle theme","Sync now","Add skill","Create invite"] {
+    for label in ["Toggle theme","Sync now","Check for updates","Add skill","Create invite"] {
         items.push(Item { tab: .Sync, id: "", label: label.clone(), kind: "Command" })
     }
     let labels: Vec<str> = []
@@ -78,6 +78,7 @@ fn jump(mut s: App, item: Item, mut cmds: ui.Cmds<Msg>) {
         .Settings => navigate(mut s,.Settings),
         .Sync => match item.label {
             "Toggle theme" => cmds.send(.Theme(if s.skin.mode is .Dark { .Light } else { .Dark })), "Sync now" => cmds.send(.Sync),
+            "Check for updates" => { navigate(mut s,.Settings); cmds.send(.AppCheckUpdate) },
             "Add skill" => cmds.send(.Show("add")), _ => cmds.send(.Show("invite")),
         },
     }
@@ -209,6 +210,10 @@ fn confirm(mut s: App, mut cmds: ui.Cmds<Msg>) {
         "drop" => send(mut s,"conflicts.abandon",by_id(s.resolver.id),true),
         "leave" => clear_edit(mut s),
         "quit" => cmds.quit(),
+        "update_dirty" => {
+            s.applying_update = true
+            send(mut s,"app.applyUpdate","{\"spawn\":false}")
+        },
         _ => {},
     }
     close_panel(mut s)
@@ -240,9 +245,26 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Subscribe => {
             s.retry_subscription = false
             s.message = ""
-            send(mut s,"view.subscribe","{\"version\":1}")
+            send(mut s,"view.subscribe","{\"version\":${transfuse.PROTOCOL_VERSION}}")
         },
         .Restart => { s.restarting = true; send(mut s,"daemon.stop") },
+        .AppCheckUpdate => send(mut s,"app.checkUpdate"),
+        .AppStageUpdate => send(mut s,"app.stageUpdate"),
+        .AppDismissUpdate => {
+            let ver = s.conn.view.app_update.latest_version ?? ""
+            send(mut s,"app.dismissUpdate","{\"version\":${q(ver)}}")
+        },
+        .AppUpdatePolicy { policy } => send(mut s,"app.setUpdatePolicy","{\"policy\":${q(policy)}}"),
+        .AppInstallOnQuit => send(mut s,"app.setUpdatePolicy","{\"install_on_quit\":${!s.conn.view.app_update.install_on_quit}}"),
+        .AppApplyUpdate => {
+            if has_unsaved_work(s) {
+                show(mut s,"update_dirty")
+            } else {
+                s.applying_update = true
+                close_panel(mut s)
+                send(mut s,"app.applyUpdate","{\"spawn\":false}")
+            }
+        },
         .Close => close_panel(mut s),
         .Quit => show(mut s,"quit"),
         .Tab { tab } => navigate(mut s,tab),

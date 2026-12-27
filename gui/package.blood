@@ -5,7 +5,7 @@ Package {
         linux: Link { libs: ["wayland-client", "xkbcommon", "xcb", "xcb-randr", "wgpu_native", "harfbuzz", "fontconfig", "freetype"] }
     }
     deps: [
-        Dep { name: "transfuse-client", caps: [.Clock], allow_ffi: true }
+        Dep { name: "transfuse-client", caps: [.Clock, .Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

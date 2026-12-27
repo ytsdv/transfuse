@@ -97,6 +97,59 @@ fn settings(s: App, mut v: ui.View<Msg>, k: Skin) {
                 btn(mut v,"save","Save",k,.SaveEditor,s.editor_field.value.trim() == s.editor_command)
             }
         }
+        divider(mut v,"updates-edge",k)
+        v.col("updates",ui.Box { gap: 6.0 }) { mut v =>
+            let u = s.conn.view.app_update
+            ink(mut v,"heading","App Updates",.Heading,k.base.text)
+            v.row("version-row",row()) { mut v =>
+                let ver_text = if s.daemon_version != "" { "App v${transfuse.APP_VERSION} · Daemon v${s.daemon_version}" }
+                    else { "App v${transfuse.APP_VERSION}" }
+                ink(mut v,"version",ver_text,.Body,k.base.text)
+                space(mut v)
+                let status_text = match u.state {
+                    "checking" => "Checking…",
+                    "available" => "v${u.latest_version ?? ""} available",
+                    "downloading" => "Downloading… ${app_update_pct(u)}%",
+                    "staged" => "v${u.staged_version ?? u.latest_version ?? ""} ready",
+                    "unsupported" => "Managed externally (${u.install_method})",
+                    "error" => fit(u.error ?? "Update check failed",36),
+                    _ => "Up to date",
+                }
+                let status_color = match u.state {
+                    "error" => k.danger,
+                    "available" | "staged" => k.info,
+                    _ => k.base.muted,
+                }
+                ink(mut v,"status",status_text,.Small,status_color)
+                if running {
+                    if u.state == "staged" {
+                        if s.applying_update { btn(mut v,"apply-update","Restarting…",k,.AppApplyUpdate,true) }
+                        else { commit_button(mut v,"apply-update","Restart to update",k,.AppApplyUpdate) }
+                    } else if u.state == "available" && u.install_method == "self" {
+                        btn(mut v,"skip-update","Skip",k,.AppDismissUpdate)
+                        commit_button(mut v,"stage-update","Download",k,.AppStageUpdate)
+                    } else if u.state == "downloading" || u.state == "checking" {
+                        btn(mut v,"check-update",if u.state == "checking" { "Checking…" } else { "Downloading…" },k,.AppCheckUpdate,true)
+                    } else {
+                        btn(mut v,"check-update","Check for updates",k,.AppCheckUpdate)
+                    }
+                }
+            }
+            if u.state == "unsupported" && u.error is .Some(reason) {
+                ink(mut v,"reason",fit(reason,72),.Small,k.base.muted)
+            }
+            if running {
+                v.row("policy-row",row()) { mut v =>
+                    ink(mut v,"policy-label","Update mode",.Body,k.base.text)
+                    let idx = match u.policy { "auto" => 1u64, "disable" => 2u64, _ => 0u64 }
+                    ui.kit.segments(mut v,"update-policy",["Notify","Auto","Off"],idx,210.0,k.mode) { i =>
+                        .AppUpdatePolicy(match i { 1 => "auto", 2 => "disable", _ => "notify" })
+                    }
+                    space(mut v)
+                    machine_switch(mut v,"install-on-quit","Install on quit",u.install_on_quit,k,.AppInstallOnQuit,.Local,false,.Visible)
+                }
+            }
+        }
         divider(mut v,"daemon-edge",k)
         v.col("daemon",ui.Box { gap: 4.0 }) { mut v =>
             ink(mut v,"heading","Daemon & Sync Service",.Heading,k.base.text)

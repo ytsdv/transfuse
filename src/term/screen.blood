@@ -66,8 +66,10 @@ fn header(s: App, mut v: tui.View<u8>) {
         if drift > 0 { labels[1].push(" $drift edited") }
     }
     if data.conflicts.len() > 0 { labels[3].push(" ${data.conflicts.len()}") }
+    let badge = app_update_badge(data.app_update, s.ascii)
     let used = 1u64
     for l in labels { used += l.len() }
+    if badge != "" { used += badge.str_width() + 2 }
     let gap = if s.width > used+9 { 3u64 } else { 1u64 }
     v.row(.{ width: .Fill, height: fixed(1) }) { v =>
         cell(mut v," ",1)
@@ -76,6 +78,11 @@ fn header(s: App, mut v: tui.View<u8>) {
             cell(mut v,labels[i],labels[i].len(),pen)
             if i < 3 { cell(mut v," ",gap) }
         }
+        if badge != "" && s.width >= used + 2 {
+            cell(mut v,"",0)
+            let pen = if data.app_update.state == "staged" { v.theme().accent } else { v.theme().link }
+            cell(mut v,badge,badge.str_width()+1,pen)
+        }
     }
     v.divider()
 }
@@ -83,7 +90,9 @@ fn header(s: App, mut v: tui.View<u8>) {
 fn keys(s: App) -> str {
     if s.field != "" { return " Enter accept  Esc cancel" }
     if s.modal == "skill machines" || s.modal == "machine skills" { return " j/k move  Space toggle  Esc close" }
+    if s.modal == "app update" { return " c check  u install/restart  p policy  s skip  Esc close" }
     if s.modal != "" { return " Esc close" }
+    if s.mismatch { return " R restart daemon  q quit" }
     if s.code != "" { return " c copy command  i use an invite  Esc back  q quit" }
     if s.conn.view.session.state != "ready" { return " Enter hub address  i use an invite  Esc back  q quit" }
     match s.tab {
@@ -138,7 +147,12 @@ fn screen(s: App, mut v: tui.View<u8>) {
         if s.width < 60 || s.height < 16 {
             center(mut v,if s.ascii { "Make the window larger (60x16)." } else { "Make the window larger (60×16)." })
         } else {
-            if s.conn.wire.fd < 0 {
+            if s.mismatch {
+                spacer(mut v)
+                center(mut v,"The app and sync service are different versions.",true)
+                center(mut v,"R restart daemon   q quit")
+                spacer(mut v)
+            } else if s.conn.wire.fd < 0 {
                 spacer(mut v)
                 center(mut v,"The sync service is not running.",true)
                 center(mut v,"s start it   r retry   q quit")

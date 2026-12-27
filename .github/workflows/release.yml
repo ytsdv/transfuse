@@ -1,0 +1,202 @@
+name: Release to R2
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release semver without leading v (e.g. 0.1.0)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Build and package without uploading to R2'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.23
+  UPDATE_BASE_URL: https://transfuse-releases.dstyv.lol
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Resolve and validate version + signing key
+        id: meta
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          python3 scripts/release.py verify-source --version "$VER" --version-file gui/client/src/version.blood
+
+  build:
+    needs: preflight
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            desktop: true
+            windows: false
+          - os: macos-15
+            target: macos-arm64
+            desktop: true
+            windows: false
+          - os: macos-15-intel
+            target: macos-x86_64
+            desktop: true
+            windows: false
+          - os: windows-2025
+            target: windows-x86_64
+            desktop: false
+            windows: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - if: matrix.windows
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+      - name: Install Blood
+        if: ${{ !matrix.windows }}
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Configure LLVM for Windows
+        if: matrix.windows
+        shell: pwsh
+        run: |
+          $bin = "$env:ProgramFiles\LLVM\bin"
+          if (!(Test-Path "$bin\LLVM-C.dll")) {
+            $root = "$env:RUNNER_TEMP\llvm"
+            $archive = "$root.tar.xz"
+            New-Item -ItemType Directory -Path $root
+            curl.exe -fsSL --retry 3 -o $archive "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+            if ((Get-FileHash $archive).Hash -ne '749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47') { throw 'Invalid LLVM archive' }
+            tar.exe -xf $archive --strip-components=1 -C $root
+            if ($LASTEXITCODE) { throw 'Cannot extract LLVM' }
+            $bin = "$root\bin"
+          }
+          $bin >> $env:GITHUB_PATH
+          "BLOOD_LLVM_DLL=$bin\LLVM-C.dll" >> $env:GITHUB_ENV
+          "BLOOD_LIBLLVM=$bin\LLVM-C.dll" >> $env:GITHUB_ENV
+      - name: Install Blood for Windows
+        if: matrix.windows
+        shell: pwsh
+        run: |
+          $script = "$env:RUNNER_TEMP\install.ps1"
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $script
+          & $script -Version $env:BLOOD_VERSION -InstallRoot "$env:RUNNER_TEMP\Blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\Blood\bin" >> $env:GITHUB_PATH
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux' && matrix.desktop
+        run: |
+          sudo sh .github/linux-ui.sh
+          echo "BLOOD_CC=$GITHUB_WORKSPACE/gui/clang-linux" >> "$GITHUB_ENV"
+      - name: Build headless binary
+        shell: bash
+        env:
+          BLOOD_CPU: ${{ runner.os == 'Linux' && 'generic' || '' }}
+        run: |
+          blood pkg fetch
+          OUT="transfuse${{ matrix.windows && '.exe' || '' }}"
+          blood build --release transfuse.main -o "$OUT"
+          if [ "$RUNNER_OS" = Linux ]; then
+            ldd ./transfuse | tee "$RUNNER_TEMP/dependencies"
+            if grep -Ei 'wgpu|vulkan|wayland|harfbuzz|libxcb|libGL\.' "$RUNNER_TEMP/dependencies"; then exit 1; fi
+          fi
+          "./$OUT" version --json
+          mkdir -p "release-stage/${{ matrix.target }}"
+          mv "$OUT" "release-stage/${{ matrix.target }}/$OUT"
+      - name: Build desktop binary
+        if: matrix.desktop
+        working-directory: gui
+        shell: bash
+        env:
+          BLOOD_CPU: ${{ runner.os == 'Linux' && 'generic' || '' }}
+        run: |
+          blood pkg fetch
+          blood build --release transfuse.gui.main -o transfuse-gui
+          if [ "$RUNNER_OS" = Linux ]; then ldd ./transfuse-gui | grep libwgpu_native; fi
+          ./transfuse-gui --version --json
+          mv transfuse-gui "../release-stage/${{ matrix.target }}/transfuse-gui"
+      - name: Upload built binaries for packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.target }}
+          path: release-stage/${{ matrix.target }}
+          retention-days: 1
+
+  publish:
+    needs: [preflight, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Download all target binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: staged
+          pattern: binaries-*
+      - name: Package and Ed25519-sign release feed
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          for dir in staged/binaries-*; do
+            target="${dir#staged/binaries-}"
+            if [[ "$target" == windows-* ]]; then
+              cli="$dir/transfuse.exe"
+              gui_args=()
+            else
+              cli="$dir/transfuse"
+              chmod +x "$cli"
+              gui_args=()
+              if [ -f "$dir/transfuse-gui" ]; then
+                chmod +x "$dir/transfuse-gui"
+                gui_args=(--gui "$dir/transfuse-gui")
+              fi
+            fi
+            python3 scripts/release.py package \
+              --version "$VERSION" \
+              --out dist \
+              --target "$target" \
+              --cli "$cli" \
+              "${gui_args[@]}" \
+              --base-url "$UPDATE_BASE_URL"
+          done
+          python3 scripts/release.py promote --version "$VERSION" --out dist
+          ls -la dist "dist/releases/v$VERSION"
+      - name: Upload to Cloudflare R2 (immutable release files first, then stable.json)
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          aws s3 sync dist/releases/ "s3://$R2_BUCKET/releases/" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --cache-control "public, max-age=31536000, immutable"
+          aws s3 cp dist/stable.json "s3://$R2_BUCKET/stable.json" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=60"
+          aws s3 cp dist/stable.json.sig "s3://$R2_BUCKET/stable.json.sig" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "text/plain" \
+            --cache-control "public, max-age=60"

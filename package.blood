@@ -8,7 +8,7 @@ Package {
         windows: Link { libs: ["advapi32"] }
     }
     deps: [
-        Dep { name: "transfuse-client", caps: [.Clock], allow_ffi: true }
+        Dep { name: "transfuse-client", caps: [.Clock, .Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "fuzzy", source: .Blood }

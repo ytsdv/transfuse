@@ -59,7 +59,13 @@ fn submit(mut s: App, text: str) {
         "{\"local_hash\":${quoted(hash)},\"base_rev\":$rev,\"text\":${quoted(text)}}")
 }
 
-pub fn run(root: str) needs { std.sys.Stdio, transfuse.Transport, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup }
+fn current_env_map() -> Option<std.sys.EnvMap> needs { std.sys.Env } {
+    let pairs = std.sys.Env.vars()
+    let case_mode: std.sys.EnvCase = if std.os.target() is .Windows { .AsciiFold } else { .Exact }
+    try std.sys.EnvMap.from_in(case_mode, pairs)
+}
+
+pub fn run(root: str) needs { std.sys.Stdio, transfuse.Transport, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Fs, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup }
 fails { transfuse.Problem, std.os.Errno } {
     let s = App { root: root.clone(), name: transfuse.machine_name(),
         conn: transfuse.client.Connection { prefix: transfuse.secret()? }, reconnect: transfuse.now()+2 }
@@ -78,11 +84,81 @@ fails { transfuse.Problem, std.os.Errno } {
             { mut _app, move _msg => .Redraw },
             { mut app, ev, bytes => on_key(mut app,ev,bytes) })
         if status != 0 { fail transfuse.bad("Terminal error") }
-        if s.handoff == "" || s.handoff == "quit" { return }
+        if s.handoff == "" || s.handoff == "quit" {
+            if s.conn.view.app_update.install_on_quit && s.conn.view.app_update.state == "staged" && !transfuse.auto_update_disabled_env() {
+                let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+                let info = transfuse.detect_install()
+                if info.writable {
+                    if transfuse.load_staged_meta(root) is .Some((stage_dir, meta)) {
+                        let plan = transfuse.ApplyPlan {
+                            home, root: root.clone(), stage_dir,
+                            cli_target: info.cli_path, gui_target: info.gui_path ?? "",
+                            restart_daemon: true, relaunch_gui: false
+                        }
+                        let _: Option<()> = try transfuse.spawn_apply_helper(plan, meta, std.sys.Process.pid().to_i64())
+                    }
+                }
+            }
+            return
+        }
         if s.handoff == "start" {
             let started: Option<()> = try start_daemon()
             if started is .Some(_) { s.reconnect = transfuse.now()+3 }
             else { s.message = "Cannot start daemon." }
+        } else if s.handoff == "restart-daemon" {
+            s.conn.close()
+            let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+            let cli_path = transfuse.detect_install().cli_path
+            let self_opt: Option<str> = try std.os.self_path()
+            let exe_path = if cli_path != "" { cli_path } else { self_opt ?? "transfuse" }
+            let mgr = transfuse.detect_service_manager(home, exe_path)
+            if transfuse.restart_managed_daemon(home, root, exe_path, mgr) {
+                s.mismatch = false
+                s.reconnect = transfuse.now()+3
+            } else { s.message = "Cannot restart daemon." }
+        } else if s.handoff == "apply-update" {
+            s.conn.close()
+            let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+            let info = transfuse.detect_install()
+            if transfuse.load_staged_meta(root) is .Some((stage_dir, meta)) {
+                let gui_target = info.gui_path ?? ""
+                let plan = transfuse.ApplyPlan {
+                    home: home.clone(),
+                    root: root.clone(),
+                    stage_dir,
+                    cli_target: info.cli_path.clone(),
+                    gui_target,
+                    restart_daemon: true,
+                    relaunch_gui: false
+                }
+                if std.os.target() is .Windows {
+                    let spawned: Option<()> = try transfuse.spawn_apply_helper(plan, meta, std.sys.Process.pid().to_i64())
+                    if spawned is .Some(_) {
+                        let _ = try transfuse.print_line("Applying transfuse ${meta.version}... Restart transfuse in a moment.")
+                        return
+                    }
+                    s.message = "Cannot launch update helper."
+                } else {
+                    let err_msg = ""
+                    try {
+                        let _ = transfuse.apply_staged_update(plan)?
+                    } catch {
+                        transfuse.Problem { message, .. } => err_msg = message,
+                        std.sys.IoError { kind, path } => err_msg = "I/O error at $path ($kind)",
+                    }
+                    if err_msg == "" {
+                        if current_env_map() is .Some(env_map) {
+                            let _ = try std.sys.exec_replace(info.cli_path, [info.cli_path.clone()], env_map)
+                        }
+                        return
+                    }
+                    s.message = err_msg
+                    s.reconnect = transfuse.now()+3
+                }
+            } else {
+                s.message = "No staged update found."
+                s.reconnect = transfuse.now()+3
+            }
         } else {
             let path = "$root/edit-${transfuse.secret()?}.md"
             let edited: Option<str> = try transfuse.edit(path,editor_text(s))

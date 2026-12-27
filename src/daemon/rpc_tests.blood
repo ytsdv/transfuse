@@ -152,7 +152,7 @@ fn daemon_fixture(home: str) -> Daemon {
 }
 
 test "bad instruction files leave the other targets and subscriptions available" {
-    provide { NativeVault, SystemVault, Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+    provide { NativeVault, SystemVault, Junction, std.os.Libc, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
         let home = std.test.TempDir.new()?
         defer home.close_quiet()
         local_schema()?
@@ -201,7 +201,7 @@ test "only transport failures make a live connection offline" {
 }
 
 test "skills.check queues a lookup and backs off after an upstream failure" {
-    provide { NativeVault, SystemVault, Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+    provide { NativeVault, SystemVault, Junction, std.os.Libc, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
         local_schema()?
         let d = daemon_fixture("/home")
         let p = peer(9)

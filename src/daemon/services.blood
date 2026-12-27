@@ -10,7 +10,7 @@ fn service_env(home: str) -> str needs { std.sys.Env } {
     let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
     if !path.split(":").contains("$home/.local/bin") { path = "$home/.local/bin:$path" }
     let lines = ""
-    for key in ["PATH","CLAUDE_CONFIG_DIR","CODEX_HOME","TRANSFUSE_CREDENTIAL_STORE"] {
+    for key in ["PATH","CLAUDE_CONFIG_DIR","CODEX_HOME","TRANSFUSE_CREDENTIAL_STORE","TRANSFUSE_DISABLE_AUTOUPDATE","TRANSFUSE_UPDATE_URL","TRANSFUSE_UPDATE_PUBKEY"] {
         let item: Option<str> = if key == "PATH" { .Some(path.clone()) } else { std.sys.Env.var(key) }
         let .Some(value) = item else { continue }
         let escaped = value.replace("\\","\\\\").replace("\"","\\\"").replace("%","%%").replace("\n","\\n").replace("\r","\\r")
@@ -19,10 +19,20 @@ fn service_env(home: str) -> str needs { std.sys.Env } {
     lines
 }
 
+fn macos_plist_env(home: str) -> str needs { std.sys.Env } {
+    let user_home = xml_text(home)
+    let lines = "<key>PATH</key><string>$user_home/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>"
+    for key in ["CLAUDE_CONFIG_DIR","CODEX_HOME","TRANSFUSE_CREDENTIAL_STORE","TRANSFUSE_DISABLE_AUTOUPDATE","TRANSFUSE_UPDATE_URL","TRANSFUSE_UPDATE_PUBKEY"] {
+        if std.sys.Env.var(key) is .Some(value) {
+            lines.push("<key>$key</key><string>${xml_text(value)}</string>")
+        }
+    }
+    lines
+}
+
 fn service_file(os: str, home: str, exe: str) -> ServiceFile needs { std.sys.Env } fails { Problem } {
     if exe.contains("\n") || exe.contains("\r") { fail bad("Invalid executable path") }
     let xml = xml_text(exe)
-    let user_home = xml_text(home)
     match os {
         "linux" => {
             let path = exe.replace("\\","\\\\").replace("\"","\\\"").replace("%","%%").replace("$","$$")
@@ -33,7 +43,7 @@ fn service_file(os: str, home: str, exe: str) -> ServiceFile needs { std.sys.Env
             body: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>
 <key>Label</key><string>dev.transfuse.daemon</string>
 <key>ProgramArguments</key><array><string>$xml</string><string>daemon</string><string>run</string></array>
-<key>EnvironmentVariables</key><dict><key>PATH</key><string>$user_home/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+<key>EnvironmentVariables</key><dict>${macos_plist_env(home)}</dict>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 </dict></plist>\n" },
         "windows" => ServiceFile { path: "$home/.config/transfuse/task.xml",
@@ -78,4 +88,50 @@ needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoEr
         if std.sys.Fs.exists(file.path)? { std.sys.Fs.remove(file.path)? }
         if os == "linux" { let _ = run_tool("systemctl",["--user","daemon-reload"])? }
     }
+}
+
+fn detect_service_manager(home: str, cli_path: str = "") -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match std.os.target() {
+        .Linux => {
+            let unit = "$home/.config/systemd/user/transfuse.service"
+            let body = std.sys.Fs.read_text(unit) ?? ""
+            if body == "" || (cli_path != "" && !body.contains(cli_path)) { return "unmanaged" }
+            if (try run_tool("systemctl", ["--user", "is-active", "transfuse.service"])) is .Ok(out) {
+                if out.trim() == "active" { return "systemd" }
+            }
+            "unmanaged"
+        },
+        .MacOs => {
+            let plist = "$home/Library/LaunchAgents/dev.transfuse.daemon.plist"
+            let body = std.sys.Fs.read_text(plist) ?? ""
+            if body == "" || (cli_path != "" && !body.contains(cli_path)) { return "unmanaged" }
+            let target = "gui/${std.os.current_euid() ?? 0}/dev.transfuse.daemon"
+            if (try run_tool("launchctl", ["print", target])) is .Ok(_) { return "launchd" }
+            "unmanaged"
+        },
+        .Windows => {
+            let task = "$home/.config/transfuse/task.xml"
+            let body = std.sys.Fs.read_text(task) ?? ""
+            if body == "" || (cli_path != "" && !body.contains(cli_path)) { return "unmanaged" }
+            "schtasks"
+        },
+        _ => "unmanaged",
+    }
+}
+
+fn restart_managed_daemon(home: str, root: str, cli_path: str, mgr: str) -> bool
+needs { Transport, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if mgr == "systemd" {
+        if (try run_tool("systemctl", ["--user", "restart", "transfuse.service"])) is .Ok(_) { return true }
+    } else if mgr == "launchd" {
+        let target = "gui/${std.os.current_euid() ?? 0}/dev.transfuse.daemon"
+        if (try run_tool("launchctl", ["kickstart", "-k", target])) is .Ok(_) { return true }
+    } else if mgr == "schtasks" {
+        if (try run_tool("schtasks", ["/Run", "/TN", "Transfuse"])) is .Ok(_) { return true }
+    }
+    // Fallback / unmanaged: ensure any old daemon is stopped and spawn detached.
+    let _: Option<std.json.Value> = try local_call(root, "daemon.stop", std.json.object().finish())
+    let _ = wait_owner_released(root, 5000)
+    let started: Option<()> = try spawn_detached_exec([cli_path.clone(), "daemon", "run"], "$root/daemon.log")
+    started is .Some(_)
 }

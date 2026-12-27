@@ -1,0 +1,1063 @@
+namespace transfuse
+
+// Self-hosted static feed layout under <UPDATE_BASE_URL>:
+//   /stable.json
+//   /stable.json.sig
+//   /releases/v<ver>/manifest.json
+//   /releases/v<ver>/manifest.json.sig
+//   /releases/v<ver>/transfuse-<target>.tar.gz
+//   /releases/v<ver>/transfuse-gui-<target>.tar.gz
+
+const MAX_MANIFEST_BYTES: u64 = 1048576
+const MAX_SIG_BYTES: u64 = 4096
+const MAX_ARTIFACT_BYTES: u64 = 268435456
+
+@derive(Eq)
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: str = ""
+}
+
+@derive(std.Json)
+struct ReleaseArtifact {
+    path: str,
+    size: u64,
+    sha256: str
+}
+
+@derive(std.Json)
+struct ReleaseTarget {
+    cli: ReleaseArtifact,
+    gui: Option<ReleaseArtifact> = .None
+}
+
+@derive(std.Json)
+struct ReleaseManifest {
+    schema: i64 = 0,
+    channel: str = "",
+    version: str = "",
+    min_protocol: i64 = 1,
+    published_at: str = "",
+    notes_url: Option<str> = .None,
+    targets: std.json.Value = .Null
+}
+
+@derive(std.Json)
+struct StagedMeta {
+    version: str,
+    target: str,
+    cli_name: str,
+    cli_sha256: str,
+    gui_name: str = "",
+    gui_sha256: str = "",
+    notes_url: Option<str> = .None,
+    staged_at: i64 = 0
+}
+
+struct FeedConfig {
+    base_url: str,
+    pubkey_hex: str,
+    root: str
+}
+
+struct ApplyPlan {
+    home: str,
+    root: str,
+    stage_dir: str,
+    cli_target: str,
+    gui_target: str = "",
+    restart_daemon: bool = true,
+    relaunch_gui: bool = false,
+    relaunch_gui_bin: str = ""
+}
+
+struct InstallInfo {
+    method: str,
+    cli_path: str,
+    gui_path: Option<str> = .None,
+    writable: bool = false,
+    reason: str = ""
+}
+
+fn parse_u64_strict(s: str) -> Option<u64> {
+    if s == "" || s.len() > 18 { return .None }
+    if s.len() > 1 && s.byte(0) == '0' { return .None }
+    let value = 0u64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_u64()
+    }
+    .Some(value)
+}
+
+fn parse_semver(raw: str) -> Option<SemVer> {
+    let trimmed = raw.trim()
+    let body = trimmed.strip_prefix("v") ?? trimmed.clone()
+    if body == "" || body.contains("+") || body.contains("/") || body.contains("\\") || body.contains("..") {
+        return .None
+    }
+    let core = body.clone()
+    let pre = ""
+    if (try body.split_once("-")) is .Ok(parts) {
+        core = parts.before
+        pre = parts.after
+        if pre == "" { return .None }
+        for i in 0..pre.len() {
+            let c = pre.byte(i)
+            if !(std.text.is_ascii_alnum(c) || c == '.' || c == '-') { return .None }
+        }
+    }
+    let nums = core.split(".")
+    if nums.len() != 3 { return .None }
+    let .Some(major) = parse_u64_strict(nums[0]) else { return .None }
+    let .Some(minor) = parse_u64_strict(nums[1]) else { return .None }
+    let .Some(patch) = parse_u64_strict(nums[2]) else { return .None }
+    .Some(SemVer { major, minor, patch, pre })
+}
+
+fn compare_semver(a: SemVer, b: SemVer) -> i32 {
+    if a.major != b.major { return if a.major < b.major { -1 } else { 1 } }
+    if a.minor != b.minor { return if a.minor < b.minor { -1 } else { 1 } }
+    if a.patch != b.patch { return if a.patch < b.patch { -1 } else { 1 } }
+    if a.pre == b.pre { return 0 }
+    if a.pre == "" { return 1 }
+    if b.pre == "" { return -1 }
+    let ap = a.pre.split(".")
+    let bp = b.pre.split(".")
+    let limit = std.num.min(ap.len(), bp.len())
+    for i in 0..limit {
+        if ap[i] == bp[i] { continue }
+        match (parse_u64_strict(ap[i]), parse_u64_strict(bp[i])) {
+            (.Some(an), .Some(bn)) => return if an < bn { -1 } else { 1 },
+            (.Some(_), .None) => return -1,
+            (.None, .Some(_)) => return 1,
+            (.None, .None) => return if ap[i] < bp[i] { -1 } else { 1 },
+        }
+    }
+    if ap.len() < bp.len() { -1 } else { 1 }
+}
+
+fn is_newer_version(candidate: str, current: str) -> bool {
+    let .Some(c) = parse_semver(candidate) else { return false }
+    let .Some(cur) = parse_semver(current) else { return false }
+    compare_semver(c, cur) > 0
+}
+
+fn normalize_version(raw: str) -> Option<str> {
+    let .Some(v) = parse_semver(raw) else { return .None }
+    if v.pre == "" { .Some("${v.major}.${v.minor}.${v.patch}") }
+    else { .Some("${v.major}.${v.minor}.${v.patch}-${v.pre}") }
+}
+
+fn decode_hex_32(hex: str) -> Option<[u8; 32]> {
+    let clean = std.text.lower(hex.trim())
+    if clean.len() != 64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let .Ok(n) = (try std.enc.hex_decode(clean, mut out)) else { return .None }
+    if n != 32 { return .None }
+    .Some(out)
+}
+
+fn decode_sig_64(raw: [u8]) -> Option<[u8; 64]> {
+    if raw.len() == 64 {
+        let out: [u8; 64] = [0u8; 64]
+        for i in 0..64 { out[i] = raw[i] }
+        return .Some(out)
+    }
+    let text = (std.bytes.to_str(raw) ?? "").trim()
+    let clean = std.text.lower(text)
+    if clean.len() == 128 {
+        let out: [u8; 64] = [0u8; 64]
+        let .Ok(n) = (try std.enc.hex_decode(clean, mut out)) else { return .None }
+        if n == 64 { return .Some(out) }
+    }
+    .None
+}
+
+fn verify_manifest_signature(pubkey_hex: str, payload: [u8], sig_raw: [u8]) -> bool {
+    let .Some(key) = decode_hex_32(pubkey_hex) else { return false }
+    let .Some(sig) = decode_sig_64(sig_raw) else { return false }
+    std.crypto.ed25519_verify_bytes(key, payload, sig) == .Valid
+}
+
+fn validate_artifact_path(path: str) -> bool {
+    if path == "" || path.len() > 512 || path.starts_with("/") || path.contains("://") || path.contains("@") || path.contains("\\") {
+        return false
+    }
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." || !safe_part(part) { return false }
+    }
+    true
+}
+
+fn parse_and_verify_manifest(pubkey_hex: str, payload: [u8], sig_raw: [u8], expected_channel: str = UPDATE_CHANNEL) -> ReleaseManifest fails { Problem } {
+    if pubkey_hex.trim() == "" {
+        fail bad("Release signing key is not configured for this build.")
+    }
+    if !verify_manifest_signature(pubkey_hex, payload, sig_raw) {
+        fail Problem { status: 400, message: "Invalid release manifest signature." }
+    }
+    let text = std.bytes.to_str(payload) ?? ""
+    if text == "" { fail bad("Empty release manifest.") }
+    let manifest = decode<ReleaseManifest>(text)?
+    if manifest.schema != 1 { fail bad("Unsupported update manifest schema.") }
+    if manifest.channel != expected_channel { fail bad("Unexpected update channel ${manifest.channel}.") }
+    let .Some(ver) = normalize_version(manifest.version) else { fail bad("Invalid version in release manifest.") }
+    manifest.version = ver
+    if manifest.min_protocol < 1 { fail bad("Invalid protocol requirement in manifest.") }
+    if manifest.min_protocol > PROTOCOL_VERSION {
+        fail bad("Release ${manifest.version} requires protocol v${manifest.min_protocol}; upgrade manually.")
+    }
+    manifest
+}
+
+fn validate_artifact(a: ReleaseArtifact) fails { Problem } {
+    if !validate_artifact_path(a.path) { fail bad("Unsafe artifact path in release manifest.") }
+    if a.size == 0 || a.size > MAX_ARTIFACT_BYTES { fail bad("Invalid artifact size in release manifest.") }
+    if !valid_hash(a.sha256) { fail bad("Invalid artifact SHA-256 in release manifest.") }
+}
+
+fn target_artifacts(manifest: ReleaseManifest, target: str) -> ReleaseTarget fails { Problem } {
+    let .Ok(node) = (try manifest.targets.get(target)) else {
+        fail Problem { status: 404, message: "No release artifact available for $target." }
+    }
+    let info = decode<ReleaseTarget>(node.encode())?
+    validate_artifact(info.cli)?
+    if info.gui is .Some(g) { validate_artifact(g)? }
+    info
+}
+
+fn auto_update_disabled_env() -> bool needs { std.sys.Env } {
+    let raw = std.text.lower((std.sys.Env.var("TRANSFUSE_DISABLE_AUTOUPDATE") ?? "").trim())
+    raw == "1" || raw == "true" || raw == "yes"
+}
+
+fn effective_update_url() -> str needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("TRANSFUSE_UPDATE_URL") ?? UPDATE_BASE_URL).trim()
+    raw.strip_suffix("/") ?? raw.clone()
+}
+
+fn effective_update_pubkey() -> str needs { std.sys.Env } {
+    if (std.sys.Env.var("TRANSFUSE_UPDATE_URL") ?? "").trim() != "" {
+        let custom = (std.sys.Env.var("TRANSFUSE_UPDATE_PUBKEY") ?? "").trim()
+        if custom != "" { return custom }
+    }
+    UPDATE_PUBKEY_HEX.trim()
+}
+
+fn valid_update_policy(p: str) -> bool {
+    p == "notify" || p == "auto" || p == "disable"
+}
+
+fn load_update_policy(root: str) -> str needs { std.sys.Fs } {
+    let raw = (std.sys.Fs.read_text("$root/update-policy") ?? "").trim()
+    if valid_update_policy(raw) { raw } else { "notify" }
+}
+
+fn save_update_policy(root: str, policy: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !valid_update_policy(policy) { fail bad("Update policy must be notify, auto or disable.") }
+    write_file("$root/update-policy", policy)?
+}
+
+fn load_install_on_quit(root: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("$root/update-install-on-quit") ?? "").trim() == "1"
+}
+
+fn save_install_on_quit(root: str, enabled: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file("$root/update-install-on-quit", if enabled { "1" } else { "0" })?
+}
+
+fn load_dismissed_update(root: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = (std.sys.Fs.read_text("$root/update-dismissed") ?? "").trim()
+    if raw == "" { .None } else { .Some(raw) }
+}
+
+fn save_dismissed_update(root: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file("$root/update-dismissed", version.trim())?
+}
+
+fn cli_binary_name() -> str {
+    if std.os.target() is .Windows { "transfuse.exe" } else { "transfuse" }
+}
+
+fn gui_binary_name() -> str {
+    if std.os.target() is .Windows { "transfuse-gui.exe" } else { "transfuse-gui" }
+}
+
+fn detect_install_at(exe_path: str, in_container: bool) -> InstallInfo needs { std.sys.Fs, std.sys.Random } {
+    let dir = std.path.parent(exe_path) ?? "."
+    let gui_candidate = "$dir/${gui_binary_name()}"
+    let gui_path: Option<str> = if (std.sys.Fs.exists(gui_candidate) ?? false) { .Some(gui_candidate) } else { .None }
+    if in_container {
+        return InstallInfo {
+            method: "docker", cli_path: exe_path.clone(), gui_path, writable: false,
+            reason: "Running inside a container. Update by pulling a new container image."
+        }
+    }
+    if exe_path.starts_with("/opt/homebrew/") || exe_path.starts_with("/usr/local/Cellar/") || exe_path.contains("/linuxbrew/") {
+        return InstallInfo {
+            method: "homebrew", cli_path: exe_path.clone(), gui_path, writable: false,
+            reason: "Installed via Homebrew. Run: brew upgrade transfuse"
+        }
+    }
+    if exe_path.starts_with("/nix/store/") || exe_path.starts_with("/usr/bin/") || exe_path.starts_with("/bin/") || exe_path.starts_with("/usr/sbin/") {
+        return InstallInfo {
+            method: "system", cli_path: exe_path.clone(), gui_path, writable: false,
+            reason: "Managed by a system package manager. Upgrade using your package manager."
+        }
+    }
+    let writable = probe_dir_writable(dir)
+    if !writable {
+        return InstallInfo {
+            method: "readonly", cli_path: exe_path.clone(), gui_path, writable: false,
+            reason: "Install directory $dir is not writable."
+        }
+    }
+    InstallInfo { method: "self", cli_path: exe_path.clone(), gui_path, writable: true, reason: "" }
+}
+
+fn probe_dir_writable(dir: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let suffix_opt: Option<str> = try secret()
+    let suffix = suffix_opt ?? "probe"
+    let probe = "$dir/.transfuse-probe-$suffix"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), .CreateNew, 384)?
+        std.sys.Fs.close_quiet(move fd)
+        if (try std.sys.Fs.remove(probe)) is .Err(_) {}
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn is_container_env() -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows || std.os.target() is .MacOs { return false }
+    (std.sys.Fs.exists("/.dockerenv") ?? false) || (std.sys.Fs.exists("/run/.containerenv") ?? false)
+}
+
+fn detect_install() -> InstallInfo needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let raw_opt: Option<str> = try std.os.self_path()
+    let raw = raw_opt ?? ""
+    let phys_opt: Option<str> = if raw == "" { .None } else { try std.os.physical_path(raw) }
+    let resolved = phys_opt ?? raw.clone()
+    if resolved.ends_with(" (deleted)") {
+        let stripped = resolved.strip_suffix(" (deleted)") ?? ""
+        if stripped != "" && (std.sys.Fs.exists(stripped) ?? false) {
+            resolved = stripped
+        } else {
+            return InstallInfo {
+                method: "readonly", cli_path: "", writable: false,
+                reason: "Executable was replaced or removed while running. Restart transfuse and try again."
+            }
+        }
+    }
+    if resolved == "" || !(std.sys.Fs.exists(resolved) ?? false) {
+        return InstallInfo { method: "readonly", cli_path: "", writable: false, reason: "Cannot determine executable path." }
+    }
+    detect_install_at(resolved, is_container_env())
+}
+
+fn check_feed_url(url: str) fails { Problem } {
+    let .Ok(parsed) = (try http.parse_url(url)) else { fail bad("Invalid update URL.") }
+    if url.contains("@") || (parsed.scheme is .Http && !allow_http(url)) {
+        fail bad("Update URL must use HTTPS or loopback HTTP.")
+    }
+}
+
+struct FetchResponse { status: u16, body: Vec<u8>, etag: str = "" }
+
+fn fetch_small(url: str, max_bytes: u64, if_none_match: str = "") -> FetchResponse
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { Problem } {
+    check_feed_url(url)?
+    let req = http.ClientRequest.new(.Get, url)
+    req = try { req.with_header("User-Agent", "transfuse/$APP_VERSION")? } catch { _ => fail bad("Invalid header") }
+    if if_none_match != "" {
+        req = try { req.with_header("If-None-Match", if_none_match)? } catch { _ => fail bad("Invalid header") }
+    }
+    req.timeout.total_ms = 15000
+    let cfg = http.StreamConfig {
+        allow_http: allow_http(url),
+        allow_private_ips: allow_http(url),
+        max_body_bytes: .Some(max_bytes)
+    }
+    let .Ok(stream) = (try http.HttpStream.open(req, cfg)) else { fail Problem { status: 503, message: "Cannot reach update server at $url" } }
+    defer stream.close()
+    let status = stream.status()
+    let etag = stream.header("ETag") ?? ""
+    if status == 304 { return FetchResponse { status: 304, body: [], etag } }
+    if status != 200 { fail Problem { status, message: "Update server returned HTTP $status for $url" } }
+    let body = try { stream.read_all_bytes()? } catch { _ => fail bad("Incomplete response from update server.") }
+    FetchResponse { status, body, etag }
+}
+
+fn fetch_manifest(feed: FeedConfig, target_version: str = "") -> (ReleaseManifest, bool)
+needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+fails { Problem, std.sys.IoError } {
+    let base = feed.base_url.strip_suffix("/") ?? feed.base_url.clone()
+    let pubkey_hex = feed.pubkey_hex
+    let root = feed.root
+    check_feed_url(base)?
+    if target_version != "" {
+        let .Some(ver) = normalize_version(target_version) else { fail bad("Invalid version $target_version") }
+        let m_resp = fetch_small("$base/releases/v$ver/manifest.json", MAX_MANIFEST_BYTES)?
+        let s_resp = fetch_small("$base/releases/v$ver/manifest.json.sig", MAX_SIG_BYTES)?
+        let manifest = parse_and_verify_manifest(pubkey_hex, m_resp.body, s_resp.body)?
+        if manifest.version != ver { fail bad("Manifest version mismatch.") }
+        return (manifest, false)
+    }
+    let cached_etag = (std.sys.Fs.read_text("$root/update-etag") ?? "").trim()
+    let has_cache = (std.sys.Fs.exists("$root/update-cached.json") ?? false) && (std.sys.Fs.exists("$root/update-cached.sig") ?? false)
+    let req_etag = if has_cache { cached_etag.clone() } else { "" }
+    let resp = fetch_small("$base/$UPDATE_CHANNEL.json", MAX_MANIFEST_BYTES, req_etag)?
+    if resp.status == 304 && has_cache {
+        let cached_ok: Option<ReleaseManifest> = try {
+            let cached_json = std.sys.Fs.read("$root/update-cached.json")?
+            let cached_sig = std.sys.Fs.read("$root/update-cached.sig")?
+            parse_and_verify_manifest(pubkey_hex, cached_json, cached_sig)?
+        }
+        if cached_ok is .Some(manifest) { return (manifest, true) }
+        // Cache was corrupt or signed by a previous key; drop ETag and refetch unconditionally.
+        if (try std.sys.Fs.remove("$root/update-etag")) is .Err(_) {}
+        resp = fetch_small("$base/$UPDATE_CHANNEL.json", MAX_MANIFEST_BYTES, "")?
+    }
+    let sig_resp = fetch_small("$base/$UPDATE_CHANNEL.json.sig", MAX_SIG_BYTES)?
+    let manifest = parse_and_verify_manifest(pubkey_hex, resp.body, sig_resp.body)?
+    if (try write_file("$root/update-cached.json", resp.body)) is .Err(_) {}
+    if (try write_file("$root/update-cached.sig", sig_resp.body)) is .Err(_) {}
+    if resp.etag != "" { if (try write_file("$root/update-etag", resp.etag)) is .Err(_) {} }
+    (manifest, false)
+}
+
+fn write_executable_atomic(path: str, data: [u8]) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let f = std.sys.AtomicFile.create(path, 493)?
+    try {
+        f.write_all(data)?
+        if !(std.os.target() is .Windows) {
+            let raw = f.borrow_fd().raw_fd()
+            if raw >= 0 {
+                try { std.os.fchmod(raw, 493)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+            }
+        }
+    } catch { e => { std.sys.AtomicFile.abort(move f); fail e } }
+    std.sys.AtomicFile.commit_durable(move f, .Stable)?
+}
+
+fn extract_single_binary(archive_bytes: [u8], expected_name: str) -> std.bytes.Bytes fails { Problem } {
+    let invalid = bad("Invalid or unsafe update archive.")
+    let .Ok(raw) = (try std.compress.gzip.decompress(archive_bytes, MAX_ARTIFACT_BYTES)) else { fail invalid }
+    let reader = tar.Reader.with_options(tar.Options { max_entry_bytes: MAX_ARTIFACT_BYTES, validate_paths: false, skip_root_entry: false })
+    reader.push(raw)
+    reader.finish()
+    let matched = false
+    let found = false
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Ok(step) = (try reader.next()) else { fail invalid }
+        match step {
+            .Entry { header } => {
+                matched = false
+                if header.path.starts_with("/") || header.path.contains("\\") || header.path.contains("..") { fail invalid }
+                if header.kind is .Directory { continue }
+                if !(header.kind is .Regular) { fail invalid }
+                let clean = header.path.strip_prefix("./") ?? header.path.clone()
+                let parts = clean.split("/")
+                for part in parts { if !safe_part(part) { fail invalid } }
+                let leaf = parts[parts.len() - 1]
+                if leaf == expected_name && parts.len() <= 2 {
+                    if found { fail invalid }
+                    found = true
+                    matched = true
+                    out.clear()
+                }
+            },
+            .Data { at, len } => {
+                if matched { out.push_bytes(reader.buffer()[at..at+len]) }
+            },
+            .EntryEnd => { matched = false },
+            .End => break,
+            .NeedMore => fail invalid,
+        }
+    }
+    if !found || out.len() == 0 { fail bad("Archive did not contain $expected_name.") }
+    out
+}
+
+fn download_verified_artifact(url: str, artifact: ReleaseArtifact, expected_bin_name: str, dest_path: str, on_progress: (u64, u64) -> ()) -> str
+needs { http.Tls, http.HostLookup, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+fails { Problem, std.sys.IoError } {
+    check_feed_url(url)?
+    let req = http.ClientRequest.new(.Get, url)
+    req = try { req.with_header("User-Agent", "transfuse/$APP_VERSION")? } catch { _ => fail bad("Invalid header") }
+    req.timeout.total_ms = 300000
+    let cfg = http.StreamConfig {
+        allow_http: allow_http(url),
+        allow_private_ips: allow_http(url),
+        max_body_bytes: .Some(artifact.size)
+    }
+    let .Ok(stream) = (try http.HttpStream.open(req, cfg)) else { fail Problem { status: 503, message: "Cannot download $url" } }
+    defer stream.close()
+    if stream.status() != 200 { fail Problem { status: stream.status(), message: "Download failed with HTTP ${stream.status()}" } }
+    let hasher = std.crypto.Sha256.new()
+    let archive_buf = std.bytes.Bytes.new()
+    let downloaded = 0u64
+    let last_report = 0u64
+    loop {
+        let .Ok(chunk_opt) = (try stream.next_chunk()) else { fail bad("Interrupted while downloading update.") }
+        let .Some(chunk) = move chunk_opt else { break }
+        downloaded += chunk.len()
+        if downloaded > artifact.size { fail bad("Downloaded archive exceeded manifest size.") }
+        hasher.update(chunk)
+        archive_buf.push_bytes(chunk)
+        if downloaded - last_report >= 65536 || downloaded == artifact.size {
+            last_report = downloaded
+            on_progress(downloaded, artifact.size)
+        }
+    }
+    if downloaded != artifact.size { fail bad("Downloaded size mismatch (expected ${artifact.size} bytes, got $downloaded).") }
+    let actual_sha = std.enc.hex_str(hasher.finish())
+    if actual_sha != artifact.sha256 { fail bad("Update SHA-256 verification failed.") }
+    let binary = extract_single_binary(archive_buf.view_of(), expected_bin_name)?
+    let bin_sha = sha(binary.view_of())
+    write_executable_atomic(dest_path, binary.view_of())?
+    bin_sha
+}
+
+fn updates_dir(root: str) -> str { "$root/updates" }
+
+fn ensure_updates_dir(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = updates_dir(root)
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+    }
+}
+
+fn load_staged_meta(root: str) -> Option<(str, StagedMeta)> needs { std.sys.Fs } {
+    let dir = updates_dir(root)
+    let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return .None }
+    let best_dir = ""
+    let best_meta: Option<StagedMeta> = .None
+    for item in entries {
+        if !item.name.starts_with("v") { continue }
+        let candidate_dir = "$dir/${item.name}"
+        let raw = std.sys.Fs.read_text("$candidate_dir/staged.json") ?? ""
+        if raw == "" { continue }
+        let .Ok(meta) = (try decode<StagedMeta>(raw)) else { continue }
+        if !(std.sys.Fs.exists("$candidate_dir/${meta.cli_name}") ?? false) { continue }
+        if best_meta is .Some(prev) {
+            if is_newer_version(meta.version, prev.version) {
+                best_dir = candidate_dir
+                best_meta = .Some(meta)
+            }
+        } else {
+            best_dir = candidate_dir
+            best_meta = .Some(meta)
+        }
+    }
+    if best_meta is .Some(m) { .Some((best_dir, m)) } else { .None }
+}
+
+fn verify_staged_dir(stage_dir: str) -> StagedMeta needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let raw = std.sys.Fs.read_text("$stage_dir/staged.json") ?? ""
+    if raw == "" { fail bad("Missing staged update metadata.") }
+    let meta = decode<StagedMeta>(raw)?
+    let cli_bytes = std.sys.Fs.read("$stage_dir/${meta.cli_name}")?
+    if sha(cli_bytes) != meta.cli_sha256 { fail bad("Staged transfuse binary failed integrity check.") }
+    if meta.gui_name != "" && meta.gui_sha256 != "" {
+        let gui_bytes = std.sys.Fs.read("$stage_dir/${meta.gui_name}")?
+        if sha(gui_bytes) != meta.gui_sha256 { fail bad("Staged transfuse-gui binary failed integrity check.") }
+    }
+    meta
+}
+
+fn prune_old_staged(root: str, keep_version: str) needs { std.sys.Fs } {
+    let dir = updates_dir(root)
+    let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return }
+    let keep = "v$keep_version"
+    for item in entries {
+        if item.name != keep && item.name.starts_with("v") {
+            let _ = try std.sys.Fs.remove_tree("$dir/${item.name}")
+        }
+    }
+}
+
+fn stage_update(root: str, base_url: str, manifest: ReleaseManifest, target: str, include_gui: bool, on_progress: (u64, u64) -> ()) -> (str, StagedMeta)
+needs { http.Tls, http.HostLookup, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+fails { Problem, std.sys.IoError } {
+    ensure_updates_dir(root)?
+    let .Some(lock) = std.sys.Fs.try_lock_path("$root/update.lock")? else {
+        fail bad("Another update is already in progress.")
+    }
+    defer lock.release()
+    let artifacts = target_artifacts(manifest, target)?
+    if include_gui && artifacts.gui is .None {
+        fail bad("Release ${manifest.version} for $target does not include transfuse-gui; refusing partial upgrade.")
+    }
+    let base = base_url.strip_suffix("/") ?? base_url.clone()
+    let stage_dir = "${updates_dir(root)}/v${manifest.version}"
+    let want_gui = include_gui && artifacts.gui is .Some(_)
+    // Reuse valid already-staged binaries for this exact version if present.
+    let existing_opt: Option<StagedMeta> = try verify_staged_dir(stage_dir)
+    if existing_opt is .Some(existing) {
+        if existing.version == manifest.version && (!want_gui || existing.gui_sha256 != "") {
+            return (stage_dir, existing)
+        }
+    }
+    if std.sys.Fs.exists(stage_dir)? { std.sys.Fs.remove_tree(stage_dir)? }
+    std.sys.Fs.create_dir_mode(stage_dir, 448)?
+    let total_bytes = artifacts.cli.size + match artifacts.gui {
+        .Some(g) => if include_gui { g.size } else { 0u64 },
+        .None => 0u64,
+    }
+    let cli_name = cli_binary_name()
+    let cli_dest = "$stage_dir/$cli_name"
+    let cli_sha = download_verified_artifact(
+        "$base/${artifacts.cli.path}",
+        artifacts.cli,
+        cli_name,
+        cli_dest,
+        |done: u64, _: u64| { on_progress(done, total_bytes) }
+    )?
+    let gui_name = ""
+    let gui_sha = ""
+    if include_gui {
+        if artifacts.gui is .Some(g) {
+            gui_name = gui_binary_name()
+            let cli_size = artifacts.cli.size
+            gui_sha = download_verified_artifact(
+                "$base/${g.path}",
+                g,
+                gui_name,
+                "$stage_dir/$gui_name",
+                |done: u64, _: u64| { on_progress(cli_size + done, total_bytes) }
+            )?
+        }
+    }
+    let meta = StagedMeta {
+        version: manifest.version.clone(),
+        target: target.clone(),
+        cli_name,
+        cli_sha256: cli_sha,
+        gui_name,
+        gui_sha256: gui_sha,
+        notes_url: manifest.notes_url.clone(),
+        staged_at: now()
+    }
+    write_file("$stage_dir/staged.json", std.json.encode(meta))?
+    prune_old_staged(root, manifest.version)
+    (stage_dir, meta)
+}
+
+fn rename_with_retry(src: str, dst: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let attempts = 0u64
+    loop {
+        match (try std.sys.Fs.rename(src, dst)) {
+            .Ok(_) => return,
+            .Err(e) => {
+                attempts += 1
+                if attempts >= 6 { fail e }
+                std.sys.Clock.sleep(std.time.millis((100 * attempts).to_i64()))
+            },
+        }
+    }
+}
+
+fn swap_binary(staged_path: str, target_path: str) -> str
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process }
+fails { std.sys.IoError } {
+    let new_bytes = std.sys.Fs.read(staged_path)?
+    if std.os.target() is .Windows {
+        let backup = "$target_path.old-${std.sys.Process.pid()}"
+        if std.sys.Fs.exists(target_path)? {
+            rename_with_retry(target_path, backup)?
+        }
+        try { write_executable_atomic(target_path, new_bytes)? } catch { e => {
+            if std.sys.Fs.exists(backup) ?? false { let _ = try rename_with_retry(backup, target_path) }
+            fail e
+        } }
+        return backup
+    }
+    let backup = "$target_path.prev"
+    if std.sys.Fs.exists(target_path)? {
+        if std.sys.Fs.exists(backup)? { std.sys.Fs.remove(backup)? }
+        if (try std.os.link(target_path, backup)) is .Err(_) {
+            let old_bytes = std.sys.Fs.read(target_path)?
+            write_executable_atomic(backup, old_bytes)?
+        }
+    }
+    write_executable_atomic(target_path, new_bytes)?
+    backup
+}
+
+fn rollback_binary(backup_path: str, target_path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if backup_path == "" || target_path == "" || !(std.sys.Fs.exists(backup_path) ?? false) { return false }
+    if std.os.target() is .Windows {
+        if (try std.sys.Fs.remove(target_path)) is .Err(e) { std.sys.Stdio.eprintln("Rollback remove failed at ${e.path}") }
+        if (try rename_with_retry(backup_path, target_path)) is .Err(e) {
+            std.sys.Stdio.eprintln("Rollback rename failed at ${e.path}")
+            return false
+        }
+        return true
+    }
+    if (try std.sys.Fs.rename(backup_path, target_path)) is .Err(e) {
+        std.sys.Stdio.eprintln("Rollback rename failed at ${e.path}")
+        return false
+    }
+    true
+}
+
+fn cleanup_old_backups(exe_path: str) needs { std.sys.Fs } {
+    if exe_path == "" { return }
+    let dir = std.path.parent(exe_path) ?? ""
+    if dir == "" { return }
+    let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return }
+    for item in entries {
+        let name = item.name
+        if name == "transfuse.prev" || name == "transfuse-gui.prev" ||
+           name.starts_with("transfuse.exe.old-") || name.starts_with("transfuse-gui.exe.old-") {
+            if (try std.sys.Fs.remove("$dir/$name")) is .Err(_) {}
+        }
+    }
+}
+
+fn daemon_lock_held(root: str) -> bool needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.try_lock_path("$root/owner")? is .Some(lock) {
+            lock.release()
+            false
+        } else { true }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn run_version_probe(bin_path: str, args: Vec<str>) -> std.json.Value
+needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(bin_path)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 5000000000
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else {
+        fail bad("Cannot execute staged binary $bin_path.")
+    }
+    if !(out.status is .Code { code: 0 }) {
+        fail bad("Staged binary $bin_path failed version check.")
+    }
+    decode<std.json.Value>(out.stdout.trim())?
+}
+
+fn verify_staged_binaries(stage_dir: str, meta: StagedMeta)
+needs { std.sys.Process } fails { Problem } {
+    let cli_info = run_version_probe("$stage_dir/${meta.cli_name}", ["version", "--json"])?
+    let cli_ver = field(cli_info, "version")
+    let cli_target = field(cli_info, "target")
+    if cli_ver != meta.version {
+        fail bad("Staged transfuse reported version '$cli_ver' instead of '${meta.version}'.")
+    }
+    if cli_target != "" && meta.target != "" && cli_target != meta.target {
+        fail bad("Staged transfuse target '$cli_target' does not match '${meta.target}'.")
+    }
+    if meta.gui_name != "" {
+        let gui_info = run_version_probe("$stage_dir/${meta.gui_name}", ["--version", "--json"])?
+        let gui_ver = field(gui_info, "version")
+        if gui_ver != meta.version {
+            fail bad("Staged transfuse-gui reported version '$gui_ver' instead of '${meta.version}'.")
+        }
+    }
+}
+
+fn wait_pid_exit(pid: i64, timeout_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if pid <= 0 { return }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    if std.os.target() is .Linux {
+        let proc_dir = "/proc/$pid"
+        while std.sys.Clock.now() < deadline {
+            if !(std.sys.Fs.exists(proc_dir) ?? false) { return }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        return
+    }
+    if std.os.target() is .MacOs {
+        while std.sys.Clock.now() < deadline {
+            let cmd = std.sys.command("kill")
+            cmd.args = ["-0", "$pid"]
+            cmd.timeout_ns = 1000000000
+            let alive = match (try std.sys.Process.run_status(cmd)) {
+                .Ok(out) => out.status is .Code { code: 0 },
+                .Err(_) => false,
+            }
+            if !alive { return }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        return
+    }
+    // Windows: give caller time to exit; rename_with_retry handles remaining handle release.
+    std.sys.Clock.sleep(std.time.millis(400))
+}
+
+fn wait_owner_released(root: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    while std.sys.Clock.now() < deadline {
+        let acquired = try {
+            if std.sys.Fs.try_lock_path("$root/owner")? is .Some(lock) {
+                lock.release()
+                true
+            } else { false }
+        } catch { std.sys.IoError { .. } => false }
+        if acquired { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+fn spawn_detached_exec(args: Vec<str>, log: str = "") needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let cmd = std.sys.argv_command(args)
+    let output: std.sys.Stream = if log == "" { .Null } else { .File { path: log.clone(), append: true } }
+    let child = std.sys.spawn_io(cmd, .{ stdin: .Null, stdout: output, stderr: .MergeStdout, own_group: true, detached: true, reset_sigpipe: true })?
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child: handle, .. }) => {
+            std.sys.IoChild.abort(move handle)
+            fail bad("Cannot launch process.")
+        },
+    }
+}
+
+fn poll_daemon_version(root: str, expected_version: str, timeout_ms: u64) -> bool
+needs { Transport, std.sys.Clock, std.sys.Stdio } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    while std.sys.Clock.now() < deadline {
+        let status_opt: Option<std.json.Value> = try local_call(root, "daemon.status", std.json.object().finish())
+        if status_opt is .Some(status) {
+            let ver = field(status, "version")
+            if (status.get("running") ?? .Null).as_bool() == .Some(true) && (expected_version == "" || ver == expected_version) {
+                return true
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+fn daemon_is_running(root: str) -> bool needs { Transport, std.sys.Clock, std.sys.Stdio } {
+    let status_opt: Option<std.json.Value> = try local_call(root, "daemon.status", std.json.object().finish())
+    if status_opt is .Some(status) {
+        return (status.get("running") ?? .Null).as_bool() == .Some(true)
+    }
+    false
+}
+
+fn recover_daemon_after_failure(plan: ApplyPlan, mgr: str, swap_first: bool)
+needs { Transport, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if swap_first {
+        let resumed: Option<std.json.Value> = try local_call(plan.root, "daemon.cancelUpdate", std.json.object().finish())
+        if resumed is .Some(_) { return }
+    }
+    let _ = restart_managed_daemon(plan.home, plan.root, plan.cli_target, mgr)
+}
+
+fn apply_staged_update(plan: ApplyPlan) -> str
+needs { Transport, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio }
+fails { Problem, std.sys.IoError } {
+    let .Some(lock) = std.sys.Fs.try_lock_path("${plan.root}/update.lock")? else {
+        fail bad("Another update is already in progress.")
+    }
+    defer lock.release()
+    let meta = verify_staged_dir(plan.stage_dir)?
+    if plan.gui_target != "" && meta.gui_name == "" {
+        if (try std.sys.Fs.remove_tree(plan.stage_dir)) is .Err(_) {}
+        fail bad("Staged update ${meta.version} is missing transfuse-gui; refusing partial upgrade.")
+    }
+    try { verify_staged_binaries(plan.stage_dir, meta)? } catch { e => {
+        if (try std.sys.Fs.remove_tree(plan.stage_dir)) is .Err(_) {}
+        fail e
+    } }
+    let was_running = plan.restart_daemon && (daemon_lock_held(plan.root) || daemon_is_running(plan.root))
+    let mgr = detect_service_manager(plan.home, plan.cli_target)
+    let swap_first = mgr == "systemd" || mgr == "launchd"
+    if was_running {
+        let _: Option<std.json.Value> = try local_call(plan.root, "daemon.prepareUpdate", std.json.object().finish())
+        if !swap_first {
+            let _: Option<std.json.Value> = try local_call(plan.root, "daemon.stop", std.json.object().finish())
+            let _ = wait_owner_released(plan.root, 5000)
+        }
+    }
+    let cli_backup = try { swap_binary("${plan.stage_dir}/${meta.cli_name}", plan.cli_target)? } catch { e => {
+        if was_running { recover_daemon_after_failure(plan, mgr, swap_first) }
+        fail e
+    } }
+    let gui_backup = ""
+    if plan.gui_target != "" && meta.gui_name != "" && (std.sys.Fs.exists("${plan.stage_dir}/${meta.gui_name}") ?? false) {
+        gui_backup = try { swap_binary("${plan.stage_dir}/${meta.gui_name}", plan.gui_target)? } catch { e => {
+            let _ = rollback_binary(cli_backup, plan.cli_target)
+            if was_running { recover_daemon_after_failure(plan, mgr, swap_first) }
+            fail e
+        } }
+    }
+    if was_running {
+        let restarted = restart_managed_daemon(plan.home, plan.root, plan.cli_target, mgr)
+        if !restarted || !poll_daemon_version(plan.root, meta.version, 8000) {
+            let gui_ok = gui_backup == "" || rollback_binary(gui_backup, plan.gui_target)
+            let cli_ok = rollback_binary(cli_backup, plan.cli_target)
+            if (try std.sys.Fs.remove_tree(plan.stage_dir)) is .Err(_) {}
+            let _ = restart_managed_daemon(plan.home, plan.root, plan.cli_target, mgr)
+            if cli_ok && gui_ok {
+                fail bad("Updated daemon failed health check; rolled back to previous version.")
+            }
+            fail bad("Updated daemon failed health check and rollback could not restore all binaries; reinstall transfuse.")
+        }
+    }
+    if !(std.os.target() is .Windows) {
+        if cli_backup != "" && (try std.sys.Fs.remove(cli_backup)) is .Err(_) {}
+        if gui_backup != "" && (try std.sys.Fs.remove(gui_backup)) is .Err(_) {}
+    }
+    cleanup_old_backups(plan.cli_target)
+    if (try std.sys.Fs.remove_tree(plan.stage_dir)) is .Err(_) {}
+    if (try std.sys.Fs.remove("${plan.root}/update-last-error")) is .Err(_) {}
+    meta.version
+}
+
+fn spawn_apply_helper(plan: ApplyPlan, meta: StagedMeta, wait_pid: i64)
+needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let helper = "${plan.stage_dir}/${meta.cli_name}"
+    let args: Vec<str> = [helper, "__apply-update", "--staged", plan.stage_dir.clone(), "--target", plan.cli_target.clone()]
+    if wait_pid > 0 { args.push("--wait-pid"); args.push("$wait_pid") }
+    if plan.gui_target != "" { args.push("--gui"); args.push(plan.gui_target.clone()) }
+    if plan.restart_daemon { args.push("--relaunch-daemon") }
+    if plan.relaunch_gui {
+        let gui_bin = if plan.relaunch_gui_bin != "" { plan.relaunch_gui_bin.clone() } else { plan.gui_target.clone() }
+        if gui_bin != "" { args.push("--relaunch-gui-bin"); args.push(gui_bin) }
+    }
+    spawn_detached_exec(args, "${plan.root}/update.log")?
+}
+
+fn apply_helper_command(home: str, root: str, args: Vec<str>)
+needs { Transport, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio }
+fails { Problem, std.sys.IoError } {
+    let stage_dir = flag(args, "--staged")
+    let target = flag(args, "--target")
+    let gui_target = flag(args, "--gui")
+    let relaunch_gui_bin = flag(args, "--relaunch-gui-bin")
+    if relaunch_gui_bin == "" && args.contains("--relaunch-gui") { relaunch_gui_bin = gui_target.clone() }
+    let wait_pid = std.num.parse_i64(flag(args, "--wait-pid", "0")) ?? 0
+    if stage_dir == "" || target == "" { fail bad("Missing --staged or --target") }
+    wait_pid_exit(wait_pid, 5000)
+    let plan = ApplyPlan {
+        home: home.clone(),
+        root: root.clone(),
+        stage_dir,
+        cli_target: target,
+        gui_target,
+        restart_daemon: args.contains("--relaunch-daemon"),
+        relaunch_gui: relaunch_gui_bin != "",
+        relaunch_gui_bin: relaunch_gui_bin.clone()
+    }
+    let failed_msg = ""
+    try {
+        let _ = apply_staged_update(plan)?
+    } catch {
+        Problem { message, .. } => failed_msg = message,
+        std.sys.IoError { kind, path } => failed_msg = "I/O error at $path ($kind)",
+    }
+    if failed_msg != "" {
+        if (try write_file("$root/update-last-error", failed_msg)) is .Err(_) {}
+        std.sys.Stdio.eprintln("Update failed: $failed_msg")
+    }
+    if relaunch_gui_bin != "" && (std.sys.Fs.exists(relaunch_gui_bin) ?? false) {
+        let launched: Option<()> = try spawn_detached_exec([relaunch_gui_bin.clone()])
+        if launched is .None { std.sys.Stdio.eprintln("Cannot relaunch $relaunch_gui_bin") }
+    }
+    if failed_msg != "" { fail bad(failed_msg) }
+}
+
+fn cli_upgrade(home: str, root: str, args: Vec<str>)
+needs { Transport, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+fails { Problem, std.sys.IoError } {
+    let check_only = false
+    let as_json = false
+    let url_override = ""
+    let requested = ""
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            print_line("Usage: transfuse upgrade [version] [--check] [--json] [--url URL]")?
+            return
+        } else if a == "--check" {
+            check_only = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--url" {
+            if i + 1 >= args.len() { fail bad("Missing value for --url") }
+            i += 1
+            url_override = args[i].clone()
+        } else if a.starts_with("-") {
+            fail bad("Unknown option $a. Run transfuse upgrade --help for usage.")
+        } else if requested == "" {
+            requested = a.clone()
+        } else {
+            fail bad("Unexpected argument $a. Run transfuse upgrade --help for usage.")
+        }
+        i += 1
+    }
+    let info = detect_install()
+    let base_url = if url_override != "" { url_override.strip_suffix("/") ?? url_override.clone() } else { effective_update_url() }
+    let pubkey = effective_update_pubkey()
+    let target = current_target()
+    let (manifest, _) = fetch_manifest(FeedConfig { base_url: base_url.clone(), pubkey_hex: pubkey, root: root.clone() }, requested)?
+    let newer = is_newer_version(manifest.version, APP_VERSION)
+    if check_only {
+        if as_json {
+            print_line("{\"current_version\":${std.json.encode(APP_VERSION)},\"latest_version\":${std.json.encode(manifest.version)},\"update_available\":$newer,\"install_method\":${std.json.encode(info.method)},\"writable\":${info.writable},\"notes_url\":${std.json.encode(manifest.notes_url)}}")?
+        } else if newer {
+            print_line("Update available: $APP_VERSION -> ${manifest.version} (${info.method})")?
+            if !info.writable && info.reason != "" { print_line(info.reason)? }
+        } else {
+            print_line("transfuse $APP_VERSION is up to date.")?
+        }
+        return
+    }
+    if !info.writable {
+        fail bad(if info.reason != "" { info.reason } else { "Cannot self-update this installation (${info.method})." })
+    }
+    if requested == "" && !newer {
+        if as_json {
+            print_line("{\"upgraded\":false,\"current_version\":${std.json.encode(APP_VERSION)},\"latest_version\":${std.json.encode(manifest.version)}}")?
+        } else {
+            print_line("transfuse $APP_VERSION is already up to date.")?
+        }
+        return
+    }
+    let include_gui = info.gui_path is .Some(_)
+    if !as_json { print_line("Downloading transfuse ${manifest.version} ($target)...")? }
+    let (stage_dir, meta) = stage_update(root, base_url, manifest, target, include_gui, |_: u64, _: u64| {})?
+    let gui_target = info.gui_path ?? ""
+    let plan = ApplyPlan {
+        home: home.clone(),
+        root: root.clone(),
+        stage_dir,
+        cli_target: info.cli_path,
+        gui_target: gui_target.clone(),
+        restart_daemon: true,
+        relaunch_gui: false
+    }
+    if std.os.target() is .Windows {
+        plan.restart_daemon = daemon_lock_held(root) || daemon_is_running(root)
+        spawn_apply_helper(plan, meta, std.sys.Process.pid().to_i64())?
+        if as_json {
+            print_line("{\"upgraded\":true,\"pending\":true,\"from\":${std.json.encode(APP_VERSION)},\"to\":${std.json.encode(meta.version)},\"gui_upgraded\":${gui_target != "" && meta.gui_name != ""}}")?
+        } else {
+            print_line("Completing upgrade to ${meta.version} in background...")?
+        }
+        return
+    }
+    let installed = apply_staged_update(plan)?
+    let gui_upgraded = gui_target != "" && meta.gui_name != ""
+    if as_json {
+        print_line("{\"upgraded\":true,\"pending\":false,\"from\":${std.json.encode(APP_VERSION)},\"to\":${std.json.encode(installed)},\"gui_upgraded\":$gui_upgraded}")?
+    } else if gui_upgraded {
+        print_line("Upgraded transfuse and transfuse-gui: $APP_VERSION -> $installed")?
+    } else {
+        print_line("Upgraded transfuse: $APP_VERSION -> $installed")?
+    }
+}

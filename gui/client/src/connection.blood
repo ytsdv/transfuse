@@ -34,7 +34,7 @@ pub fn Connection.connect(mut c: Connection, root: str) needs { transfuse.Transp
 }
 
 pub fn Connection.subscribe(mut c: Connection) fails { transfuse.Problem } {
-    c.send("view.subscribe","{\"version\":1}")?
+    c.send("view.subscribe","{\"version\":${transfuse.PROTOCOL_VERSION}}")?
 }
 
 pub fn Connection.send(mut c: Connection, method: str, params: str = "{}", change: bool = false) fails { transfuse.Problem } {

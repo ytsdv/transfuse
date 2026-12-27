@@ -195,9 +195,151 @@ fails { sql.Error } {
     }
 }
 
+struct AppUpdateJob {
+    kind: str,
+    root: str,
+    target: str,
+    auto_stage: bool,
+    include_gui: bool,
+    dismissed: str = ""
+}
+
+struct AppUpdateEvent {
+    state: str,
+    latest: Option<str> = .None,
+    staged: Option<str> = .None,
+    notes_url: Option<str> = .None,
+    progress_bytes: u64 = 0,
+    total_bytes: u64 = 0,
+    checked_at: Option<i64> = .None,
+    error: Option<str> = .None,
+    done: bool = false
+}
+
+fn app_update_worker(jobs: std.sync.Channel<AppUpdateJob>, events: std.sync.Channel<AppUpdateEvent>)
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll } {
+    while (try jobs.recv()) is .Ok(job) {
+        let base_url = effective_update_url()
+        let pubkey = effective_update_pubkey()
+        let final_ev = try {
+            let (manifest, _) = fetch_manifest(FeedConfig { base_url: base_url.clone(), pubkey_hex: pubkey, root: job.root.clone() })?
+            let checked: Option<i64> = .Some(now())
+            let is_dismissed = job.dismissed != "" && job.dismissed == manifest.version
+            if !is_newer_version(manifest.version, APP_VERSION) {
+                AppUpdateEvent {
+                    state: "idle",
+                    latest: .Some(manifest.version),
+                    notes_url: manifest.notes_url,
+                    checked_at: checked,
+                    done: true
+                }
+            } else if job.kind == "stage" || (job.auto_stage && !is_dismissed) {
+                let ver = manifest.version.clone()
+                let notes = manifest.notes_url.clone()
+                let _ = events.try_send(AppUpdateEvent {
+                    state: "downloading",
+                    latest: .Some(ver.clone()),
+                    notes_url: notes.clone(),
+                    done: false
+                })
+                let (_, meta) = stage_update(job.root, base_url, manifest, job.target, job.include_gui, |done: u64, total: u64| {
+                    let _ = events.try_send(AppUpdateEvent {
+                        state: "downloading",
+                        latest: .Some(ver.clone()),
+                        notes_url: notes.clone(),
+                        progress_bytes: done,
+                        total_bytes: total,
+                        done: false
+                    })
+                })?
+                AppUpdateEvent {
+                    state: "staged",
+                    latest: .Some(meta.version.clone()),
+                    staged: .Some(meta.version),
+                    notes_url: meta.notes_url,
+                    checked_at: checked,
+                    done: true
+                }
+            } else {
+                AppUpdateEvent {
+                    state: "available",
+                    latest: .Some(manifest.version),
+                    notes_url: manifest.notes_url,
+                    checked_at: checked,
+                    done: true
+                }
+            }
+        } catch {
+            Problem { message, .. } => AppUpdateEvent { state: "error", checked_at: .Some(now()), error: .Some(message), done: true },
+            std.sys.IoError { path, .. } => AppUpdateEvent { state: "error", checked_at: .Some(now()), error: .Some("I/O error at $path"), done: true },
+        }
+        if events.send(move final_ev) is .Err(_) { return }
+    }
+}
+
+fn app_update_tick(mut d: Daemon, jobs: std.sync.Channel<AppUpdateJob>, events: std.sync.Channel<AppUpdateEvent>) -> bool
+needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Env } {
+    let dirty = false
+    while events.try_recv() is .Ok(ev) {
+        if ev.done { d.update_busy = false }
+        let staged_still_present = match d.app_update.staged_version {
+            .Some(sv) => match load_staged_meta(d.client.root) {
+                .Some((_, m)) => m.version == sv,
+                .None => false,
+            },
+            .None => false,
+        }
+        let staged_ver = if staged_still_present { (d.app_update.staged_version ?? "").clone() } else { "" }
+        if !staged_still_present { d.app_update.staged_version = .None }
+        if ev.checked_at is .Some(t) { d.app_update.checked_at = .Some(t) }
+        if ev.notes_url is .Some(u) { d.app_update.notes_url = .Some(u) }
+        if ev.staged is .Some(v) { d.app_update.staged_version = .Some(v) }
+        if staged_ver != "" && ev.state == "error" {
+            // Preserve a ready-to-apply staged update if a routine background re-check fails.
+            d.app_update.state = "staged"
+            d.app_update.error = .None
+        } else if staged_ver != "" && ev.state == "available" && (ev.latest ?? "") == staged_ver {
+            // Re-checking the same version that is already staged keeps the staged state intact.
+            d.app_update.state = "staged"
+            d.app_update.latest_version = .Some(staged_ver)
+            d.app_update.error = .None
+        } else if d.app_update.install_method != "self" && ev.state == "idle" {
+            d.app_update.state = "unsupported"
+            if ev.latest is .Some(v) { d.app_update.latest_version = .Some(v) }
+            d.app_update.error = optional_text(d.update_reason)
+        } else {
+            d.app_update.state = ev.state
+            if ev.latest is .Some(v) { d.app_update.latest_version = .Some(v) }
+            d.app_update.progress_bytes = ev.progress_bytes
+            d.app_update.total_bytes = ev.total_bytes
+            d.app_update.error = ev.error
+        }
+        dirty = true
+    }
+    if !d.update_busy && d.update_job != "" {
+        let info = detect_install()
+        let kind = d.update_job.clone()
+        let job = AppUpdateJob {
+            kind,
+            root: d.client.root.clone(),
+            target: current_target(),
+            auto_stage: d.app_update.policy == "auto" && !auto_update_disabled_env() && info.writable,
+            include_gui: info.gui_path is .Some(_),
+            dismissed: (d.app_update.dismissed_version ?? "").clone()
+        }
+        if jobs.try_send(move job) is .Ok(_) {
+            d.update_busy = true
+            d.update_job = ""
+            dirty = true
+        }
+    }
+    dirty
+}
+
 fn writes_state(method: str) -> bool {
     match method {
-        "agents.saveLocal" | "agents.recover" | "outbox.clear" | "skills.dismiss" | "login.redeem" | "cli.run" => true,
+        "agents.saveLocal" | "agents.recover" | "outbox.clear" | "skills.dismiss" | "login.redeem" | "cli.run" |
+        "app.checkUpdate" | "app.stageUpdate" | "app.dismissUpdate" | "app.setUpdatePolicy" | "app.applyUpdate" => true,
         _ => sync_request(method),
     }
 }
@@ -213,12 +355,14 @@ fn sync_request(method: str) -> bool {
 
 fn serve_clients(mut d: Daemon, mut peers: Vec<Peer>, mut listener: i64, mut watcher: watch.Watch,
     mut parents: Vec<str>, jobs: std.sync.Channel<Source>, checked: std.sync.Channel<CheckResult>,
+    app_jobs: std.sync.Channel<AppUpdateJob>, app_events: std.sync.Channel<AppUpdateEvent>,
     signals: std.sys.SignalWatcher, changes: std.sync.Channel<str>, polls: std.sync.Channel<LoginPoll>, results: std.sync.Channel<LoginResult>)
 needs { Junction, Vault, sql.Db, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let root = d.client.root.clone()
     let machine = d.client.session.auth.machine_id.clone()
     let next_sync = 0i64
+    let first_sync_ready = std.sys.Clock.now() + 200000000u64
     let transport = "interval"
     let next_scan = 0i64
     let claude = claude_home(d.client.home)
@@ -232,6 +376,11 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let seconds = std.num.parse_i64(std.sys.Env.var("TRANSFUSE_CHECK_INTERVAL_SECS") ?? "") ?? 1800
     let interval = if seconds > 0 && seconds <= 86400 { seconds } else { 1800 }
     let check_at = next_check(interval)
+    let app_delay_raw = std.num.parse_i64(std.sys.Env.var("TRANSFUSE_UPDATE_DELAY_SECS") ?? "") ?? 20
+    let app_delay = if app_delay_raw >= 0 && app_delay_raw <= 3600 { app_delay_raw } else { 20 }
+    let app_interval_raw = std.num.parse_i64(std.sys.Env.var("TRANSFUSE_UPDATE_INTERVAL_SECS") ?? "") ?? 14400
+    let app_interval = if app_interval_raw >= 60 && app_interval_raw <= 86400 { app_interval_raw } else { 14400 }
+    let app_check_at = now() + app_delay
     while d.client.session.auth.machine_id == machine {
         if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
         let events: Vec<watch.Event> = []
@@ -257,7 +406,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             if d.last_ok is .Some(_) { d.transport = transport.clone() }
             next_sync = 0
         }
-        if time >= next_sync && machine != "" && !d.revoked {
+        if time >= next_sync && std.sys.Clock.now() >= first_sync_ready && machine != "" && !d.revoked && !d.update_draining {
             d.running = true
             publish_view(d,mut peers,true)?
             try { refresh(mut d)? } catch {
@@ -273,12 +422,21 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             next_sync = time + if d.error is .Some(_) { 10 } else { 60 }
             dirty = true
         }
-        if machine != "" && !d.revoked && d.error is .None && d.last_ok is .Some(_) {
+        if machine != "" && !d.revoked && d.error is .None && d.last_ok is .Some(_) && !d.update_draining {
             if time >= check_at {
                 let _ = schedule_checks(mut d)?
                 check_at = next_check(interval)
             }
             if check_tick(mut d,jobs,checked)? { dirty = true }
+        }
+        if !d.update_draining {
+            if time >= app_check_at && !d.update_busy && d.update_job == "" {
+                app_check_at = now() + app_interval
+                if d.app_update.policy != "disable" && !auto_update_disabled_env() && effective_update_pubkey() != "" {
+                    d.update_job = "check"
+                }
+            }
+            if app_update_tick(mut d, app_jobs, app_events) { dirty = true }
         }
         if time >= next_scan {
             let before = if needs_view(peers,true) { std.json.encode(discoveries()?) } else { "" }
@@ -395,13 +553,23 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let c = Client { home: home.clone(), root: root.clone(), session, agents: detected(home)? }
     local_schema()?
     if c.session.auth.token != "" { use_account(c)? }
-    let d = Daemon { client: c }
+    let (initial_update, update_reason) = init_app_update(root)
+    let d = Daemon { client: c, app_update: initial_update, update_reason }
     let watcher = watch.Watch.open(watch_config())?
     defer watcher.close()
     std.sys.Fs.make_dir_all("$home/.agents/skills")?
     let _ = watcher.attach("$home/.agents")
     let parents: Vec<str> = []
     while true {
+        // Reset worker flags on session transitions so an in-flight check/download cannot wedge the new worker.
+        d.update_busy = false
+        d.update_job = ""
+        d.update_draining = false
+        if d.app_update.state == "checking" || d.app_update.state == "downloading" {
+            let (reset_update, reset_reason) = init_app_update(root)
+            d.app_update = reset_update
+            d.update_reason = reset_reason
+        }
         let channel = std.sync.Channel.new<str>(16)
         defer channel.release()
         let polls = std.sync.Channel.new<LoginPoll>(64)
@@ -412,6 +580,10 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         defer jobs.release()
         let checked = std.sync.Channel.new<CheckResult>(1)
         defer checked.release()
+        let app_jobs = std.sync.Channel.new<AppUpdateJob>(2)
+        defer app_jobs.release()
+        let app_events = std.sync.Channel.new<AppUpdateEvent>(32)
+        defer app_events.release()
         let current = d.client.session.clone()
         let since = cached_snapshot()?.seq
         scope {
@@ -421,7 +593,9 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             defer std.tasks.Task.cancel(move login)
             let checks = fork { provide { std.sys.Env.Snapshot } { check_worker(root,jobs,checked) } }
             defer std.tasks.Task.cancel(move checks)
-            serve_clients(mut d,mut peers,mut listener,mut watcher,mut parents,jobs,checked,signals,channel,polls,results)?
+            let app_updates = fork { provide { std.sys.Env.Snapshot } { app_update_worker(app_jobs,app_events) } }
+            defer std.tasks.Task.cancel(move app_updates)
+            serve_clients(mut d,mut peers,mut listener,mut watcher,mut parents,jobs,checked,app_jobs,app_events,signals,channel,polls,results)?
         }
         if current.auth.machine_id == d.client.session.auth.machine_id { return }
     }

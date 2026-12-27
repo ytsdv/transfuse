@@ -54,9 +54,14 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
 }
 
 fn run_cli(args: Vec<str>)
-needs { Junction, Vault, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup, Transport, std.tasks.Tasks, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Stdio, http.Tls, http.HostLookup }
+needs { Junction, Vault, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup, Transport, std.tasks.Tasks, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, http.Tls, http.HostLookup }
 fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } {
     let cmd = arg(args, 0)
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        if args.contains("--json") { print_line(version_json("transfuse"))? }
+        else { print_line("transfuse $APP_VERSION (${current_target()})")? }
+        return
+    }
     if cmd == "serve" { serve(args)?; return }
     if args.len() == 0 && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
         let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
@@ -65,7 +70,7 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
         return
     }
     if cmd == "" || cmd == "--help" || cmd == "help" {
-        print_line("transfuse serve | login | status | list | add | check | update | discover | adopt | dismiss | daemon | publish | import | enable | disable | agents | edit-local | outbox [list|clear] | sync [--watch] | conflicts | resolve | machines")?
+        print_line("transfuse serve | login | status | list | add | check | update | upgrade | version | discover | adopt | dismiss | daemon | publish | import | enable | disable | agents | edit-local | outbox [list|clear] | sync [--watch] | conflicts | resolve | machines")?
         return
     }
     let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
@@ -73,10 +78,18 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
     let root = "$home/.config/transfuse"
     std.sys.Fs.make_dir_all("$home/.config")?
     if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 448)? }
+    if cmd == "upgrade" {
+        cli_upgrade(home, root, args)?
+        return
+    }
+    if cmd == "__apply-update" {
+        apply_helper_command(home, root, args)?
+        return
+    }
     if cmd == "daemon" {
         match arg(args,1) {
             "status" => {
-                let status = local_call(root,"daemon.status",std.json.object().finish()) ?? decode<std.json.Value>("{\"running\":false,\"pid\":null}")?
+                let status = local_call(root,"daemon.status",std.json.object().finish()) ?? decode<std.json.Value>("{\"running\":false,\"pid\":null,\"version\":null}")?
                 print_line(status.encode())?
                 return
             },
@@ -157,14 +170,14 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
 }
 
 pub fn main() -> u8 {
-    provide { NativeVault, SystemVault, Junction, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup, std.sys.Host, Transport, std.os.Libc, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup } {
+    provide { NativeVault, SystemVault, Junction, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup, std.sys.Host, std.sys.ProcSys, Transport, std.os.Libc, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup } {
         std.sys.Process.ignore_sigpipe()
         try {
             run_cli(std.os.args())?
             0
         } catch {
             Problem { status, message } => { std.sys.Stdio.eprintln("transfuse ($status) $message"); 1 },
-            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("I/O error at $path"); 1 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("I/O error at $path ($kind)"); 1 },
             sql.Error.NotFound => { std.sys.Stdio.eprintln("Record not found"); 1 },
             std.os.Errno { .. } | http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => { std.sys.Stdio.eprintln("Cannot complete operation. Check system access."); 1 },
             err => { std.sys.Stdio.eprintln(database_message("Database", err)); 1 },

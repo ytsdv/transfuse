@@ -1,0 +1,215 @@
+namespace transfuse
+
+fn test_seed() -> [u8; 32] {
+    [
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60,
+        0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+        0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19,
+        0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60
+    ]
+}
+
+test "semver parsing, ordering and downgrade protection" {
+    assert is_newer_version("0.2.0", "0.1.0")
+    assert is_newer_version("v1.0.0", "0.9.9")
+    assert is_newer_version("0.1.0", "0.1.0-beta.1")
+    assert is_newer_version("0.1.0-beta.2", "0.1.0-beta.1")
+    assert !is_newer_version("0.1.0", "0.1.0")
+    assert !is_newer_version("0.0.9", "0.1.0")
+    assert !is_newer_version("0.1.0-rc.1", "0.1.0")
+    assert parse_semver("01.2.3") is .None
+    assert parse_semver("../1.0.0") is .None
+    assert parse_semver("1.2") is .None
+    assert normalize_version("v0.2.3") == .Some("0.2.3")
+}
+
+test "ed25519 signed release manifest verifies and rejects tampering" {
+    let seed = test_seed()
+    let pub_key = std.crypto.ed25519_public(seed)
+    let pub_hex = std.enc.hex_str(pub_key)
+    let good_hash = sha("binary")
+    let payload = "{\"schema\":1,\"channel\":\"stable\",\"version\":\"0.2.0\",\"min_protocol\":1,\"notes_url\":\"https://releases.transfuse.dstyv.lol/releases/v0.2.0\",\"targets\":{\"linux-x86_64\":{\"cli\":{\"path\":\"releases/v0.2.0/transfuse-linux-x86_64.tar.gz\",\"size\":1024,\"sha256\":\"$good_hash\"}}}}"
+    let sig_raw = std.crypto.ed25519_sign_bytes(seed, payload)
+    let sig_hex = "${std.enc.hex_str(sig_raw)}\n"
+
+    // Valid raw and hex signatures both pass.
+    let m1 = parse_and_verify_manifest(pub_hex, payload, sig_raw)?
+    assert m1.version == "0.2.0"
+    let m2 = parse_and_verify_manifest(pub_hex, payload, sig_hex)?
+    assert m2.version == "0.2.0"
+    let target = target_artifacts(m2, "linux-x86_64")?
+    assert target.cli.size == 1024 && target.cli.sha256 == good_hash && target.gui is .None
+
+    // Tampered payload fails.
+    let tampered = payload.replace("0.2.0", "0.2.1")
+    let bad_payload: Option<ReleaseManifest> = try parse_and_verify_manifest(pub_hex, tampered, sig_raw)
+    assert bad_payload is .None
+
+    // Wrong public key fails.
+    let wrong_pub = std.enc.hex_str(std.crypto.ed25519_public([7u8; 32]))
+    let bad_key: Option<ReleaseManifest> = try parse_and_verify_manifest(wrong_pub, payload, sig_raw)
+    assert bad_key is .None
+
+    // Empty public key fails.
+    let empty_key: Option<ReleaseManifest> = try parse_and_verify_manifest("", payload, sig_raw)
+    assert empty_key is .None
+
+    // Higher min_protocol fails closed.
+    let future_proto = payload.replace("\"min_protocol\":1", "\"min_protocol\":99")
+    let future_sig = std.crypto.ed25519_sign_bytes(seed, future_proto)
+    let bad_proto: Option<ReleaseManifest> = try parse_and_verify_manifest(pub_hex, future_proto, future_sig)
+    assert bad_proto is .None
+
+    // Unsafe artifact paths fail.
+    assert !validate_artifact_path("../evil.tar.gz")
+    assert !validate_artifact_path("/etc/passwd")
+    assert !validate_artifact_path("https://evil.example/a.tar.gz")
+    assert validate_artifact_path("releases/v0.2.0/transfuse-linux-x86_64.tar.gz")
+}
+
+test "install detection identifies containers, package managers and sibling GUI" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let cli = "$dir/${cli_binary_name()}"
+        let gui = "$dir/${gui_binary_name()}"
+        write_file(cli, "cli")?
+
+        let self_only = detect_install_at(cli, false)
+        assert self_only.method == "self" && self_only.writable && self_only.gui_path is .None
+
+        write_file(gui, "gui")?
+        let paired = detect_install_at(cli, false)
+        assert paired.method == "self" && paired.writable && paired.gui_path == .Some(gui.clone())
+
+        let docker = detect_install_at(cli, true)
+        assert docker.method == "docker" && !docker.writable
+
+        let brew = detect_install_at("/opt/homebrew/bin/transfuse", false)
+        assert brew.method == "homebrew" && !brew.writable && brew.reason.contains("brew upgrade")
+
+        let sys = detect_install_at("/usr/bin/transfuse", false)
+        assert sys.method == "system" && !sys.writable
+    }
+}
+
+test "update preferences, atomic binary swap and rollback work reliably" {
+    provide { std.os.Libc, std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        assert load_update_policy(root) == "notify"
+        assert !load_install_on_quit(root)
+        assert load_dismissed_update(root) is .None
+
+        save_update_policy(root, "auto")?
+        save_install_on_quit(root, true)?
+        save_dismissed_update(root, "0.2.0")?
+        assert load_update_policy(root) == "auto"
+        assert load_install_on_quit(root)
+        assert load_dismissed_update(root) == .Some("0.2.0")
+
+        let invalid_policy: Option<()> = try save_update_policy(root, "bogus")
+        assert invalid_policy is .None
+
+        let target = "$root/${cli_binary_name()}"
+        let staged = "$root/staged-bin"
+        write_executable_atomic(target, "v1-binary")?
+        write_executable_atomic(staged, "v2-binary")?
+        let backup = swap_binary(staged, target)?
+        assert (std.sys.Fs.read_text(target) ?? "") == "v2-binary"
+        assert rollback_binary(backup, target)
+        assert !rollback_binary(backup, target)
+        assert (std.sys.Fs.read_text(target) ?? "") == "v1-binary"
+    }
+}
+
+test "app update RPCs work even when signed out and expose daemon version" {
+    provide { NativeVault, SystemVault, Junction, std.os.Libc, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        local_schema()?
+        let root = tmp.path()
+        let c = Client { home: root.clone(), root: root.clone(), session: Session { url: "", auth: Credentials { machine_id: "", token: "" } }, agents: [] }
+        let d = Daemon { client: c }
+        let p = peer(9)
+
+        process_rpc(mut d, mut p, r#"{"jsonrpc":"2.0","id":1,"method":"daemon.status","params":{}}"#)?
+        let status = decode<std.json.Value>(next_frame(mut p.tx)? ?? "")?.get("result")?
+        assert field(status, "version") == APP_VERSION
+        assert number(status, "protocol_version") == PROTOCOL_VERSION
+
+        process_rpc(mut d, mut p, r#"{"jsonrpc":"2.0","id":2,"method":"app.setUpdatePolicy","params":{"policy":"auto","install_on_quit":true}}"#)?
+        let _ = next_frame(mut p.tx)?
+        assert d.app_update.policy == "auto" && d.app_update.install_on_quit
+
+        process_rpc(mut d, mut p, r#"{"jsonrpc":"2.0","id":3,"method":"app.dismissUpdate","params":{"version":"0.2.0"}}"#)?
+        let _ = next_frame(mut p.tx)?
+        assert d.app_update.dismissed_version == .Some("0.2.0")
+
+        process_rpc(mut d, mut p, r#"{"jsonrpc":"2.0","id":4,"method":"app.checkUpdate","params":{}}"#)?
+        let _ = next_frame(mut p.tx)?
+        assert d.app_update.state == "checking" && d.update_job == "check"
+
+        process_rpc(mut d, mut p, r#"{"jsonrpc":"2.0","id":5,"method":"daemon.prepareUpdate","params":{}}"#)?
+        let _ = next_frame(mut p.tx)?
+        assert d.update_draining
+
+        process_rpc(mut d, mut p, r#"{"jsonrpc":"2.0","id":6,"method":"daemon.cancelUpdate","params":{}}"#)?
+        let _ = next_frame(mut p.tx)?
+        assert !d.update_draining
+
+        let state = decode<ViewState>(view_state(d)?)?
+        assert state.session.state == "signed_out"
+        assert state.app_update.policy == "auto"
+        assert state.app_update.install_on_quit
+        assert state.app_update.dismissed_version == .Some("0.2.0")
+    }
+}
+
+test "re-checks and errors preserve staged updates and unsupported install reasons" {
+    provide { std.os.Libc, std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let stage_dir = "$root/updates/v0.2.0"
+        std.sys.Fs.make_dir_all(stage_dir)?
+        write_executable_atomic("$stage_dir/${cli_binary_name()}", "bin")?
+        let meta = StagedMeta { version: "0.2.0", target: "linux-x86_64", cli_name: cli_binary_name(), cli_sha256: sha("bin") }
+        write_file("$stage_dir/staged.json", std.json.encode(meta))?
+
+        let c = Client { home: root.clone(), root: root.clone(), session: Session { url: "", auth: Credentials { machine_id: "", token: "" } }, agents: [] }
+        let d = Daemon { client: c }
+        d.app_update.state = "staged"
+        d.app_update.latest_version = .Some("0.2.0")
+        d.app_update.staged_version = .Some("0.2.0")
+        d.update_busy = true
+
+        let jobs = std.sync.Channel.new<AppUpdateJob>(2)
+        defer jobs.release()
+        let events = std.sync.Channel.new<AppUpdateEvent>(4)
+        defer events.release()
+
+        // Failed re-check keeps staged state intact.
+        assert events.try_send(AppUpdateEvent { state: "error", error: .Some("offline"), done: true }) is .Ok(_)
+        assert app_update_tick(mut d, jobs, events)
+        assert d.app_update.state == "staged" && d.app_update.staged_version == .Some("0.2.0") && !d.update_busy
+
+        // Re-check finding same version keeps staged state intact.
+        d.update_busy = true
+        assert events.try_send(AppUpdateEvent { state: "available", latest: .Some("0.2.0"), done: true }) is .Ok(_)
+        assert app_update_tick(mut d, jobs, events)
+        assert d.app_update.state == "staged" && d.app_update.staged_version == .Some("0.2.0")
+
+        // Unsupported install preserves its explanation after up-to-date check.
+        d.app_update.install_method = "homebrew"
+        d.app_update.staged_version = .None
+        d.update_reason = "Installed via Homebrew. Run: brew upgrade transfuse"
+        assert events.try_send(AppUpdateEvent { state: "idle", latest: .Some("0.1.0"), done: true }) is .Ok(_)
+        assert app_update_tick(mut d, jobs, events)
+        assert d.app_update.state == "unsupported"
+        assert d.app_update.error == .Some("Installed via Homebrew. Run: brew upgrade transfuse")
+    }
+}

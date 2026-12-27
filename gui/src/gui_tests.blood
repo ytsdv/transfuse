@@ -951,3 +951,63 @@ test "multi-machine views pass layout lint across widths" {
         assert errors == 0
     }
 }
+
+test "app update pill, settings card and unsaved draft guard pass layout and state checks" {
+    provide { std.sys.Host } {
+        let s = sample()
+        s.conn.wire.fd = 1
+        s.daemon_version = transfuse.APP_VERSION
+        s.conn.view.app_update = transfuse.AppUpdateRow {
+            state: "staged", policy: "notify", install_on_quit: false,
+            current_version: transfuse.APP_VERSION, latest_version: .Some("0.2.0"),
+            staged_version: .Some("0.2.0"), install_method: "self"
+        }
+        // Dirty AGENTS.md draft blocks immediate restart and opens confirmation dialog.
+        s.local.text = "edited locally"
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .AppApplyUpdate, mut cmds)
+        assert s.panel == "update_dirty" && !s.applying_update
+
+        // Clean state sends app.applyUpdate with spawn:false so GUI spawns helper outside systemd cgroup.
+        s.local.text = s.local.saved.clone()
+        s.panel = ""
+        update(mut s, .AppApplyUpdate, mut cmds)
+        assert s.applying_update
+        let sent = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+        assert sent.contains("app.applyUpdate") && sent.contains("\"spawn\":false")
+        let ready_json = std.json.Value.parse(r#"{"ready":true,"helper":"/tmp/staged/transfuse","stage_dir":"/tmp/staged","cli_target":"/usr/local/bin/transfuse","gui_target":"/usr/local/bin/transfuse-gui","version":"0.2.0"}"#)?
+        reply(mut s, transfuse.client.Event { method: "app.applyUpdate", data: ready_json })
+        assert s.pending_update_launch is .Some(_)
+
+        // Layout lint across Settings and App Update dialog at regular & wide widths.
+        let errors = 0u64
+        for width in [880.0f32, 1120.0] {
+            for mode in [ui.tokens.Theme.Dark, .Light] {
+                for panel in ["", "app_update"] {
+                    let g = sample()
+                    g.width = width
+                    g.skin = Skin.of(mode)
+                    g.tab = .Settings
+                    g.conn.wire.fd = 1
+                    g.daemon_version = transfuse.APP_VERSION
+                    g.conn.view.app_update = transfuse.AppUpdateRow {
+                        state: "available", policy: "notify", install_on_quit: true,
+                        current_version: transfuse.APP_VERSION, latest_version: .Some("0.2.0"),
+                        notes_url: .Some("https://releases.transfuse.dstyv.lol/releases/v0.2.0"),
+                        install_method: "self"
+                    }
+                    if panel != "" { show(mut g, panel) }
+                    let sh = ui.FakeShell {}
+                    let w = ui.Scene.open<Msg>(256, width, 720.0)
+                    w.prefer(.Instant)
+                    let _ = w.step_with(g, mut sh, ui.OutlineText {}, scene_draw)
+                    for f in ui.lint_layout(w, .{ theme: mode, check_viewport_read: true }) {
+                        std.sys.Stdio.eprintln("$width app_update $panel ${f.rule.slug()} ${f.node}: ${f.detail}")
+                        errors += 1
+                    }
+                }
+            }
+        }
+        assert errors == 0
+    }
+}

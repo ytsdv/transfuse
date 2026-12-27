@@ -68,6 +68,7 @@ fn modal_key(mut s: App, key: tui.KeyEvent) {
     let id = quoted(s.confirm_id)
     match s.modal {
         "discard draft" => { if code == 'y' { s.handoff = "quit" }; return },
+        "discard draft for update" => { if code == 'y' { s.draft = .None; s.modal = ""; s.handoff = "apply-update" }; return },
         "approve" | "deny" => {
             if code != 'y' { return }
             action(mut s,"machines.decide","{\"id\":$id,\"decision\":\"${s.modal}\"}")
@@ -78,6 +79,43 @@ fn modal_key(mut s: App, key: tui.KeyEvent) {
             action(mut s,method,id_arg(s.confirm_id))
         },
         "invite code" => { if code == 'c' { s.copy = s.invite.clone() }; return },
+        "app update" => {
+            let u = s.conn.view.app_update
+            if code == 'c' { send(mut s,"app.checkUpdate"); return }
+            if code == 'p' {
+                let next = match u.policy { "notify" => "auto", "auto" => "disable", _ => "notify" }
+                send(mut s,"app.setUpdatePolicy","{\"policy\":${quoted(next)}}")
+                return
+            }
+            if code == 'o' {
+                send(mut s,"app.setUpdatePolicy","{\"install_on_quit\":${!u.install_on_quit}}")
+                return
+            }
+            if code == 's' && u.state == "available" {
+                if u.latest_version is .Some(ver) {
+                    send(mut s,"app.dismissUpdate","{\"version\":${quoted(ver)}}")
+                    s.modal = ""
+                }
+                return
+            }
+            if code == 'u' || code == terminal.KEY_ENTER {
+                if u.state == "staged" {
+                    if s.draft is .Some(_) { show(mut s,"discard draft for update"); return }
+                    s.modal = ""
+                    s.handoff = "apply-update"
+                    return
+                }
+                if u.state == "available" && u.install_method == "self" {
+                    send(mut s,"app.stageUpdate")
+                    return
+                }
+                if u.state == "idle" || u.state == "error" {
+                    send(mut s,"app.checkUpdate")
+                    return
+                }
+            }
+            return
+        },
         "invite" => {
             if code == '1' { s.ttl = 600; return }
             if code == '2' { s.ttl = 3600; return }
@@ -287,11 +325,16 @@ fn keypress(mut s: App, key: tui.KeyEvent) {
         return
     }
     if code == '?' { show(mut s,"help"); return }
+    if s.mismatch {
+        if code == 'R' { s.handoff = "restart-daemon" }
+        return
+    }
     if s.conn.wire.fd < 0 {
         if code == 's' { s.handoff = "start" }
         if code == 'r' { s.reconnect = s.now+2 }
         return
     }
+    if code == 'V' { show(mut s,"app update"); return }
     if s.conn.view.session.state != "ready" {
         if code == 'c' && transfuse.safe_name(s.code) { s.copy = "transfuse machines approve ${s.code}" }
         if code == 'i' { cancel_login(mut s); focus(mut s,"code") }

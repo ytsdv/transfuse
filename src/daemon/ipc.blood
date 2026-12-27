@@ -13,7 +13,12 @@ needs { Transport, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoErr
     let client = jsonrpc.Client.new()
     let .Ok((_,body)) = (try client.call(method,params)) else { fail bad("Invalid RPC request") }
     frame(mut p,body)?
-    let deadline = std.sys.Clock.now() + if method == "daemon.status" { 3000000000u64 } else { 310000000000u64 }
+    let timeout_ns: u64 = match method {
+        "daemon.status" => 2000000000u64,
+        "daemon.prepareUpdate" | "daemon.cancelUpdate" | "daemon.stop" => 5000000000u64,
+        _ => 310000000000u64,
+    }
+    let deadline = std.sys.Clock.now() + timeout_ns
     while std.sys.Clock.now() < deadline {
         pump(mut p)?
         while next_frame(mut p.rx)? is .Some(text) {

@@ -101,11 +101,29 @@ pub struct SyncRow { pub transport: str, pub seq: i64, pub last_ok: Option<i64>,
 pub struct MachineSwitch { pub machine_id: str, pub skill_id: str, pub enabled: bool }
 
 @derive(std.Json)
+pub struct AppUpdateRow {
+    pub state: str = "idle",
+    pub policy: str = "notify",
+    pub install_on_quit: bool = false,
+    pub current_version: str = "",
+    pub latest_version: Option<str> = .None,
+    pub staged_version: Option<str> = .None,
+    pub notes_url: Option<str> = .None,
+    pub install_method: str = "self",
+    pub progress_bytes: u64 = 0,
+    pub total_bytes: u64 = 0,
+    pub checked_at: Option<i64> = .None,
+    pub dismissed_version: Option<str> = .None,
+    pub error: Option<str> = .None
+}
+
+@derive(std.Json)
 pub struct ViewState {
     pub session: SessionRow, pub sync: SyncRow, pub skills: Vec<SkillRow> = [], pub targets: Vec<TargetRow> = [],
     pub discoveries: Vec<Discovery> = [], pub machines: Vec<Presence> = [], pub approvals: Vec<Approval> = [],
     pub outbox: Vec<OutboxRow> = [], pub changes: Vec<History> = [], pub conflicts: Vec<ConflictRow> = [],
-    pub machine_toggles: Vec<MachineSwitch> = []
+    pub machine_toggles: Vec<MachineSwitch> = [],
+    pub app_update: AppUpdateRow = AppUpdateRow {}
 }
 
 pub extern service Transport {

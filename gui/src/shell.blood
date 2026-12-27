@@ -42,6 +42,17 @@ fn strip(s: App, mut v: ui.View<Msg>, k: Skin) {
         ui.kit.tooltip_with(mut v,"url",v.is_hovered(id),session.hub,k.mode,.{ side: .Bottom })
         ink(mut v,"state",transport(s),.Small,k.base.muted)
         space(mut v)
+        let u = s.conn.view.app_update
+        if app_update_visible(u) {
+            if u.state == "staged" {
+                if s.applying_update { btn(mut v,"app-update","Restarting…",k,.AppApplyUpdate,true) }
+                else { commit_button(mut v,"app-update","Restart to update",k,.AppApplyUpdate) }
+            } else if u.state == "downloading" {
+                btn(mut v,"app-update","Updating… ${app_update_pct(u)}%",k,.Show("app_update"),true)
+            } else {
+                btn(mut v,"app-update","Update v${u.latest_version ?? ""}",k,.Show("app_update"))
+            }
+        }
         let search = if std.os.target() is .MacOs { "Search  ⌘K" } else { "Search  Ctrl+K" }
         ui.kit.button(mut v,"search",search,.{ kind: .Ghost, size: .Sm },k.mode,.Show("palette"))
         let busy = s.conn.view.sync.running || pending(s,"sync.run")

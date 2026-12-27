@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Package and Ed25519-sign transfuse static release feeds (zero external dependencies).
+
+Usage:
+  1) Generate a release signing keypair once:
+       python3 scripts/release.py keygen --out release.key
+     Copy the printed UPDATE_PUBKEY_HEX into gui/client/src/version.blood.
+
+  2) Package one or more platform builds into dist/:
+       python3 scripts/release.py package \\
+         --version 0.1.0 \\
+         --key release.key \\
+         --out dist \\
+         --target linux-x86_64 \\
+         --cli ./transfuse \\
+         --gui ./gui/transfuse-gui \\
+         --base-url https://transfuse-releases.dstyv.lol
+
+  3) Once all targets are packaged, promote releases/v<ver>/manifest.json to stable.json:
+       python3 scripts/release.py promote --version 0.1.0 --key release.key --out dist
+
+  4) Upload dist/releases/ first, then dist/stable.json + dist/stable.json.sig to Cloudflare R2.
+"""
+
+import argparse
+import datetime
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+
+SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$")
+
+# --- Minimal RFC 8032 Ed25519 implementation (pure Python stdlib) ---
+_B = 256
+_Q = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _Q - 2, _Q) % _Q
+_I = pow(2, (_Q - 1) // 4, _Q)
+
+
+def _xrecover(y):
+    xx = (y * y - 1) * pow(_D * y * y + 1, _Q - 2, _Q)
+    x = pow(xx, (_Q + 3) // 8, _Q)
+    if (x * x - xx) % _Q != 0:
+        x = (x * _I) % _Q
+    if x % 2 != 0:
+        x = _Q - x
+    return x
+
+
+_BY = 4 * pow(5, _Q - 2, _Q) % _Q
+_BX = _xrecover(_BY)
+_BASE = (_BX % _Q, _BY % _Q, 1, (_BX * _BY) % _Q)
+
+
+def _ed_add(p, q):
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q
+    a = ((y1 - x1) * (y2 - x2)) % _Q
+    b = ((y1 + x1) * (y2 + x2)) % _Q
+    c = (t1 * 2 * _D * t2) % _Q
+    d = (z1 * 2 * z2) % _Q
+    e = (b - a) % _Q
+    f = (d - c) % _Q
+    g = (d + c) % _Q
+    h = (b + a) % _Q
+    return ((e * f) % _Q, (g * h) % _Q, (f * g) % _Q, (e * h) % _Q)
+
+
+def _ed_mul(p, e):
+    res = (0, 1, 1, 0)
+    cur = p
+    while e > 0:
+        if e & 1:
+            res = _ed_add(res, cur)
+        cur = _ed_add(cur, cur)
+        e >>= 1
+    return res
+
+
+def _ed_encode(p):
+    x, y, z, _ = p
+    zi = pow(z, _Q - 2, _Q)
+    x = (x * zi) % _Q
+    y = (y * zi) % _Q
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_clamp(h):
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a
+
+
+def ed25519_public(seed: bytes) -> bytes:
+    assert len(seed) == 32
+    h = hashlib.sha512(seed).digest()
+    return _ed_encode(_ed_mul(_BASE, _ed_clamp(h)))
+
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    assert len(seed) == 32
+    h = hashlib.sha512(seed).digest()
+    a = _ed_clamp(h)
+    pub = _ed_encode(_ed_mul(_BASE, a))
+    r = int.from_bytes(hashlib.sha512(h[32:] + message).digest(), "little") % _L
+    R = _ed_encode(_ed_mul(_BASE, r))
+    k = int.from_bytes(hashlib.sha512(R + pub + message).digest(), "little") % _L
+    S = (r + k * a) % _L
+    return R + S.to_bytes(32, "little")
+
+
+def validate_version(raw: str) -> str:
+    version = raw.strip().lstrip("v")
+    if not SEMVER_RE.fullmatch(version):
+        raise SystemExit(f"Invalid semver version: {raw!r}")
+    return version
+
+
+def load_seed(path: Path) -> bytes:
+    raw = path.read_bytes()
+    if len(raw) == 32:
+        return raw
+    text = raw.decode("utf-8").strip()
+    if len(text) == 64:
+        return bytes.fromhex(text)
+    raise SystemExit(f"Key file {path} must be 32 raw bytes or 64 hex chars.")
+
+
+def load_seed_arg(key_path: str) -> bytes:
+    env_key = os.environ.get("RELEASE_SIGNING_KEY", "").strip()
+    if key_path == "-" or (not key_path and env_key):
+        if len(env_key) != 64:
+            raise SystemExit("RELEASE_SIGNING_KEY must be a 64-char hex Ed25519 seed.")
+        return bytes.fromhex(env_key)
+    return load_seed(Path(key_path))
+
+
+def make_tar_gz(binary_path: Path, archive_name: str, out_path: Path) -> tuple[int, str]:
+    data = binary_path.read_bytes()
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            info = tarfile.TarInfo(name=archive_name)
+            info.size = len(data)
+            info.mode = 0o755
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            tf.addfile(info, io.BytesIO(data))
+    archive_bytes = buf.getvalue()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(archive_bytes)
+    return len(archive_bytes), hashlib.sha256(archive_bytes).hexdigest()
+
+
+def cmd_keygen(args):
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    seed = os.urandom(32)
+    pub = ed25519_public(seed)
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if args.force else os.O_EXCL)
+    try:
+        fd = os.open(str(out), flags, 0o600)
+    except FileExistsError:
+        raise SystemExit(f"{out} already exists (use --force to overwrite).")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(seed.hex() + "\n")
+    os.chmod(out, 0o600)
+    print(f"Wrote private seed to {out} (mode 0600 — keep secret, never commit).")
+    print(f'UPDATE_PUBKEY_HEX = "{pub.hex()}"')
+
+
+def cmd_verify_source(args):
+    version = validate_version(args.version)
+    seed = load_seed_arg(args.key)
+    expected_pub = ed25519_public(seed).hex()
+    text = Path(args.version_file).read_text(encoding="utf-8")
+    m_ver = re.search(r'pub const APP_VERSION:\s*str\s*=\s*"([^"]*)"', text)
+    m_pub = re.search(r'pub const UPDATE_PUBKEY_HEX:\s*str\s*=\s*"([^"]*)"', text)
+    if not m_ver:
+        raise SystemExit(f"Could not find APP_VERSION in {args.version_file}")
+    if not m_pub:
+        raise SystemExit(f"Could not find UPDATE_PUBKEY_HEX in {args.version_file}")
+    actual_ver = m_ver.group(1)
+    actual_pub = m_pub.group(1).strip().lower()
+    if actual_ver != version:
+        raise SystemExit(f"APP_VERSION mismatch: source has {actual_ver!r}, tag/release expects {version!r}")
+    if not actual_pub:
+        raise SystemExit("UPDATE_PUBKEY_HEX is empty; paste the release public key into version.blood before releasing.")
+    if actual_pub != expected_pub:
+        raise SystemExit(f"UPDATE_PUBKEY_HEX ({actual_pub[:16]}...) does not match RELEASE_SIGNING_KEY ({expected_pub[:16]}...).")
+    print(f"Verified {args.version_file}: APP_VERSION={actual_ver}, UPDATE_PUBKEY_HEX={actual_pub[:16]}...")
+
+
+def verify_binary_version(binary_path: Path, expected_version: str, expected_target: str, is_gui: bool):
+    flag = ["--version", "--json"] if is_gui else ["version", "--json"]
+    out = subprocess.check_output([str(binary_path), *flag], text=True, timeout=10)
+    info = json.loads(out)
+    if info.get("version") != expected_version:
+        raise SystemExit(f"{binary_path} reported version {info.get('version')!r}, expected {expected_version!r}")
+    if info.get("target") and info.get("target") != expected_target:
+        raise SystemExit(f"{binary_path} reported target {info.get('target')!r}, expected {expected_target!r}")
+
+
+def cmd_package(args):
+    version = validate_version(args.version)
+    seed = load_seed_arg(args.key)
+    pub_hex = ed25519_public(seed).hex()
+    out_root = Path(args.out)
+    rel_dir = out_root / "releases" / f"v{version}"
+    rel_dir.mkdir(parents=True, exist_ok=True)
+
+    is_win = args.target.startswith("windows-")
+    cli_bin = "transfuse.exe" if is_win else "transfuse"
+    gui_bin = "transfuse-gui.exe" if is_win else "transfuse-gui"
+
+    cli_path = Path(args.cli)
+    if args.verify_binary:
+        verify_binary_version(cli_path, version, args.target, is_gui=False)
+
+    cli_rel = f"releases/v{version}/transfuse-{args.target}.tar.gz"
+    cli_size, cli_sha = make_tar_gz(cli_path, cli_bin, out_root / cli_rel)
+    target_entry = {
+        "cli": {"path": cli_rel, "size": cli_size, "sha256": cli_sha}
+    }
+
+    if args.gui:
+        gui_path = Path(args.gui)
+        if args.verify_binary:
+            verify_binary_version(gui_path, version, args.target, is_gui=True)
+        gui_rel = f"releases/v{version}/transfuse-gui-{args.target}.tar.gz"
+        gui_size, gui_sha = make_tar_gz(gui_path, gui_bin, out_root / gui_rel)
+        target_entry["gui"] = {"path": gui_rel, "size": gui_size, "sha256": gui_sha}
+
+    manifest_path = rel_dir / "manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    else:
+        notes_url = args.notes_url or f"{args.base_url.rstrip('/')}/releases/v{version}"
+        manifest = {
+            "schema": 1,
+            "channel": "stable",
+            "version": version,
+            "min_protocol": 1,
+            "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "notes_url": notes_url,
+            "targets": {},
+        }
+
+    manifest["targets"][args.target] = target_entry
+    payload = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    sig_hex = (ed25519_sign(seed, payload).hex() + "\n").encode("utf-8")
+
+    manifest_path.write_bytes(payload)
+    (rel_dir / "manifest.json.sig").write_bytes(sig_hex)
+
+    if args.publish_stable:
+        (out_root / "stable.json").write_bytes(payload)
+        (out_root / "stable.json.sig").write_bytes(sig_hex)
+
+    sums = []
+    for _, entry in sorted(manifest["targets"].items()):
+        for kind in ("cli", "gui"):
+            if kind in entry:
+                art = entry[kind]
+                sums.append(f"{art['sha256']}  {Path(art['path']).name}")
+    (rel_dir / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
+
+    print(f"Packaged transfuse v{version} for {args.target} (pubkey {pub_hex[:16]}...)")
+    print(f"  Manifest: {manifest_path}")
+
+
+def cmd_promote(args):
+    version = validate_version(args.version)
+    seed = load_seed_arg(args.key)
+    out_root = Path(args.out)
+    rel_dir = out_root / "releases" / f"v{version}"
+    manifest_path = rel_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise SystemExit(f"Missing {manifest_path}; run package first.")
+    payload = manifest_path.read_bytes()
+    manifest = json.loads(payload.decode("utf-8"))
+    if manifest.get("version") != version or not manifest.get("targets"):
+        raise SystemExit("Manifest is empty or has unexpected version.")
+    sig_hex = (ed25519_sign(seed, payload).hex() + "\n").encode("utf-8")
+    (rel_dir / "manifest.json.sig").write_bytes(sig_hex)
+    (out_root / "stable.json").write_bytes(payload)
+    (out_root / "stable.json.sig").write_bytes(sig_hex)
+    print(f"Promoted v{version} ({', '.join(sorted(manifest['targets']))}) to {out_root / 'stable.json'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Build and sign transfuse release feeds.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_key = sub.add_parser("keygen", help="Generate an Ed25519 signing seed")
+    p_key.add_argument("--out", required=True, help="Output seed file path")
+    p_key.add_argument("--force", action="store_true", help="Overwrite existing key file")
+    p_key.set_defaults(func=cmd_keygen)
+
+    p_ver = sub.add_parser("verify-source", help="Verify version.blood matches release version and signing key")
+    p_ver.add_argument("--version", required=True, help="Expected semver (e.g. 0.1.0)")
+    p_ver.add_argument("--key", default="", help="Ed25519 private seed file (or omit to read RELEASE_SIGNING_KEY)")
+    p_ver.add_argument("--version-file", default="gui/client/src/version.blood")
+    p_ver.set_defaults(func=cmd_verify_source)
+
+    p_pkg = sub.add_parser("package", help="Package binaries and sign release manifests")
+    p_pkg.add_argument("--version", required=True, help="Release semver (e.g. 0.1.0)")
+    p_pkg.add_argument("--key", default="", help="Ed25519 private seed file (or omit to read RELEASE_SIGNING_KEY)")
+    p_pkg.add_argument("--out", default="dist", help="Output feed directory")
+    p_pkg.add_argument("--target", required=True, help="Target triple (e.g. linux-x86_64, macos-arm64)")
+    p_pkg.add_argument("--cli", required=True, help="Path to built transfuse binary")
+    p_pkg.add_argument("--gui", default="", help="Optional path to built transfuse-gui binary")
+    p_pkg.add_argument("--base-url", default="https://transfuse-releases.dstyv.lol")
+    p_pkg.add_argument("--notes-url", default="")
+    p_pkg.add_argument("--verify-binary", action="store_true", help="Run the built binary to verify version and target")
+    p_pkg.add_argument("--publish-stable", action="store_true", help="Also write top-level stable.json + .sig immediately")
+    p_pkg.set_defaults(func=cmd_package)
+
+    p_prom = sub.add_parser("promote", help="Promote a packaged multi-target release to stable.json")
+    p_prom.add_argument("--version", required=True, help="Release semver (e.g. 0.1.0)")
+    p_prom.add_argument("--key", default="", help="Ed25519 private seed file (or omit to read RELEASE_SIGNING_KEY)")
+    p_prom.add_argument("--out", default="dist", help="Output feed directory")
+    p_prom.set_defaults(func=cmd_promote)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

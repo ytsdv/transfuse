@@ -91,6 +91,7 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
         "invite" => "Invite a machine", "add" => "Add a skill", "publish" => "Publish folder",
         "review" => "Found on this machine", "drop" => "Drop ${s.author}'s edit?",
         "leave" => "Discard conflict decisions?", "quit" => "Close without saving?", "discard" => "Discard ${s.confirmed_ids.len()} changes?",
+        "app_update" => "App update", "update_dirty" => "Restart without saving?",
         _ => "Remove $name?",
     }
     ui.kit.dialog(mut v,"dialog",true,title,k.mode,.Close) { mut v =>
@@ -98,12 +99,14 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
             "invite" => invite_dialog(s,mut v,k),
             "add" | "publish" => add_dialog(s,mut v,k),
             "review" => review_dialog(s,mut v,k),
+            "app_update" => app_update_dialog(s,mut v,k),
             _ => {
                 let warning = match s.panel {
                     "revoke" => "It stops syncing at once. Files already on it stay.",
                     "discard" => "These changes will not reach the hub.",
                     "leave" => "The conflict will stay open. You will lose your choices and edits.",
                     "quit" => "You will lose your unsaved changes.",
+                    "update_dirty" => "You have unsaved AGENTS.md or conflict edits. Save them first or discard them to restart and update.",
                     _ => "The hub version will stay in use.",
                 }
                 body(mut v,warning,k.base.text)
@@ -112,12 +115,42 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
         if s.error && s.message != "" { ink(mut v,"error",fit(s.message,46),.Small,k.danger) }
         v.row("footer",row()) { mut v =>
             space(mut v)
-            btn(mut v,"cancel",if s.panel == "invite" || s.panel == "review" { "Close" } else { "Cancel" },k,.Close)
+            btn(mut v,"cancel",if s.panel == "invite" || s.panel == "review" || s.panel == "app_update" { "Close" } else { "Cancel" },k,.Close)
             let label = match s.panel {
                 "leave" => "Discard decisions", "discard" => "Discard all", "drop" => "Drop edit", "quit" => "Close without saving",
+                "update_dirty" => "Restart anyway",
                 "revoke" => "Remove ${fit(name,20)}", _ => "",
             }
             if label != "" { ui.kit.button(mut v,"confirm",label,.{ kind: .Danger, size: .Sm },k.mode,.Confirm) }
+        }
+    }
+}
+
+fn app_update_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let u = s.conn.view.app_update
+    let target = u.staged_version ?? u.latest_version ?? ""
+    ink(mut v,"versions","Current v${transfuse.APP_VERSION}  →  Latest v$target",.Heading,k.base.text)
+    if u.state == "staged" {
+        body(mut v,"Version v$target is downloaded and verified. Restart transfuse and the sync daemon to finish updating.",k.base.text)
+    } else if u.state == "downloading" {
+        body(mut v,"Downloading and verifying v$target… ${app_update_pct(u)}%",k.base.muted)
+    } else if u.install_method != "self" {
+        body(mut v,u.error ?? "This installation is managed externally (${u.install_method}).",k.base.muted)
+    } else {
+        body(mut v,"Version v$target is available. Transfuse will verify the signed release and update both transfuse and transfuse-gui together.",k.base.text)
+    }
+    if u.notes_url is .Some(url) {
+        copy_line(mut v,"notes",url,k,46)
+    }
+    v.row("update-actions",row()) { mut v =>
+        if u.state == "available" && u.install_method == "self" {
+            btn(mut v,"skip","Skip v$target",k,.AppDismissUpdate)
+            space(mut v)
+            commit_button(mut v,"download","Download v$target",k,.AppStageUpdate)
+        } else if u.state == "staged" {
+            space(mut v)
+            if s.applying_update { btn(mut v,"restart","Restarting…",k,.AppApplyUpdate,true) }
+            else { commit_button(mut v,"restart","Restart to update",k,.AppApplyUpdate) }
         }
     }
 }

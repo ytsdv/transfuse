@@ -12,7 +12,36 @@ struct App {
     difference: str = "", scroll: u64 = 0, wrap: bool = false,
     handoff: str = "", draft: Option<Draft> = .None, resolver: transfuse.client.Resolver = transfuse.client.Resolver {},
     hub: str = "", attempt: str = "", code: str = "", expires: i64 = 0, invite: str = "",
-    ttl: i64 = 600, section: u64 = 0, copy: str = "", offset: u64 = 0
+    ttl: i64 = 600, section: u64 = 0, copy: str = "", offset: u64 = 0, mismatch: bool = false
+}
+
+fn app_update_visible(u: transfuse.AppUpdateRow) -> bool {
+    if u.state == "staged" || u.state == "downloading" { return true }
+    if u.state == "available" {
+        if u.latest_version is .Some(v) { return (u.dismissed_version ?? "") != v }
+    }
+    false
+}
+
+fn app_update_pct(u: transfuse.AppUpdateRow) -> u64 {
+    if u.total_bytes == 0 { return 0 }
+    std.num.min(100u64, u.progress_bytes * 100 / u.total_bytes)
+}
+
+fn app_update_badge(u: transfuse.AppUpdateRow, ascii: bool) -> str {
+    if u.state == "staged" {
+        let ver = u.staged_version ?? u.latest_version ?? ""
+        return if ascii { "* v$ver [V]" } else { "↻ v$ver [V]" }
+    }
+    if u.state == "downloading" {
+        let pct = app_update_pct(u)
+        return if ascii { "v $pct%" } else { "↓ $pct%" }
+    }
+    if u.state == "available" && app_update_visible(u) {
+        let ver = u.latest_version ?? ""
+        return if ascii { "^ v$ver [V]" } else { "↑ v$ver [V]" }
+    }
+    ""
 }
 
 fn value(j: std.json.Value, field: str) -> str { transfuse.field(j,field) }
@@ -132,7 +161,10 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
     let j = event.data
     if event.error != "" {
         s.message = event.error.clone()
-        if event.method == "view.subscribe" && event.code == -32007 { s.message = "Check that the app and daemon use the same version." }
+        if event.method == "view.subscribe" && event.code == -32007 {
+            s.mismatch = true
+            s.message = "Check that the app and daemon use the same version. Press R to restart daemon."
+        }
         if event.method.starts_with("agents.save") { s.message = "Draft kept. Reopen with b or e.  ${event.error}" }
         if event.method == "conflicts.resolve" && event.code == -32004 {
             s.message = "Hub changed. Check the new parts."
@@ -167,6 +199,7 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
             s.rows.clear()
         },
         "view.subscribe" | "view.changed" => {
+            s.mismatch = false
             let state = s.conn.view.session.state
             if state == "ready" {
                 if s.field == "hub" || s.field == "code" { s.field = "" }
@@ -222,6 +255,11 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
             s.toggle_machine = ""
         },
         "operation.finished" => s.message = "Applied ${event.entity}.",
+        "app.checkUpdate" => s.message = "Checking for app updates...",
+        "app.stageUpdate" => s.message = "Downloading app update...",
+        "app.dismissUpdate" => s.message = "Update skipped.",
+        "app.setUpdatePolicy" => s.message = "Update settings saved.",
+        "app.applyUpdate" => s.message = "Applying app update...",
         "login.cancel" | "" => {},
         _ => s.message = if value(j,"status") == "queued" { "Queued for sync." } else { "Done." },
     }

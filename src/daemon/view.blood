@@ -3,7 +3,34 @@ namespace transfuse
 struct Daemon {
     stop: bool = false, client: Client, transport: str = "connecting", running: bool = false,
     last_ok: Option<i64> = .None, error: Option<str> = .None, revoked: bool = false,
-    checks: Vec<str> = [], checking: str = "", retry: Map<str,i64> = Map.new<str,i64>()
+    checks: Vec<str> = [], checking: str = "", retry: Map<str,i64> = Map.new<str,i64>(),
+    app_update: AppUpdateRow = AppUpdateRow { current_version: APP_VERSION },
+    update_reason: str = "",
+    update_draining: bool = false, update_job: str = "", update_busy: bool = false
+}
+
+fn init_app_update(root: str) -> (AppUpdateRow, str) needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let info = detect_install()
+    let row = AppUpdateRow {
+        state: if info.writable { "idle" } else { "unsupported" },
+        policy: load_update_policy(root),
+        install_on_quit: load_install_on_quit(root),
+        current_version: APP_VERSION.clone(),
+        install_method: info.method.clone(),
+        dismissed_version: load_dismissed_update(root),
+        error: if info.writable { .None } else { optional_text(info.reason) }
+    }
+    if info.writable {
+        if load_staged_meta(root) is .Some((_, meta)) {
+            if is_newer_version(meta.version, APP_VERSION) {
+                row.state = "staged"
+                row.latest_version = .Some(meta.version.clone())
+                row.staged_version = .Some(meta.version)
+                row.notes_url = meta.notes_url
+            }
+        }
+    }
+    (row, info.reason)
 }
 
 fn cached_snapshot() -> Snapshot needs { sql.Db } fails { sql.Error, Problem } {
@@ -120,7 +147,8 @@ fails { sql.Error, Problem } {
     let state = if d.revoked { "revoked" } else if auth.token == "" { "signed_out" } else { "ready" }
     let result = ViewState {
         session: SessionRow { state: state.clone(), hub: c.session.url.clone(), machine_id: auth.machine_id.clone(), name: s.name.clone() },
-        sync: SyncRow { transport: d.transport.clone(), seq: s.seq, last_ok: d.last_ok, running: d.running, error: d.error.clone() }
+        sync: SyncRow { transport: d.transport.clone(), seq: s.seq, last_ok: d.last_ok, running: d.running, error: d.error.clone() },
+        app_update: d.app_update.clone()
     }
     for row in sql"SELECT * FROM outbox ORDER BY position".query_as<Pending>()? {
         result.outbox.push(OutboxRow { op_id: row.idem.clone(), subject: row.path.clone(), action: row.method.clone(),

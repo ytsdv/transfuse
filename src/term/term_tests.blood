@@ -409,3 +409,54 @@ test "audit cross-machine modals at standard sizes" {
         }
     }
 }
+
+test "app update badge, dialog, policy cycling, staged handoff and mismatch recovery" {
+    let s = fixture()
+    s.conn.view.app_update = transfuse.AppUpdateRow {
+        state: "available", policy: "notify", current_version: "0.1.0",
+        latest_version: .Some("0.2.0"), install_method: "self"
+    }
+    let frame = tui.TestApp.new<u8>(80,24)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert tui.audit_frame(frame.rt.view.decl,frame.rt.laid,frame.rt.grid).len() == 0
+    assert frame.contains("v0.2.0")
+
+    // Open app update modal with V, cycle policy, trigger stage, dismiss.
+    keypress(mut s,.{ code: 'V' })
+    assert s.modal == "app update"
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert tui.audit_frame(frame.rt.view.decl,frame.rt.laid,frame.rt.grid).len() == 0
+    assert frame.contains("Update available: v0.2.0")
+
+    keypress(mut s,.{ code: 'p' })
+    let sent_policy = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+    assert sent_policy.contains("app.setUpdatePolicy") && sent_policy.contains("\"auto\"")
+
+    keypress(mut s,.{ code: 'o' })
+    let sent_quit = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+    assert sent_quit.contains("app.setUpdatePolicy") && sent_quit.contains("\"install_on_quit\":true")
+
+    keypress(mut s,.{ code: 'u' })
+    let sent_stage = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+    assert sent_stage.contains("app.stageUpdate")
+
+    // Staged update guards dirty draft and proceeds to apply-update when confirmed.
+    s.conn.view.app_update.state = "staged"
+    s.conn.view.app_update.staged_version = .Some("0.2.0")
+    s.draft = .Some(Draft { pane: "local", text: "unsaved", base_rev: 1, local_hash: "h" })
+    keypress(mut s,.{ code: 'u' })
+    assert s.modal == "discard draft for update" && s.handoff == ""
+    keypress(mut s,.{ code: 'y' })
+    assert s.handoff == "apply-update" && s.draft is .None
+
+    // Daemon version mismatch recovery screen.
+    let m = fixture()
+    on_reply(mut m,.{ method: "view.subscribe", error: "Unsupported view version", code: -32007 })
+    assert m.mismatch
+    let mf = tui.TestApp.new<u8>(80,24)
+    let _ = mf.draw { v => draw(mut m,mut v) }
+    assert tui.audit_frame(mf.rt.view.decl,mf.rt.laid,mf.rt.grid).len() == 0
+    assert mf.contains("R restart daemon")
+    keypress(mut m,.{ code: 'R' })
+    assert m.handoff == "restart-daemon"
+}

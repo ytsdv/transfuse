@@ -196,21 +196,115 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     d.retry = Map.new<str,i64>()
 }
 
+fn app_update_rpc(mut d: Daemon, method: str, j: std.json.Value) -> str
+needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Process }
+fails { std.sys.IoError, Problem } {
+    match method {
+        "app.checkUpdate" => {
+            if !d.update_busy {
+                d.app_update.state = "checking"
+                d.app_update.error = .None
+                d.update_job = "check"
+            }
+            "{\"scheduled\":true}"
+        },
+        "app.stageUpdate" => {
+            if d.app_update.install_method != "self" {
+                fail bad(d.app_update.error ?? "Self-update is not supported for this installation.")
+            }
+            if !d.update_busy {
+                d.app_update.state = "downloading"
+                d.app_update.error = .None
+                d.app_update.progress_bytes = 0
+                d.app_update.total_bytes = 0
+                d.update_job = "stage"
+            }
+            "{\"scheduled\":true}"
+        },
+        "app.dismissUpdate" => {
+            let ver = field(j, "version", d.app_update.latest_version ?? "")
+            save_dismissed_update(d.client.root, ver)?
+            d.app_update.dismissed_version = optional_text(ver)
+            "{\"ok\":true}"
+        },
+        "app.setUpdatePolicy" => {
+            let policy = field(j, "policy")
+            if policy != "" {
+                save_update_policy(d.client.root, policy)?
+                d.app_update.policy = policy.clone()
+                if policy == "auto" && d.app_update.state == "available" && d.app_update.install_method == "self" && !d.update_busy {
+                    d.app_update.state = "downloading"
+                    d.update_job = "stage"
+                }
+            }
+            if (j.get("install_on_quit") ?? .Null).as_bool() is .Some(on_quit) {
+                save_install_on_quit(d.client.root, on_quit)?
+                d.app_update.install_on_quit = on_quit
+            }
+            "{\"ok\":true}"
+        },
+        "app.applyUpdate" => {
+            let info = detect_install()
+            if !info.writable { fail bad(if info.reason != "" { info.reason } else { "Install directory is not writable." }) }
+            let .Some((stage_dir, _)) = load_staged_meta(d.client.root) else {
+                fail bad("No staged update ready to apply.")
+            }
+            let meta = verify_staged_dir(stage_dir)?
+            let gui_target = info.gui_path ?? ""
+            if gui_target != "" && meta.gui_name == "" {
+                fail bad("Staged update ${meta.version} is missing transfuse-gui; refusing partial upgrade.")
+            }
+            let helper = "$stage_dir/${meta.cli_name}"
+            let spawn_here = (j.get("spawn") ?? .Null).as_bool() ?? true
+            if !spawn_here {
+                return "{\"ready\":true,\"helper\":${std.json.encode(helper)},\"stage_dir\":${std.json.encode(stage_dir)},\"cli_target\":${std.json.encode(info.cli_path)},\"gui_target\":${std.json.encode(gui_target)},\"version\":${std.json.encode(meta.version)}}"
+            }
+            let caller_pid = number(j, "caller_pid", 0)
+            let relaunch_gui = (j.get("relaunch_gui") ?? .Null).as_bool() ?? false
+            let relaunch_gui_bin = field(j, "relaunch_gui_bin")
+            let plan = ApplyPlan {
+                home: d.client.home.clone(),
+                root: d.client.root.clone(),
+                stage_dir,
+                cli_target: info.cli_path,
+                gui_target,
+                restart_daemon: true,
+                relaunch_gui,
+                relaunch_gui_bin
+            }
+            spawn_apply_helper(plan, meta, caller_pid)?
+            "{\"applying\":true,\"version\":${std.json.encode(meta.version)}}"
+        },
+        _ => fail Problem { status: 404, message: "Unknown method" },
+    }
+}
+
 fn dispatch_rpc(mut d: Daemon, mut p: Peer, req: jsonrpc.Request) -> str
-needs { Junction, Vault, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, Vault, sql.Db, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let method = req.method
     let j = decode<std.json.Value>(req.params ?? "{}")?
     if !j.is_object() { fail bad("Expected object parameters") }
     if method == "daemon.stop" { d.stop = true; return "{}" }
-    if method == "daemon.status" { return "{\"running\":true,\"pid\":${std.sys.Process.pid()}}" }
+    if method == "daemon.prepareUpdate" {
+        d.update_draining = true
+        return "{\"drained\":true,\"running\":${d.running},\"version\":${std.json.encode(APP_VERSION)}}"
+    }
+    if method == "daemon.cancelUpdate" {
+        d.update_draining = false
+        return "{\"drained\":false}"
+    }
+    if method == "daemon.status" {
+        return "{\"running\":true,\"pid\":${std.sys.Process.pid()},\"version\":${std.json.encode(APP_VERSION)},\"protocol_version\":$PROTOCOL_VERSION,\"target\":${std.json.encode(current_target())}}"
+    }
     if method == "view.subscribe" {
-        if number(j,"version") != 1 { fail Problem { status: 426, message: "Unsupported view version" } }
+        if number(j,"version") != PROTOCOL_VERSION { fail Problem { status: 426, message: "Unsupported view version" } }
         let state = view_state(d)?
         p.subscribed = true
         p.last = sha(state)
-        return "{\"version\":1,\"cursor\":${p.cursor},${state[1..state.len()]}"
+        return "{\"version\":$PROTOCOL_VERSION,\"cursor\":${p.cursor},${state[1..state.len()]}"
     }
+    if method.starts_with("app.") { return app_update_rpc(mut d, method, j)? }
     let op = field(j,"op_id")
     let digest = sha("$method:${j.encode()}")
     if op != "" {
@@ -249,7 +343,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 struct Receipt { op_id: str, status: str }
 
 fn process_rpc(mut d: Daemon, mut p: Peer, text: str)
-needs { Junction, Vault, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, Vault, sql.Db, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { Problem } {
     let response = RpcReply { result: "", error: .Some(jsonrpc.RpcError.invalid_request()) }
     if (try jsonrpc.parse_message(text)) is .Ok(.Request { request }) {

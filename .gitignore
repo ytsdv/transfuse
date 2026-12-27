@@ -9,6 +9,8 @@
 
 # Local dev / runtime data
 data/
+dist/
+release.key
 *.db
 *.db-wal
 *.db-shm
