@@ -1,11 +1,9 @@
 namespace transfuse
 
-fn edit(root: str, initial: str) -> str
-needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random }
-fails { std.sys.IoError, std.os.Errno, Problem } {
-    let path = "$root/edit-${secret()?}.md"
+fn edit(path: str, initial: str) -> str
+needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+fails { std.sys.IoError, Problem } {
     write_file(path, initial)?
-    defer std.sys.Fs.remove(path)?
     let editor = (std.sys.Env.var("EDITOR") ?? "vi").trim()
     if editor == "" { fail bad("Set EDITOR to an executable") }
     let words = editor.replace("\t", " ").split(" ")
@@ -15,6 +13,7 @@ fails { std.sys.IoError, std.os.Errno, Problem } {
     let child = std.sys.spawn_io(cmd,.{ stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
     let status = std.sys.IoChild.wait(move child)?
     if !(status is .Code { code: 0 }) { fail bad("Editor failed") }
+    if !std.sys.Fs.exists(path)? { fail bad("Editor removed the draft") }
     read_text(path)?
 }
 
@@ -31,7 +30,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 struct Drift { path: str, backup: str }
 
 fn agents_command(c: Client, args: Vec<str>)
-needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock }
+needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Stdio }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let base = base_text()?
     let path = "${c.root}/AGENTS.local.md"
@@ -51,19 +50,6 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             }
             let text = if args.contains("--base") { base } else if args.contains("--local") { local } else { "$base\n$local" }
             std.sys.Stdio.write_out(text)?
-        },
-        "edit-local" => {
-            write_file(path, edit(c.root, local)?)?
-            apply_docs(c)?
-        },
-        "edit-base" => {
-            if c.session.auth.role != "full" { fail forbidden() }
-            let rev = sql"SELECT max(rev) FROM docs".scalar_opt<i64>()? ?? 0
-            let text = edit(c.root, base)?
-            if text != base {
-                queue_base(rev, text)?
-                send_pending(c)?
-            }
         },
         "drift" => {
             let id = arg(args, 2)
@@ -128,24 +114,58 @@ fails { std.sys.IoError, Problem } {
 @derive(std.Json)
 struct Listing { name: str, enabled: bool, rev: i64 }
 
-fn edit_conflict(c: Client, id: str) -> str
-needs { SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process }
-fails { std.sys.IoError, std.os.Errno, Problem } {
-    let s = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?
-    for conflict in s.conflicts {
-        if conflict.conflict_id != id { continue }
-        let initial = if conflict.entity_kind == "doc" { decode<DocConflict>(conflict.detail_json)?.merged_text }
-                      else { decode<str>(conflict.incoming_json)? }
-        let content = edit(c.root, initial)?
-        for raw in content.lines() {
-            let line = raw.trim()
-            if line.starts_with("<<<<<<<") || line.starts_with("|||||||") || line.starts_with("=======") || line.starts_with(">>>>>>>") {
-                fail bad("Remove all conflict markers before you submit the edit")
-            }
+fn editor_action(args: Vec<str>) -> str {
+    let cmd = arg(args,0)
+    if cmd == "resolve" || cmd == "edit-local" { return cmd }
+    let sub = arg(args,1)
+    if cmd == "agents" && (sub == "edit-local" || sub == "edit-base") { return sub }
+    ""
+}
+
+fn editor_command(root: str, args: Vec<str>, call: (str,std.json.Value) -> std.json.Value fails E)
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio }
+fails { std.sys.IoError, std.os.Errno, Problem, E } {
+    let action = editor_action(args)
+    let path = "$root/edit-${secret()?}.md"
+    errdefer { if std.sys.Fs.exists(path) ?? false { std.sys.Stdio.eprintln("Draft kept at $path") } }
+    let op = secret()?
+    if action == "resolve" {
+        let id = arg(args,1)
+        let choice = arg(args,2).strip_prefix("--") ?? ""
+        if args.len() != 3 || !safe_name(id) || !(choice == "ours" || choice == "theirs" || choice == "edit" || choice == "abandon") {
+            fail bad("Use resolve ID with --ours, --theirs, --edit or --abandon")
         }
-        return content
+        let params = decode<std.json.Value>("{\"id\":\"$id\",\"op_id\":\"$op\"}")?
+        if choice == "abandon" { let _ = call("conflicts.abandon",params)?; return }
+        let info = call("conflicts.get",decode<std.json.Value>("{\"id\":\"$id\"}")?)?
+        params = replace_field(params,"head_rev",.from_i64(number(info,"head_rev")))?
+        params = replace_field(params,"choice",.Str { value: choice.clone() })?
+        if choice == "edit" {
+            let initial = if info.get_view("paths") is .Some(_) { (info.get("ours") ?? .Null).encode() } else { required(info,"draft")? }
+            let content = edit(path,initial)?
+            for raw in content.lines() {
+                let line = raw.trim()
+                if line.starts_with("<<<<<<<") || line.starts_with("|||||||") || line.starts_with("=======") || line.starts_with(">>>>>>>") {
+                    fail bad("Remove all conflict markers before you submit the edit")
+                }
+            }
+            params = replace_field(params,"content",.Str { value: content })?
+        }
+        let _ = call("conflicts.resolve",params)?
+        if choice != "edit" { return }
+    } else {
+        let inputs = call("agents.read",std.json.object().finish())?
+        let local = action == "edit-local"
+        if !local && field(inputs,"role") != "full" { fail forbidden() }
+        let initial = required(inputs,if local { "local" } else { "base" })?
+        let text = edit(path,initial)?
+        if text != initial {
+            let method = if local { "agents.saveLocal" } else { "agents.saveBase" }
+            let params = decode<std.json.Value>("{\"op_id\":\"$op\",\"base_rev\":${number(inputs,"base_rev")},\"local_hash\":${std.json.encode(field(inputs,"local_hash"))},\"text\":${std.json.encode(text)}}")?
+            let _ = call(method,params)?
+        }
     }
-    fail bad("No open conflict with ID $id")
+    std.sys.Fs.remove(path)?
 }
 
 fn commands(c: Client, args: Vec<str>)
@@ -197,7 +217,6 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             send_pending(c)?
         },
         "agents" => agents_command(c, args)?,
-        "edit-local" => agents_command(c, ["agents", "edit-local"])?,
         "outbox" => match id {
             "" | "list" => print_line(std.json.encode_pretty(sql"SELECT * FROM outbox ORDER BY position".query_as<Pending>()?))?,
             "clear" => {
@@ -208,16 +227,6 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         },
         "machines" => machines(c, args)?,
         "conflicts" => print_line(std.json.encode_pretty(decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?.conflicts))?,
-        "resolve" => {
-            let choice = arg(args, 2).strip_prefix("--") ?? ""
-            if args.len() != 3 || id == "" || !(choice == "ours" || choice == "theirs" || choice == "edit" || choice == "abandon") {
-                fail bad("Use resolve ID with --ours, --theirs, --edit or --abandon")
-            }
-            let action = if choice == "abandon" { "abandon" } else { "resolve" }
-            let content = if choice == "edit" { edit_conflict(c, id)? } else { "" }
-            let _ = api(c, "POST", "/conflicts/$id/$action", "{\"choice\":${std.json.encode(choice)},\"content\":${std.json.encode(content)}}")?
-            sync(c)?
-        },
         _ => fail bad("Unknown command"),
     }
 }

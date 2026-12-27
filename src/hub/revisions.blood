@@ -73,7 +73,7 @@ fails { sql.Error, std.sys.IoError, Problem } {
             conflicts.push(p.clone())
             continue
         }
-        if hash != "" { files.push(Entry { path: p.clone(), hash }) }
+        if hash != "" { files.push(Entry { path: p.clone(), hash, exec: merged_exec(a,b,c,p) }) }
     }
     if conflicts.len() == 0 {
         if (try manifest(files)) is .Ok(text) { return .Clean { value: text } }

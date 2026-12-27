@@ -35,7 +35,7 @@ fn skill_row(c: Client, s: Skill) -> SkillRow needs { sql.Db, std.sys.Fs } fails
     if s.kind != "claude_plugin" {
         let path = "${c.home}/.agents/skills/$id"
         let hash = sql"SELECT hash FROM installed WHERE path=$path".scalar_opt<str>()? ?? ""
-        applied = if enabled { hash == sha(s.manifest) } else { hash == "" }
+        applied = if enabled { hash == sha(disk_manifest(s.manifest,std.os.target() is .Windows)) } else { hash == "" }
     }
     let origin: Option<str> = .None
     let kind: Option<str> = .None

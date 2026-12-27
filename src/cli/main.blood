@@ -11,10 +11,14 @@ fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("$s\n")?
 }
 
+fn machine_name() -> str needs { std.sys.Env } {
+    std.sys.Env.hostname() ?? std.sys.Env.var("HOSTNAME") ?? "machine"
+}
+
 fn login(args: Vec<str>, root: str, url: str) -> Session
 needs { Vault, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, SyncBackend }
 fails { std.sys.IoError, std.os.Errno, Problem } {
-    let name = flag(args, "--name", std.sys.Env.var("HOSTNAME") ?? "machine")
+    let name = flag(args, "--name", machine_name())
     let code = flag(args, "--code")
     let data = enrollment_data(name,code)
     let path = if code == "" { "/pair/start" } else { "/pair/redeem" }
@@ -91,23 +95,14 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
         if cmd == "daemon" { fail bad("Daemon already running") }
         if cmd == "login" {
             let code = flag(args,"--code")
-            let name = flag(args,"--name",std.sys.Env.var("HOSTNAME") ?? "machine")
+            let name = flag(args,"--name",machine_name())
             let method = if code == "" { "login.start" } else { "login.redeem" }
             let params = decode<std.json.Value>("{\"hub\":${std.json.encode(arg(args,1))},\"name\":${std.json.encode(name)},\"code\":${std.json.encode(code)},\"op_id\":\"${secret()?}\"}")?
             let _ = local_call(root,method,params)?
             return
         }
-        let action = if cmd == "agents" { arg(args,1) } else { cmd.clone() }
-        if action == "edit-local" || action == "edit-base" {
-            let inputs = local_call(root,"agents.read",std.json.object().finish())?
-            let local = action == "edit-local"
-            let key = if local { "local" } else { "base" }
-            let initial = required(inputs,key)?
-            let text = edit(root,initial)?
-            if text == initial { return }
-            let method = if local { "agents.saveLocal" } else { "agents.saveBase" }
-            let params = decode<std.json.Value>("{\"op_id\":\"${secret()?}\",\"base_rev\":${number(inputs,"base_rev")},\"local_hash\":${std.json.encode(field(inputs,"local_hash"))},\"text\":${std.json.encode(text)}}")?
-            let _ = local_call(root,method,params)?
+        if editor_action(args) != "" {
+            editor_command(root,args,|method: str, params: std.json.Value| { local_call(root,method,params)? })?
             return
         }
         let forwarded = args.clone()
@@ -148,7 +143,16 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
     provide { sql.sqlite.Open("$root/client.db", .{}), HubHttp(c.session.url) } {
         local_schema()?
         use_account(c)?
-        commands(c, args)?
+        if editor_action(args) != "" {
+            editor_command(root,args,|method: str, params: std.json.Value| {
+                let op = field(params,"op_id")
+                let result = operation(c,method,params,op)?
+                if sql"SELECT value FROM state WHERE name=${"conflict:$op"}".scalar_opt<str>()? is .Some(id) {
+                    fail Problem { status: 422, message: "Conflict $id" }
+                }
+                if result == "" { std.json.Value.Null } else { decode<std.json.Value>(result)? }
+            })?
+        } else { commands(c,args)? }
     }
 }
 

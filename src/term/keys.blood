@@ -293,7 +293,12 @@ fn on_key(mut s: App, ev: terminal.Event, bytes: [u8]) -> tui.Action {
     }
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
-    if code == 'c' && mods == terminal.MOD_CTRL { return .Quit }
+    if code == 'c' && mods == terminal.MOD_CTRL {
+        if s.draft is .None { return .Quit }
+        s.field = ""
+        show(mut s,"discard draft")
+        return .Redraw
+    }
     keypress(mut s,tui.KeyEvent { code, mods, kind })
     if s.handoff != "" { .Quit } else { .Redraw }
 }

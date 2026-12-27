@@ -20,23 +20,30 @@ needs { Junction, sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, std.sy
     let text = skill.manifest
     let old = sql"SELECT * FROM installed WHERE path=$path".query_opt<Installed>()?
     let kind = file_kind(path)?
-    let hash = sha(text)
+    let hash = sha(disk_manifest(text,windows))
     if kind is .Some(k) {
-        let .Some(prev) = old else {
-            if !enabled { return }
-            fail bad("Unmanaged skill at $path")
-        }
+        if old is .None && !enabled { return }
+        let prev = old ?? Installed { path: path.clone(), hash: "", target: "" }
         if prev.target != "" {
             if windows {
                 if Junction.run(2,path,prev.target) == 0 { fail bad("Changed junction at $path") }
                 junction = true
             } else if !(k is .Symlink) || std.sys.Fs.read_link(path)? != prev.target { fail bad("Changed link at $path") }
-        } else if !(k is .Dir) || (windows && Junction.run(0,path,"") == 0) || sha(pack("", path)?) != prev.hash { fail bad("Changed skill at $path") }
-        if enabled && prev.target == link && (link != "" || hash == prev.hash) { return }
+            if enabled && prev.target == link { return }
+        } else {
+            let disk = if k is .Dir && (!windows || Junction.run(0,path,"") != 0) { sha(pack("",path)?) } else { "" }
+            if enabled && disk == hash {
+                if prev.hash != hash { let _ = sql"INSERT OR REPLACE INTO installed VALUES($path,$hash,'')".exec()? }
+                return
+            }
+            if old is .None { fail bad("Unmanaged skill at $path") }
+            if disk == "" || disk != prev.hash { fail bad("Changed skill at $path") }
+        }
     }
     if !enabled && old is .None { return }
-    let stage = "$path.tmp-${secret()?}"
-    let saved = "$path.old-${secret()?}"
+    std.sys.Fs.make_dir_all("$root/staging")?
+    let stage = "$root/staging/tmp-${secret()?}"
+    let saved = "$root/staging/old-${secret()?}"
     if enabled {
         std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
         if link != "" {

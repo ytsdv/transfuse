@@ -53,14 +53,15 @@ fn submit(mut s: App, text: str) {
     let local = s.handoff == "local"
     let hash = value(s.docs,"local_hash")
     let rev = num(s.docs,"base_rev")
-    s.draft = .Some(Draft { pane: s.handoff.clone(), text: text.clone() })
+    if s.draft is .Some(d) { hash = d.local_hash.clone(); rev = d.base_rev }
+    s.draft = .Some(Draft { pane: s.handoff.clone(), text: text.clone(), local_hash: hash.clone(), base_rev: rev })
     action(mut s,if local { "agents.saveLocal" } else { "agents.saveBase" },
         "{\"local_hash\":${quoted(hash)},\"base_rev\":$rev,\"text\":${quoted(text)}}")
 }
 
 pub fn run(root: str) needs { std.sys.Stdio, transfuse.Transport, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup }
 fails { transfuse.Problem, std.os.Errno } {
-    let s = App { root: root.clone(), name: std.sys.Env.var("HOSTNAME") ?? "machine",
+    let s = App { root: root.clone(), name: transfuse.machine_name(),
         conn: transfuse.client.Connection { prefix: transfuse.secret()? }, reconnect: transfuse.now()+2 }
     defer s.conn.close()
     let inbox = std.sync.Channel.new<u8>(8)
@@ -83,9 +84,12 @@ fails { transfuse.Problem, std.os.Errno } {
             if started is .Some(_) { s.reconnect = transfuse.now()+3 }
             else { s.message = "Cannot start daemon." }
         } else {
-            let edited: Option<str> = try transfuse.edit(root,editor_text(s))
-            if edited is .Some(text) { submit(mut s,text) }
-            else { s.message = "Editor failed. Check EDITOR." }
+            let path = "$root/edit-${transfuse.secret()?}.md"
+            let edited: Option<str> = try transfuse.edit(path,editor_text(s))
+            if edited is .Some(text) {
+                submit(mut s,text)
+                if (try std.sys.Fs.remove(path)) is .Err(_) { s.message = "Cannot remove $path" }
+            } else { s.message = "Editor failed. Check EDITOR and $path." }
         }
         s.handoff = ""
     }

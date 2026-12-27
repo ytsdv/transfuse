@@ -48,7 +48,10 @@ test "lock update preserves foreign data and rejects corrupt JSON" {
         let s = parse_source("team/repo","skills/demo")?
         s.skill_id = "demo"
         s.upstream_folder_hash = "abc"
+        write_file("$path.lock","")?
+        std.sys.Fs.set_times("$path.lock",.Omit,.At { value: std.time.Timestamp { ns: 1000000000 } })?
         update_lock(root,s,true)?
+        assert !std.sys.Fs.exists("$path.lock")?
         let before = read_text(path)?
         update_lock(root,s,true)?
         assert read_text(path)? == before
@@ -76,16 +79,22 @@ test "framing accepts partial UTF-8 messages and rejects oversized frames" {
 }
 
 test "service definitions quote the executable for each manager" {
-    let linux = service_file("linux","/home/test","/a b/100%")?
-    assert linux.path == "/home/test/.config/systemd/user/transfuse.service"
-    assert linux.body.contains("ExecStart=\"/a b/100%%\" daemon run") && linux.body.contains("WantedBy=default.target")
-    let mac = service_file("macos","/Users/test","/a&b")?
-    assert mac.path.ends_with("/Library/LaunchAgents/dev.transfuse.daemon.plist")
-    assert mac.body.contains("<string>/a&amp;b</string><string>daemon</string><string>run</string>")
-    let windows = service_file("windows","C:/Users/test","C:/a&b/transfuse.exe")?
-    assert windows.body.contains("<Command>C:/a&amp;b/transfuse.exe</Command><Arguments>daemon run</Arguments>")
-    assert windows.body.contains("InteractiveToken") && windows.body.contains("LeastPrivilege")
-    assert (try service_file("linux","/home/test","/x\nExecStart=bad")) is .Err(_)
+    provide { std.sys.Host } {
+        let linux = service_file("linux","/home/test","/a b/100%")?
+        assert linux.path == "/home/test/.config/systemd/user/transfuse.service"
+        assert linux.body.contains("ExecStart=\"/a b/100%%\" daemon run") && linux.body.contains("WantedBy=default.target")
+        let mac = service_file("macos","/Users/test","/a&b")?
+        assert mac.path.ends_with("/Library/LaunchAgents/dev.transfuse.daemon.plist")
+        assert mac.body.contains("<string>/a&amp;b</string><string>daemon</string><string>run</string>")
+        let windows = service_file("windows","C:/Users/test","C:/a&b/transfuse.exe")?
+        assert windows.body.contains("<Command>C:/a&amp;b/transfuse.exe</Command><Arguments>daemon run</Arguments>")
+        assert windows.body.contains("InteractiveToken") && windows.body.contains("LeastPrivilege")
+        assert (try service_file("linux","/home/test","/x\nExecStart=bad")) is .Err(_)
+        assert linux.body.contains("/home/test/.local/bin")
+        assert windows.body.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>")
+        assert windows.body.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>")
+        assert windows.body.contains("<RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>")
+    }
 }
 
 test "archive accepts links only outside the selected skill" {
@@ -142,5 +151,35 @@ test "plugin placement tracks the applied version and toggle" {
         assert !skill_row(c,skill)?.applied
         let _ = sql"DELETE FROM state".exec()?
         assert skill_row(c,skill)?.applied
+    }
+}
+
+layer ServiceManager(calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        let line = "${cmd.program} ${std.text.join(cmd.args," ")}"
+        std.sync.Shared.with_mutex(calls,|mut log: Vec<str>| { log.push(line.clone()) })
+        let code = if cmd.args.contains("bootout") { 3u8 } else { 0u8 }
+        std.sys.Output { status: .Code { code }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+test "service reinstall restarts systemd and unloads the old LaunchAgent before bootstrap" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer calls.release_mutex()
+        provide { std.sys.MemFs(), ServiceManager(calls) } {
+            for os in ["linux","macos"] {
+                configure_service(os,"/home","/old",true)?
+                std.sync.Shared.with_mutex(calls,|mut log: Vec<str>| { log.clear() })
+                configure_service(os,"/home","/new",true)?
+                let log = std.sync.Shared.with_mutex(calls,|mut lines: Vec<str>| { lines.clone() })
+                if os == "linux" {
+                    assert log == ["systemctl --user daemon-reload","systemctl --user enable --now transfuse.service","systemctl --user restart transfuse.service"]
+                } else {
+                    assert log.len() == 2 && log[0].starts_with("launchctl bootout ") && log[1].starts_with("launchctl bootstrap ")
+                }
+            }
+        }
     }
 }

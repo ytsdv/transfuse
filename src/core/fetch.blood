@@ -3,14 +3,22 @@ namespace transfuse
 struct Fetch { source: Source, manifest: str = "[]" }
 
 fn run_tool(program: str, args: Vec<str>, cwd: str = "") -> str
-needs { std.sys.Process } fails { Problem } {
+needs { std.sys.Process, std.sys.Env } fails { Problem } {
     let cmd = std.sys.command(program)
+    if program == "git" {
+        let env: Vec<str> = ["GIT_TERMINAL_PROMPT=0"]
+        for pair in std.sys.Env.vars() {
+            let (key,value) = pair
+            if key != "GIT_TERMINAL_PROMPT" { env.push("$key=$value") }
+        }
+        cmd.env = .Some(env)
+    }
     cmd.args = args.clone()
     cmd.cwd = cwd.clone()
     cmd.timeout_ns = 120000000000
     let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { fail bad("Cannot run $program") }
     if !(out.status is .Code { code: 0 }) { fail bad("$program failed. ${out.stderr.trim()}") }
-    out.stdout.trim()
+    if args.contains("-z") { out.stdout.clone() } else { out.stdout.trim() }
 }
 
 fn parse_source(raw: str, selector: str, track: str = "") -> Source fails { Problem } {
@@ -60,20 +68,20 @@ fn choose_folder(mut s: Source, paths: Vec<str>) fails { Problem } {
     if !safe_name(s.skill_id) { fail bad("Invalid skill slug") }
 }
 
-fn git_tree(dir: str, mut s: Source) -> Vec<str> needs { std.sys.Process } fails { Problem } {
+fn git_tree(dir: str, mut s: Source) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { Problem } {
     let _ = run_tool("git", ["init","-q"], dir)?
     let _ = run_tool("git", ["remote","add","--","origin",s.source_url.clone()], dir)?
     let track = if s.track_ref == "" { "HEAD" } else { s.track_ref.clone() }
     let _ = run_tool("git", ["fetch","--depth=1","--filter=blob:none","--no-tags","--","origin",track], dir)?
     s.resolved_commit = run_tool("git", ["rev-parse","FETCH_HEAD^{commit}"], dir)?
-    let tree = run_tool("git", ["ls-tree","-r","--name-only",s.resolved_commit.clone()], dir)?
+    let tree = run_tool("git", ["ls-tree","-r","-z","--name-only",s.resolved_commit.clone()], dir)?
     let paths: Vec<str> = []
-    for line in tree.lines() { if line == "SKILL.md" || line.ends_with("/SKILL.md") { paths.push(line.clone()) } }
+    for line in tree.split("\0") { if line == "SKILL.md" || line.ends_with("/SKILL.md") { paths.push(line.clone()) } }
     paths
 }
 
 fn git_fetch(root: str, source: Source, download: bool) -> Fetch
-needs { std.sys.Process, std.sys.Fs, std.sys.Random }
+needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random }
 fails { Problem, std.sys.IoError, std.os.Errno } {
     let s = source.clone()
     let dir = "$root/git-${secret()?}"
@@ -114,6 +122,7 @@ needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     reader.finish()
     let top = ""
     let path = ""
+    let exec = false
     let bytes = std.bytes.Bytes.new()
     let files: Vec<Entry> = []
     loop {
@@ -138,6 +147,9 @@ needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
                 }
                 if !(header.kind is .Regular) { fail invalid }
                 validate_path(relative)?
+                let skip = for part in relative.split("/") { if ignored_file(part) { break true } } else { false }
+                if skip { continue }
+                exec = header.mode & 73 != 0
                 path = relative
                 bytes.clear()
             },
@@ -148,7 +160,7 @@ needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
                 if path != "" {
                     let hash = sha(bytes.view_of())
                     put_blob(root, hash, bytes.view_of())?
-                    files.push(Entry { path: path.clone(), hash })
+                    files.push(Entry { path: path.clone(), hash, exec })
                 }
             },
             .End => break,
@@ -209,7 +221,7 @@ fails { Problem, std.sys.IoError, std.os.Errno } {
     let _ = parse_source(s.source_url,s.subpath,s.track_ref)?
     if s.source_kind == "vercel-skills" {
         return try { github_fetch(root, s, download)? } catch {
-            Problem { status: 401 | 403 | 404, .. } => git_fetch(root,s,download)?,
+            Problem { status: 401 | 403 | 404 | 429, .. } => git_fetch(root,s,download)?,
             _ => ?,
         }
     }
@@ -229,7 +241,7 @@ fails { Problem, std.sys.IoError, std.os.Errno } {
             let (names,_) = github_tree(mut source)?
             names
         } catch {
-            Problem { status: 401 | 403 | 404, .. } => { source.source_kind = "git"; [] },
+            Problem { status: 401 | 403 | 404 | 429, .. } => { source.source_kind = "git"; [] },
             _ => ?,
         }
     }
@@ -242,7 +254,7 @@ fails { Problem, std.sys.IoError, std.os.Errno } {
     let candidates: Vec<Candidate> = []
     for path in paths {
         let s = source.clone()
-        choose_folder(mut s,[path.clone()])?
+        if (try choose_folder(mut s,[path.clone()])) is .Err(_) { continue }
         candidates.push(Candidate { slug: s.skill_id, subpath: s.subpath })
     }
     if candidates.len() == 0 { fail bad("No skills in repository") }

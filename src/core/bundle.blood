@@ -45,7 +45,30 @@ fn manifest(files: Vec<Entry>) -> str fails { Problem } {
     }
     let ordered = files.clone()
     ordered.sort_by { a, b => a.path.cmp(b.path) }
-    std.json.encode(ordered)
+    // Keep the original hashes for manifests without executable files.
+    let entries: Vec<std.json.Value> = []
+    for f in ordered {
+        let o = std.json.object()
+        o.push("path",.Str { value: f.path.clone() })
+        o.push("hash",.Str { value: f.hash.clone() })
+        if f.exec { o.push("exec",.Bool { value: true }) }
+        entries.push(o.finish())
+    }
+    std.json.encode(entries)
+}
+
+fn disk_manifest(text: str, windows: bool) -> str {
+    if !windows { return text.clone() }
+    let files = decode<Vec<Entry>>(text) ?? []
+    for file in mut files { file.exec = false }
+    manifest(files) ?? text.clone()
+}
+
+fn ignored_file(name: str) -> bool {
+    match name {
+        ".git" | ".DS_Store" | "__pycache__" | "Thumbs.db" | ".Spotlight-V100" | ".Trashes" => true,
+        _ => false,
+    }
 }
 
 fn scan(root: str, dir: str, prefix: str, mut files: Vec<Entry>)
@@ -54,15 +77,17 @@ fails { std.sys.IoError, Problem } {
     if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { fail bad("Expected a skill directory") }
     for item in std.sys.Fs.list(dir)? {
         let name = item.name
+        if ignored_file(name) { continue }
         let path = "$dir/$name"
         let rel = "$prefix$name"
-        match std.sys.Fs.lstat(path)?.kind {
+        let stat = std.sys.Fs.lstat(path)?
+        match stat.kind {
             .Dir => scan(root, path, "$rel/", mut files)?,
             .File => {
                 let bytes = std.sys.Fs.read(path)?
                 let hash = sha(bytes)
                 if root != "" { put_blob(root, hash, bytes)? }
-                files.push(Entry { path: rel, hash })
+                files.push(Entry { path: rel, hash, exec: !(std.os.target() is .Windows) && stat.mode & 73 != 0 })
             },
             _ => fail bad("Links and special files are not allowed in bundles"),
         }
@@ -79,5 +104,13 @@ fn unpack(root: str, dir: str, text: str) needs { std.sys.Fs } fails { std.sys.I
     let files = decode<Vec<Entry>>(text)?
     let _ = manifest(files)?
     std.sys.Fs.create_dir(dir)?
-    for f in files { write_file("$dir/${f.path}", blob(root, f.hash)?)? }
+    for f in files {
+        let path = "$dir/${f.path}"
+        write_file(path,blob(root,f.hash)?)?
+        if f.exec && !(std.os.target() is .Windows) {
+            let fd = std.sys.Fs.open(path,.WriteOnlyNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd,493)?
+        }
+    }
 }

@@ -18,14 +18,15 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let path = "${c.root}/AGENTS.local.md"
     let local = read_text(path)?
     let hash = sha(local)
-    let rev = sql"SELECT max(rev) FROM docs".scalar_opt<i64>()? ?? 0
+    let rev = cached_snapshot()?.rev
     if method == "agents.read" {
-        return "{\"base\":${std.json.encode(base_text()?)},\"base_rev\":$rev,\"local\":${std.json.encode(local)},\"local_hash\":\"$hash\"}"
+        return "{\"role\":${std.json.encode(c.session.auth.role)},\"base\":${std.json.encode(base_text()?)},\"base_rev\":$rev,\"local\":${std.json.encode(local)},\"local_hash\":\"$hash\"}"
     }
     if method == "agents.saveBase" {
         if c.session.auth.role != "full" { fail forbidden() }
-        if number(j,"base_rev") != rev { fail stale() }
-        queue_base(rev,required(j,"text")?,field(j,"op_id"))?
+        let base = number(j,"base_rev")
+        if base < 0 || base > rev { fail stale() }
+        queue_base(base,required(j,"text")?,field(j,"op_id"))?
         apply_docs(c)?
         send_pending(c)?
         return ""
@@ -117,7 +118,7 @@ needs { SyncBackend } fails { Problem } {
         let draft = std.bytes.to_str(merge.bytes) ?? ""
         return "{\"head_rev\":$rev,\"base_rev\":${conflict.base_rev},\"base\":${std.json.encode(base)},\"ours\":${std.json.encode(ours)},\"theirs\":${std.json.encode(theirs)},\"path\":${std.json.encode(field(j,"path"))},\"parts\":${std.json.encode(parts(base,ours,theirs))},\"draft\":${std.json.encode(draft)},\"hunks\":${std.json.encode(hunks(theirs,draft))}}"
     }
-    fail bad("Unknown conflict")
+    fail bad("No open conflict with ID $id")
 }
 
 @derive(Copy, std.Json)

@@ -41,8 +41,21 @@ pub fn lookup(files: Vec<Entry>, path: str) -> str {
     ""
 }
 
+pub fn executable(files: Vec<Entry>, path: str) -> bool {
+    for f in files { if f.path == path { return f.exec } }
+    false
+}
+
+pub fn merged_exec(base: Vec<Entry>, ours: Vec<Entry>, theirs: Vec<Entry>, path: str) -> bool {
+    if lookup(ours,path) == "" { return executable(theirs,path) }
+    if lookup(theirs,path) == "" { return executable(ours,path) }
+    let a = executable(base,path)
+    let b = executable(ours,path)
+    if a == b { executable(theirs,path) } else { b }
+}
+
 @derive(std.Json)
-pub struct Entry { pub path: str, pub hash: str }
+pub struct Entry { pub path: str, pub hash: str, pub exec: bool = false }
 
 @derive(sql.Row, std.Json)
 pub struct Discovery { pub id: str, pub fingerprint: str, pub path: str, pub source_kind: str, pub source: str, pub plugin_id: str, pub slug: str }

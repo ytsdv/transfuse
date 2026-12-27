@@ -845,8 +845,7 @@ move between them. Lines that differ are tinted, and changed words are semibold.
 
 | Choices | Call |
 |---|---|
-| Every part from one side | `conflicts.resolve` with `choice: ours` or `theirs` |
-| Mixed, or edited | `choice: edit` with the assembled `content` |
+| All choices, including picks from one side | `conflicts.resolve` with `choice: edit` and the assembled `content`, including all clean changes |
 
 `Save` stays disabled until no part is open. If `head_rev` moved, keep the choices, reload, and mark only the parts that changed.
 

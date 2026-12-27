@@ -60,10 +60,11 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     }
     if c.session.auth.role != "full" { fail forbidden() }
     let slug = d.slug
-    if sql"SELECT count(*) FROM catalog WHERE slug=$slug".scalar<i64>()? != 0 { fail bad("Skill already in catalog") }
+    let known = sql"SELECT manifest FROM catalog WHERE slug=$slug".scalar_opt<str>()?
     let enabled = true
     let text = ""
     if d.plugin_id != "" {
+        if known is .Some(_) { fail bad("Skill already in catalog") }
         let info = plugin_info(d.plugin_id)?
         if sha(info.encode()) != fingerprint { fail stale() }
         enabled = (info.get("enabled") ?? .Null).as_bool() ?? false
@@ -73,7 +74,9 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         let lock = skill_lock(c.home)?.get("skills") ?? .Null
         let meta = if d.path == "${c.home}/.agents/skills/$slug" { lock.get(slug) ?? .Null } else { std.json.Value.Null }
         if sha("$text:${meta.encode()}") != fingerprint { fail stale() }
-        if d.source_kind == "custom" { publish_dir(c,d.path,slug)? }
+        if known is .Some(existing) {
+            if disk_manifest(existing,std.os.target() is .Windows) != text { fail bad("Skill already in catalog with different content") }
+        } else if d.source_kind == "custom" { publish_dir(c,d.path,slug)? }
         else {
             let folder = field(meta,"skillPath").strip_suffix("/SKILL.md") ?? ""
             let s = parse_source(d.source,folder,field(meta,"ref"))?
@@ -85,8 +88,8 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     }
     sync(c)?
     if d.path != "" {
-        if pack("",d.path)? != text || load_skill(slug)?.manifest != text { fail stale() }
-        let _ = sql"INSERT INTO installed VALUES(${d.path},${sha(text)},'')".exec()?
+        if pack("",d.path)? != text || disk_manifest(load_skill(slug)?.manifest,std.os.target() is .Windows) != text { fail stale() }
+        let _ = sql"INSERT OR IGNORE INTO installed VALUES(${d.path},${sha(text)},'')".exec()?
         if d.path == "${c.home}/.agents/skills/$slug" {
             for agent in c.agents {
                 if !(agent.skill_placement is .SymlinkToCanonical) || agent.reserved_entries.contains(slug) { continue }

@@ -165,3 +165,60 @@ test "machine color follows mode, depth and the neutral fallback" {
         assert pen.attributes == ui.tokens.ATTR_BOLD && pen.foreground.is_default()
     }
 }
+
+test "one side of a conflict keeps clean edits from the other side" {
+    let s = fixture()
+    let parts = transfuse.parts("a\nsame\nb","mine\nsame\nb","hub\nsame\nnew")
+    let data = std.json.Value.parse("{\"head_rev\":3,\"parts\":${std.json.encode(parts)}}")?
+    receive_parts(mut s,.{ method: "conflicts.get", entity: "j", data })
+    transfuse.client.choose(mut s.resolver,"ours")
+    let doc = std.json.Value.parse(transfuse.client.resolution(s.resolver) ?? "")?
+    assert value(doc,"choice") == "edit" && value(doc,"content") == "mine\nsame\nnew"
+
+    let index = std.json.Value.parse(r#"{"head_rev":4,"paths":["SKILL.md","icon"],"conflicting_paths":["SKILL.md"],"base":[{"path":"SKILL.md","hash":"a"}],"ours":[{"path":"SKILL.md","hash":"b"},{"path":"icon","hash":"new"}],"theirs":[{"path":"SKILL.md","hash":"c"}]}"#)?
+    receive_parts(mut s,.{ method: "conflicts.get", entity: "j", data: index })
+    let file = std.json.Value.parse(r#"{"head_rev":4,"path":"SKILL.md","parts":[{"ours":"mine","theirs":"hub"}]}"#)?
+    receive_parts(mut s,.{ method: "conflicts.file", entity: "j", data: file })
+    transfuse.client.choose(mut s.resolver,"theirs")
+    let bundle = std.json.Value.parse(transfuse.client.resolution(s.resolver) ?? "")?
+    let files = bundle.get("content") ?? .Null
+    assert value(bundle,"choice") == "edit" && files.len() == 2
+    assert value(files.at(0) ?? .Null,"text") == "hub"
+    assert value(files.at(1) ?? .Null,"hash") == "new"
+}
+
+test "draft retry keeps both original save guards and Ctrl-C asks before discard" {
+    for pane in ["base","local"] {
+        let s = fixture()
+        s.handoff = pane.clone()
+        submit(mut s,"draft")
+        let _ = transfuse.next_frame(mut s.conn.wire.tx)?
+        s.docs = std.json.Value.parse(r#"{"base":"changed","base_rev":2,"local":"other","local_hash":"def"}"#)?
+        submit(mut s,"revised")
+        let retry = std.json.Value.parse(transfuse.next_frame(mut s.conn.wire.tx)? ?? "")?.get("params") ?? .Null
+        assert num(retry,"base_rev") == 1 && value(retry,"local_hash") == "abc"
+        s.handoff = ""
+        assert on_key(mut s,.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS },"") is .Redraw
+        assert s.modal == "discard draft"
+        keypress(mut s,.{ code: 'y' })
+        assert s.handoff == "quit"
+    }
+}
+
+test "a skill inserted before the selection does not receive the toggle" {
+    let s = fixture()
+    select_rows(mut s)
+    s.conn.view.skills.push(s.conn.view.skills[0].clone())
+    s.conn.view.skills[0].id = "added"
+    on_reply(mut s,.{ method: "view.changed" })
+    keypress(mut s,.{ code: ' ' })
+    assert s.conn.pending[s.conn.pending.len()-1].entity == "review"
+}
+
+test "subscription errors preserve the daemon message except for a version mismatch" {
+    let s = fixture()
+    on_reply(mut s,.{ method: "view.subscribe", error: "Cannot read file", code: -32603 })
+    assert s.message == "Cannot read file"
+    on_reply(mut s,.{ method: "view.subscribe", error: "Unsupported", code: -32007 })
+    assert s.message.contains("same version")
+}

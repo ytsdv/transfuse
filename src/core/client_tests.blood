@@ -260,3 +260,178 @@ test "desktop stores a key reference and falls back on a failed write" {
         }
     }
 }
+
+test "legacy manifest entries are not executable" {
+    let entry = decode<Entry>(r#"{"path":"SKILL.md","hash":"a"}"#)?
+    assert !entry.exec
+    let script = Entry { path: "SKILL.md", hash: sha("text"), exec: true }
+    let text = manifest([script.clone()])?
+    assert disk_manifest(text,false) == text
+    script.exec = false
+    assert disk_manifest(text,true) == manifest([script])?
+}
+
+fn test_client(home: str) -> Client {
+    let auth = Credentials { machine_id: "one", role: "full", token: "secret" }
+    Client { home: home.clone(), root: "$home/config", agents: [], session: Session { url: "loop", auth } }
+}
+
+layer StaticHub(response: Reply): SyncBackend {
+    fn send(_r: Call) -> Reply { response.clone() }
+}
+
+test "proxy HTML leaves the original request available for retry" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        local_schema()?
+        let c = test_client("/home")
+        queue_base(2,"pending","keep")?
+        for status in [403u16,404u16] {
+            provide { StaticHub(reply(status,"<html>Unavailable</html>")) } {
+                let sent: Option<()> = try flush(c)
+                assert sent is .None
+                let row = sql"SELECT * FROM outbox".query_one<Pending>()?
+                assert row.idem == "keep" && row.error == "" && row.next_retry is .Some(_)
+            }
+        }
+        provide { StaticHub(reply(200,"{}")) } { flush(c)? }
+        assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
+    }
+}
+
+test "snapshot rollback uses the restored document and preserves a pending toggle" {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory, Offline } {
+        local_schema()?
+        let c = test_client("/home")
+        use_account(c)?
+        let s = cached_snapshot()?
+        s.rev = 7
+        s.text = "later"
+        s.skills.push(Skill { skill_id: "one", slug: "one", kind: "custom", rev: 0, manifest: "[]", title: "" })
+        cache_snapshot(c,s)?
+        set_enabled(c,"one",true)?
+        s.rev = 2
+        s.text = "restored"
+        s.toggles.push(Toggle { skill_id: "one", enabled: 0, client_seq: 2 })
+        cache_snapshot(c,s)?
+        let inputs = decode<std.json.Value>(agents_rpc(c,"agents.read",.Null)?)?
+        assert field(inputs,"base") == "restored" && number(inputs,"base_rev") == 2
+        assert sql"SELECT enabled FROM toggles WHERE skill_id='one'".scalar<i64>()? == 1
+        let _ = sql"DELETE FROM outbox".exec()?
+        cache_snapshot(c,s)?
+        assert sql"SELECT enabled FROM toggles WHERE skill_id='one'".scalar<i64>()? == 0
+    }
+}
+
+test "publishes coalesce by slug and the newest blobs arrive before the manifest" {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory } {
+        let c = test_client("/home")
+        c.session.auth = first()?
+        provide { std.sys.MemFs(), Loopback("/hub") } {
+            provide { sql.sqlite.Memory } {
+                local_schema()?
+                use_account(c)?
+                for n in 1..3 {
+                    for slug in ["left","right","left"] {
+                        write_file("/source/SKILL.md","$slug-$n-first")?
+                        publish_dir(c,"/source",slug)?
+                        write_file("/source/SKILL.md","$slug-$n-last")?
+                        publish_dir(c,"/source",slug)?
+                    }
+                    assert sql"SELECT count(*) FROM outbox WHERE method='POST'".scalar<i64>()? == 2
+                    sync(c)?
+                    let skill = load_skill("left")?
+                    assert skill.rev == n.to_i64()
+                    assert lookup(decode<Vec<Entry>>(skill.manifest)?,"SKILL.md") == sha("left-$n-last")
+                    assert cached_snapshot()?.conflicts.len() == 0
+                }
+            }
+        }
+    }
+}
+
+test "executable modes round trip and nested cache files stay out of bundles" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let dir = "$root/input"
+        write_file("$dir/SKILL.md","run")?
+        write_file("$dir/bin/tool","tool")?
+        let fd = std.sys.Fs.open("$dir/bin/tool",.WriteOnlyNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd,493)?
+        let text = pack(root,dir)?
+        for name in [".git",".DS_Store","__pycache__","Thumbs.db",".Spotlight-V100",".Trashes"] {
+            write_file("$dir/bin/$name/data","secret")?
+        }
+        assert text == pack(root,dir)?
+        assert !std.sys.Fs.exists("$root/blobs/${sha("secret")}")?
+        unpack(root,"$root/output",text)?
+        assert std.sys.Fs.stat("$root/output/bin/tool")?.mode & 511 == 493
+        assert std.sys.Fs.stat("$root/output/SKILL.md")?.mode & 73 == 0
+        assert pack("","$root/output")? == text
+    }
+}
+
+test "placement accepts identical unmanaged and manually updated skills and protects other edits" {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        local_schema()?
+        let path = "$root/.agents/skills/test"
+        write_file("$path/SKILL.md","first")?
+        let skill = Skill { skill_id: "test", slug: "test", kind: "custom", rev: 1, manifest: pack(root,path)?, title: "" }
+        place(root,path,skill,"",true)?
+        assert sql"SELECT hash FROM installed".scalar<str>()? == sha(skill.manifest)
+        write_file("$path/SKILL.md","second")?
+        skill.manifest = pack(root,path)?
+        place(root,path,skill,"",true)?
+        assert sql"SELECT hash FROM installed".scalar<str>()? == sha(skill.manifest)
+        write_file("$path/SKILL.md","different")?
+        let changed: Option<()> = try place(root,path,skill,"",true)
+        assert changed is .None && read_text("$path/SKILL.md")? == "different"
+        let _ = sql"DELETE FROM installed".exec()?
+        let unmanaged: Option<()> = try place(root,path,skill,"",true)
+        assert unmanaged is .None && sql"SELECT count(*) FROM installed".scalar<i64>()? == 0
+        let _ = std.sys.Fs.remove("$root/blobs/${sha("second")}")?
+        let missing: Option<()> = try place(root,"$root/.agents/skills/partial",skill,"",true)
+        assert missing is .None && std.sys.Fs.list("$root/.agents/skills")?.len() == 1
+    }
+}
+
+layer DenyRead: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path.ends_with("/bad/SKILL.md") || path.ends_with("/CLAUDE.md") {
+            fail std.sys.IoError { path: path.clone(), kind: .Denied }
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "sync continues after unreadable instructions and an unreadable skill" {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let c = test_client(home)
+        let specs = registry(home,"","")
+        c.agents = [specs[0].clone(),specs[1].clone()]
+        local_schema()?
+        write_file("$home/.claude/CLAUDE.md","blocked")?
+        let dir = "$home/.agents/skills/bad"
+        write_file("$dir/SKILL.md","data")?
+        let s = cached_snapshot()?
+        s.text = "shared"
+        for id in ["bad","good"] {
+            s.skills.push(Skill { skill_id: id.clone(), slug: id.clone(), kind: "custom", rev: 1, manifest: pack(c.root,dir)?, title: "" })
+            s.toggles.push(Toggle { skill_id: id.clone(), enabled: 1, client_seq: 1 })
+        }
+        provide { StaticHub(json(s)), DenyRead } { sync(c)? }
+        assert read_text("$home/.codex/AGENTS.md")?.contains("shared")
+        assert read_text("$home/.agents/skills/good/SKILL.md")? == "data"
+        assert sql"SELECT skill_id FROM apply_errors".scalar<str>()? == "bad"
+    }
+}

@@ -33,6 +33,11 @@ needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
             break
         } catch {
             std.sys.IoError { kind: .Exists, .. } => {
+                let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(mutex)
+                if info is .Some(stat) && stat.kind is .File && stat.modified.ns < std.sys.Clock.wall().ns - 60000000000 {
+                    try { std.sys.Fs.remove(mutex)? } catch { std.sys.IoError { kind: .NotFound, .. } => continue, _ => ? }
+                    continue
+                }
                 if std.sys.Clock.now() >= until { fail bad("Skill lockfile is busy") }
                 std.sys.Clock.sleep(std.time.millis(40))
             },
@@ -62,7 +67,7 @@ service PluginAdapter {
     fn invoke(action: str, id: str) -> str fails { Problem }
 }
 
-layer Claude(exe: str): PluginAdapter needs { std.sys.Process } {
+layer Claude(exe: str): PluginAdapter needs { std.sys.Process, std.sys.Env } {
     fn invoke(action: str, id: str) -> str fails { Problem } {
         let args: Vec<str> = ["plugin",action.clone()]
         if id != "" {

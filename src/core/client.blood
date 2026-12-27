@@ -49,12 +49,14 @@ fails { sql.Error, std.sys.IoError, Problem } {
         if row.path.starts_with("/blobs/") { r.body = blob(c.root, row.body)? }
         let _ = sql"UPDATE outbox SET attempts=attempts+1,next_retry=${now()+10} WHERE idem=${row.idem}".exec()?
         let result = SyncBackend.send(r)?
-        if result.status == 409 && result.text().contains("conflict_id") {
-            let conflict = required(decode<std.json.Value>(result.text())?,"conflict_id")?
+        let error_body: Option<std.json.Value> = if result.status >= 400 { try std.json.Value.parse(result.text()) } else { .None }
+        let conflict = field(error_body ?? .Null,"conflict_id")
+        if result.status == 409 && conflict != "" {
             let _ = sql"INSERT OR REPLACE INTO state VALUES(${"conflict:${row.idem}"},$conflict)".exec()?
             std.sys.Stdio.eprintln("Conflict ${result.text()}")
         } else if result.status >= 400 {
             let status = result.status
+            if error_body is .None { fail Problem { status: 503, message: "Invalid hub response (HTTP $status)" } }
             if status >= 500 || status == 408 || status == 429 {
                 fail Problem { status, message: result.text() }
             }
@@ -68,11 +70,11 @@ fails { sql.Error, std.sys.IoError, Problem } {
     if failure is .Some(problem) { fail problem }
 }
 
-fn base_text() -> str needs { sql.Db } fails { sql.Error } {
+fn base_text() -> str needs { sql.Db } fails { sql.Error, Problem } {
     if sql"SELECT body FROM outbox WHERE path='/docs/agents-base/revs' AND error='' ORDER BY position DESC LIMIT 1".scalar_opt<str>()? is .Some(pending) {
         if (try std.json.Value.parse(pending)) is .Ok(j) { return field(j, "text") }
     }
-    sql"SELECT body FROM docs ORDER BY rev DESC LIMIT 1".scalar_opt<str>()? ?? ""
+    cached_snapshot()?.text
 }
 
 fn load_skill(name: str) -> Skill needs { sql.Db } fails { sql.Error } {
@@ -111,23 +113,40 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let base = base_text()?
     let local = read_text("${c.root}/AGENTS.local.md")?
     for a in c.agents {
-        let warnings = apply_doc(c.root, a, base, local, a.id == force)?
-        for warning in warnings { std.sys.Stdio.eprintln(warning) }
+        try {
+            let warnings = apply_doc(c.root, a, base, local, a.id == force)?
+            for warning in warnings { std.sys.Stdio.eprintln(warning) }
+        } catch {
+            std.sys.IoError { path, kind } => {
+                if a.id == force { fail std.sys.IoError { path, kind } }
+                std.sys.Stdio.eprintln("Cannot apply ${a.id} instructions at $path")
+            },
+            std.os.Errno { code } => {
+                if a.id == force { fail std.os.Errno { code } }
+                std.sys.Stdio.eprintln("Cannot apply ${a.id} instructions (OS error $code)")
+            },
+            _ => ?,
+        }
     }
 }
 
 fn cache_snapshot(c: Client, s: Snapshot)
-needs { sql.Db, SyncBackend, std.sys.Fs }
-fails { sql.Error, std.sys.IoError, Problem } {
+needs { sql.Db, SyncBackend, std.sys.Fs, std.sys.Stdio }
+fails { sql.Error, Problem } {
     for skill in s.skills {
         if !safe_name(skill.slug) || skill.skill_id != skill.slug { fail bad("Invalid skill") }
         if skill.rev == 0 || skill.kind == "claude_plugin" { continue }
         let files = decode<Vec<Entry>>(skill.manifest)?
         let _ = manifest(files)?
         for f in files {
-            if !std.sys.Fs.exists("${c.root}/blobs/${f.hash}")? || sha(std.sys.Fs.read("${c.root}/blobs/${f.hash}")?) != f.hash {
+            let path = "${c.root}/blobs/${f.hash}"
+            try {
+                if std.sys.Fs.exists(path)? && sha(std.sys.Fs.read(path)?) == f.hash { continue }
                 let r = api(c, "GET", "/blobs/${f.hash}")?
                 put_blob(c.root, f.hash, r.body)?
+            } catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("Cannot cache ${skill.slug} at $path"),
+                _ => ?,
             }
         }
     }
@@ -140,7 +159,8 @@ fails { sql.Error, std.sys.IoError, Problem } {
             for source in s.upstream_sources ?? [] { store_source(source)? }
         }
         let _ = tx.exec(sql"DELETE FROM catalog")?
-        let _ = tx.exec(sql"DELETE FROM toggles")?
+        let prefix = "/machines/${c.session.auth.machine_id}/skills/"
+        let _ = tx.exec(sql"DELETE FROM toggles WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE method='PUT' AND path=$prefix || toggles.skill_id AND error='')")?
         for skill in s.skills {
             if skill.rev > 0 {
                 let _ = tx.exec(sql"INSERT OR IGNORE INTO cached_revs VALUES(${skill.skill_id},${skill.rev},${skill.manifest})")?
@@ -148,7 +168,7 @@ fails { sql.Error, std.sys.IoError, Problem } {
             let _ = tx.exec(sql"INSERT INTO catalog VALUES(${skill.skill_id},${skill.slug},${skill.kind},${skill.rev},${skill.manifest},${skill.title})")?
         }
         for t in s.toggles {
-            let _ = tx.exec(sql"INSERT INTO toggles VALUES(${t.skill_id},${t.enabled},${t.client_seq})")?
+            let _ = tx.exec(sql"INSERT OR IGNORE INTO toggles VALUES(${t.skill_id},${t.enabled},${t.client_seq})")?
             let _ = tx.exec(sql"UPDATE account SET client_seq=${t.client_seq} WHERE client_seq<${t.client_seq}")?
         }
         let _ = tx.exec(sql"UPDATE account SET last_seq=${s.seq}")?
@@ -161,16 +181,26 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     flush(c)?
     let s = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?
     cache_snapshot(c, s)?
-    apply_docs(c)?
+    try { apply_docs(c)? } catch {
+        std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("Cannot read instructions at $path"),
+        Problem { message, .. } => std.sys.Stdio.eprintln(message),
+        _ => ?,
+    }
     for skill in s.skills {
         let enabled = sql"SELECT enabled FROM toggles WHERE skill_id=${skill.skill_id}".scalar_opt<i64>()? ?? 0
         let _ = sql"DELETE FROM apply_errors WHERE skill_id=${skill.skill_id}".exec()?
-        try { materialize(c.home, c.root, c.agents, skill, enabled == 1)? } catch {
-            Problem { message, .. } => {
-                let _ = sql"INSERT OR REPLACE INTO apply_errors VALUES(${skill.skill_id},$message)".exec()?
-                std.sys.Stdio.eprintln(message)
-            },
+        let error = try {
+            materialize(c.home, c.root, c.agents, skill, enabled == 1)?
+            ""
+        } catch {
+            Problem { message, .. } => message,
+            std.sys.IoError { path, .. } => "Cannot apply ${skill.slug} at $path",
+            std.os.Errno { code } => "Cannot apply ${skill.slug} (OS error $code)",
             _ => ?,
+        }
+        if error != "" {
+            let _ = sql"INSERT OR REPLACE INTO apply_errors VALUES(${skill.skill_id},$error)".exec()?
+            std.sys.Stdio.eprintln(error)
         }
     }
 }
@@ -183,11 +213,20 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let text = pack(c.root, dir)?
     let files = decode<Vec<Entry>>(text)?
     let known = sql"SELECT rev FROM catalog WHERE slug=$name".scalar_opt<i64>()?
-    let base = known ?? 0
     sql.tx_write(|mut tx: sql.Tx| {
         provide { sql.InTx(tx.id()) } {
-            for f in files { queue("PUT", "/blobs/${f.hash}", f.hash)? }
-            let path = if known is .None { "/skills" } else { "/skills/$name/revs" }
+            let base = known ?? 0
+            let revs = "/skills/$name/revs"
+            let path = if known is .None { "/skills" } else { revs.clone() }
+            // Queue the replacement after its blobs and keep the original merge base.
+            for row in sql"SELECT * FROM outbox WHERE method='POST' AND (path='/skills' OR path=$revs) AND error='' ORDER BY position".query_as<Pending>()? {
+                let body = decode<std.json.Value>(row.body)?
+                if field(body,"slug") != name { continue }
+                base = number(body,"base_rev")
+                path = row.path.clone()
+                let _ = sql"DELETE FROM outbox WHERE idem=${row.idem}".exec()?
+            }
+            for f in files { queue("PUT", "/blobs/${f.hash}", f.hash,true)? }
             queue("POST", path, "{\"slug\":\"$name\",\"manifest\":$text,\"base_rev\":$base}",false,op)?
         }
     })?

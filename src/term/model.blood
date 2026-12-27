@@ -1,10 +1,10 @@
 namespace transfuse.term
 
-struct Draft { pane: str, text: str }
+struct Draft { pane: str, text: str, base_rev: i64, local_hash: str }
 struct App {
     conn: transfuse.client.Connection, root: str = "", name: str = "", now: i64 = 0,
     ascii: bool = false, width: u64 = 80, height: u64 = 24, reconnect: i64 = 0,
-    tab: u64 = 1, index: u64 = 0, rows: Vec<u64> = [], query: str = "", chip: u64 = 0,
+    skill_id: str = "", tab: u64 = 1, index: u64 = 0, rows: Vec<u64> = [], query: str = "", chip: u64 = 0,
     modal: str = "", option: u64 = 0, field: str = "", input: tui.TextInputState = tui.TextInputState.single_line(),
     message: str = "", confirm_id: str = "", confirm_name: str = "",
     details: std.json.Value = .Null, inspection: std.json.Value = .Null, source: str = "",
@@ -63,6 +63,12 @@ fn select_rows(mut s: App) {
     s.rows = transfuse.client.search(s.query,labels)
     if s.tab == 1 { for i in mut s.rows { i = ids[i] } }
     s.index = clamp(s.index,s.rows.len())
+    if s.tab == 1 && s.rows.len() > 0 {
+        for i in 0..s.rows.len() {
+            if v.skills[s.rows[i]].id == s.skill_id { s.index = i; break }
+        }
+        s.skill_id = v.skills[s.rows[s.index]].id.clone()
+    }
 }
 
 fn clamp(index: u64, length: u64) -> u64 { if length == 0 { 0 } else { std.num.min(index,length-1) } }
@@ -80,7 +86,10 @@ fn load_selection(mut s: App) {
     if s.rows.len() == 0 { return }
     let i = s.rows[s.index]
     match s.tab {
-        1 => send(mut s,"skills.get",id_arg(s.conn.view.skills[i].id)),
+        1 => {
+            s.skill_id = s.conn.view.skills[i].id.clone()
+            send(mut s,"skills.get",id_arg(s.skill_id))
+        },
         2 => preview(mut s),
         4 => {
             if s.section != 0 { return }
@@ -115,7 +124,7 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
     let j = event.data
     if event.error != "" {
         s.message = event.error.clone()
-        if event.method == "view.subscribe" { s.message = "Check that the app and daemon use the same version." }
+        if event.method == "view.subscribe" && event.code == -32007 { s.message = "Check that the app and daemon use the same version." }
         if event.method.starts_with("agents.save") { s.message = "Draft kept. Reopen with b or e.  ${event.error}" }
         if event.method == "conflicts.resolve" && event.code == -32004 {
             s.message = "Hub changed. Check the new parts."
@@ -128,6 +137,7 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
     match event.method {
         "view.reset" => {
             s.tab = 1
+            s.skill_id = ""
             s.field = ""
             s.modal = ""
             s.attempt = ""

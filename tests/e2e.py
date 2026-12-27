@@ -233,6 +233,16 @@ def edits_and_outbox(root, a, full, test_url):
     assert json.load(get("snapshot", full))["text"] == "resolved\n"
     assert "No open conflict" in rejected(a, "resolve", cid, "--edit")
 
+    for choice in ("--ours", "--theirs"):
+        base = json.load(get("snapshot", full))["rev"]
+        post(doc, full, dict(text="new head", base_rev=base))
+        cid = post(doc, full, dict(text="incoming" + choice, base_rev=base), 409)["conflict_id"]
+        post(doc, full, dict(text="later head", base_rev=base + 1))
+        cli(a, "resolve", cid, choice)
+        current = json.load(get("snapshot", full))
+        assert not current["conflicts"]
+        assert current["text"] == ("incoming" + choice if choice == "--ours" else "later head")
+
     # The hub has a new skill that this client has not seen yet.
     post("skills", full, {"slug": "duplicate"})
     duplicate = root / "duplicate"
@@ -268,6 +278,7 @@ class GitHub(BaseHTTPRequestHandler):
                 archive.addfile(link)
                 for name in ["README", "skills/native/SKILL.md", "skills/native/sub/data"]:
                     entry = tarfile.TarInfo("repo/" + name)
+                    entry.mode = 0o755 if name.endswith("/data") else 0o644
                     entry.size = 1
                     archive.addfile(entry, io.BytesIO(str(rev).encode()))
                 if rev >= 3:
@@ -299,6 +310,7 @@ def upstream_tests(root, a, b, full):
             skill = a / ".agents/skills/native"
             assert sorted(str(p.relative_to(skill)) for p in skill.rglob("*")) == ["SKILL.md", "sub", "sub/data"]
             assert (skill / "SKILL.md").read_text() == "1"
+            assert (skill / "sub/data").stat().st_mode & 0o777 == 0o755
             entry = json.loads(lock.read_text())["skills"]["native"]
             assert entry["source"] == "org/repo" and entry["skillPath"] == "skills/native/SKILL.md"
             assert entry["skillFolderHash"] == "folder1"
@@ -325,6 +337,8 @@ def upstream_tests(root, a, b, full):
     repo = root / "repo"
     (repo / "skills/sparse").mkdir(parents=True)
     (repo / "skills/sparse/SKILL.md").write_text("git")
+    (repo / "skills/not valid").mkdir()
+    (repo / "skills/not valid/SKILL.md").write_text("invalid")
     def git(*args):
         return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
     git("init", "-q")
@@ -418,7 +432,14 @@ print(json.dumps(items))
     assert not json.loads(cli(a, "discover"))
     cli(a, "disable", "unmanaged")
     assert not path.exists()
-
+    path.mkdir()
+    (path / "SKILL.md").write_text("changed")
+    matching, = json.loads(cli(a, "discover"))
+    cli(a, "adopt", matching["id"])
+    assert not json.loads(cli(a, "discover"))
+    assert next(x for x in json.loads(cli(a, "list", "--json")) if x["name"] == "unmanaged")["rev"] == 1
+    cli(a, "disable", "unmanaged")
+    assert not path.exists()
 
 
 class Rpc:
@@ -603,6 +624,29 @@ def daemon_tests(root, a, b, full):
         assert details["ours"] == "mine" and details["theirs"] == "theirs" and details["hunks"]
         rpc.call("conflicts.resolve", id=cid, choice="theirs", head_rev=base_rev, op_id="stale", expect=-32004)
         rpc.call("conflicts.resolve", id=cid, choice="ours", head_rev=base_rev + 1, op_id="resolve")
+        doc_path = "docs/agents-base/revs"
+        current = rpc.call("agents.read")["base_rev"]
+        post(doc_path, full, dict(base_rev=current, text="a\nsame\nb"))
+        post(doc_path, full, dict(base_rev=current + 1, text="hub\nsame\nb"))
+        rpc.call("sync.run", op_id="refresh-before-save")
+        rpc.call("agents.saveBase", base_rev=current + 1, text="a\nsame\nlocal", op_id="merge")
+        assert json.load(get("snapshot", full))["text"] == "hub\nsame\nlocal"
+        rpc.call("agents.saveBase", base_rev=current + 1, text="overlap\nsame\nb", op_id="overlap", expect=-32006)
+        conflict, = json.load(get("snapshot", full))["conflicts"]
+        editor = root / "resolve-local"
+        editor.write_text('#!/bin/sh\nset -e\n"$CLIENT" daemon status > "$HOME/editor-status"\nprintf merged > "$1"\n')
+        editor.chmod(0o700)
+        subprocess.run([exe, "resolve", conflict["conflict_id"], "--edit"], timeout=8, check=True,
+                       env=dict(environment(a), EDITOR=str(editor), CLIENT=exe))
+        assert json.loads((a / "editor-status").read_text())["pid"] == daemon.pid
+        assert json.load(get("snapshot", full))["text"] == "merged"
+
+        editor.write_text('#!/bin/sh\nprintf recovered > "$1"\nprintf external > "$HOME/.config/transfuse/AGENTS.local.md"\n')
+        error = rejected(a, "edit-local", editor=str(editor))
+        draft = Path(error.split("Draft kept at ", 1)[1].splitlines()[0])
+        assert draft.read_text() == "recovered"
+        assert rpc.call("agents.read")["local"] == "external"
+        draft.unlink()
         staged = root / "temp-skill"
         staged.mkdir()
         (staged / "SKILL.md").write_text("watch")
@@ -771,10 +815,18 @@ def login_daemon(root, a, full):
 
     def definition(platform):
         return cli(home, "daemon", "install", "--print", "--platform", platform)
-    assert 'ExecStart="' + exe + '" daemon run' in definition("linux")
+    unit = definition("linux")
+    assert 'ExecStart="' + exe + '" daemon run' in unit
+    for key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "TRANSFUSE_CREDENTIAL_STORE"):
+        assert f'Environment="{key}={environment(home)[key]}"' in unit
+    assert f'Environment="PATH={home}/.local/bin:' in unit and os.environ["PATH"] in unit
     assert plistlib.loads(definition("macos").encode())["ProgramArguments"] == [exe, "daemon", "run"]
     xml = ET.fromstring(definition("windows"))
     assert xml.findtext(".//{*}Command") == exe and xml.findtext(".//{*}Arguments") == "daemon run"
+    for field in ("DisallowStartIfOnBatteries", "StopIfGoingOnBatteries"):
+        assert xml.findtext(".//{*}" + field) == "false"
+    assert xml.findtext(".//{*}RestartOnFailure/{*}Interval") == "PT1M"
+    assert xml.findtext(".//{*}RestartOnFailure/{*}Count") == "3"
 
 
 
@@ -790,6 +842,11 @@ def exercise(root, code):
         invite = json.loads(cli(a, "machines", "invite", "--role", "node", "--ttl", ttl))["code"]
     assert "TTL" in rejected(a, "machines", "invite", "--ttl", "25h")
     cli(b, "login", url, "--name", "b", "--code", invite)
+    forbidden = root / "must-not-run"
+    forbidden.write_text('#!/bin/sh\ntouch "$HOME/editor-ran"\n')
+    forbidden.chmod(0o700)
+    rejected(b, "agents", "edit-base", editor=str(forbidden))
+    assert not (b / "editor-ran").exists()
     cli(a, "sync")
     cursor = json.loads(cli(a, "status", "--json"))["last_seq"]
     token = json.loads((b / ".config/transfuse/credentials").read_text())["auth"]["token"]
