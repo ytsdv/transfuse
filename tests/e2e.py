@@ -127,7 +127,13 @@ def catalog_and_pairing(a, b, full, node):
     cli(b, "sync")
     assert {x["name"] for x in json.loads(cli(b, "list", "--enabled", "--json"))} == {"upstream", "claude_plugin"}
     assert [x["name"] for x in json.loads(cli(a, "list", "--enabled", "--json"))] == ["upstream"]
-    cli(a, "disable", "upstream")
+    # Finding 2: remote list --machine reads fresh hub skills + revisions even for an unsynced caller.
+    post("skills", full, {"slug": "remote-fresh", "kind": "custom", "title": "Remote Fresh"})
+    cli(a, "sync")
+    cli(a, "enable", "remote-fresh")
+    remote_enabled = json.loads(cli(b, "list", "--machine", "a", "--enabled", "--json"))
+    assert {x["name"] for x in remote_enabled} == {"upstream", "remote-fresh"}
+    cli(a, "disable", "upstream", "remote-fresh")
 
 
 class TestHub(BaseHTTPRequestHandler):
@@ -938,6 +944,13 @@ def exercise(root, code):
         assert not (a / ".agents/skills/demo").exists()
         cli(b, "disable", "demo")
         assert not (b / ".agents/skills/demo").exists()
+        # Finding 3: conflicting publish exits non-zero and prints the conflict ID.
+        (src / "SKILL.md").write_text("from-a")
+        cli(a, "publish", str(src))
+        b_src = root / "demo-b"
+        b_src.mkdir()
+        (b_src / "SKILL.md").write_text("from-b")
+        assert "Conflict " in rejected(b, "publish", str(b_src), "--name", "demo")
         watcher = subprocess.Popen([exe, "sync", "--watch"], env=environment(b),
                                    stderr=subprocess.PIPE, text=True)
         try:
@@ -1155,8 +1168,8 @@ def app_updates(root):
                 daemon_proc.terminate()
                 daemon_proc.wait(timeout=5)
 
-        # Hung-hub check (H3): a signed-in daemon pointed at a TCP hub that accepts connections and never
-        # replies must still flush daemon.status immediately on startup before the deferred sync blocks.
+        # Hung-hub check (H3 + Mac Finding 1): even when a hub stalls GET /api/v1/snapshot during BOTH
+        # startup sync AND an explicit sync.run RPC, daemon.status and daemon.stop must answer promptly.
         hung_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         hung_sock.bind(("127.0.0.1", 0))
         hung_sock.listen(8)
@@ -1198,6 +1211,18 @@ def app_updates(root):
                             break
                 time.sleep(0.05)
             assert answered >= 2, "Daemon failed to answer daemon.status promptly with hung hub"
+            # Trigger an explicit sync.run while the hub is stalled; daemon.status and daemon.stop must still reply immediately.
+            hh_sock = hh_home / ".config/transfuse/daemon.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.connect(str(hh_sock))
+                req = b'{"jsonrpc":"2.0","id":7,"method":"sync.run","params":{}}'
+                s.sendall(len(req).to_bytes(4, "big") + req)
+                time.sleep(0.35)
+                during_sync = json.loads(subprocess.check_output([str(inst_cli), "daemon", "status"], env=hh_env, text=True, timeout=3))
+                assert during_sync["running"] is True and during_sync["version"] == "0.1.0"
+                stop_req = b'{"jsonrpc":"2.0","id":8,"method":"daemon.stop","params":{}}'
+                s.sendall(len(stop_req).to_bytes(4, "big") + stop_req)
+                assert hh_daemon.wait(timeout=3) == 0
         finally:
             if hh_daemon.poll() is None:
                 hh_daemon.terminate()
@@ -1206,7 +1231,8 @@ def app_updates(root):
             hung_thread.join()
             for c in hung_conns:
                 c.close()
-            hh_daemon.wait(timeout=5)
+            if hh_daemon.poll() is None:
+                hh_daemon.wait(timeout=5)
 
         # Full stopped-daemon self-upgrade swaps both CLI and sibling GUI atomically and supports --json.
         up_info = json.loads(subprocess.check_output([str(inst_cli), "upgrade", "--json"], env=env, text=True, timeout=20))

@@ -54,7 +54,7 @@ fn chips(s: App, mut v: ui.View<Msg>, k: Skin, counts: Vec<u64>, available: f32)
     let group = v.open_row("chips$index",line)
     let used = 0.0f32
     for i in 0..labels.len() {
-        if counts[i] == 0 && i != 0 { continue }
+        if counts[i] == 0 && i != 0 && s.chip != i { continue }
         let title = "${labels[i]}  ${counts[i]}"
         let style = ui.Style { font, color: .Some(k.base.text), ..row_style(k,s.chip == i) }
         let width = v.measure_text(title,font)+style.pad.left+style.pad.right
@@ -104,7 +104,18 @@ fn skills(s: App, mut v: ui.View<Msg>, k: Skin) {
         if rows.len() == 0 {
             if counts[0] == 0 { ink(mut v,"empty","No skills yet.",.Body,k.base.muted) }
             else {
-                ink(mut v,"empty","Nothing matches “${fit(s.filter.value,30)}”.",.Body,k.base.muted)
+                let message = if s.filter.value.trim() == "" {
+                    match s.chip {
+                        1 => "No enabled skills.",
+                        2 => "No disabled skills.",
+                        3 => "No updates available.",
+                        4 => "No upstream skills.",
+                        5 => "No custom skills.",
+                        6 => "No Claude plugins.",
+                        _ => "No skills match this filter.",
+                    }
+                } else { "Nothing matches “${fit(s.filter.value,30)}”." }
+                ink(mut v,"empty",message,.Body,k.base.muted)
                 btn(mut v,"clear","Clear filter",k,.Escape)
             }
         }
@@ -211,7 +222,8 @@ fn add_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {
     }
     if s.inspection.is_null() { return }
     let items = s.inspection.get("candidates") ?? .Null
-    ink(mut v,"commit","${version(val(s.inspection,"commit"))}  ·  ${items.len()} skills",.Code,k.base.muted)
+    let noun = if items.len() == 1 { "skill" } else { "skills" }
+    ink(mut v,"commit","${version(val(s.inspection,"commit"))}  ·  ${items.len()} $noun",.Code,k.base.muted)
     v.scroll("candidates",ui.Box { h: .Fixed(176.0), gap: 4.0 }) { mut v =>
         for i in 0..items.len() {
             let item = items.at(i) ?? .Null
@@ -219,7 +231,10 @@ fn add_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {
             btn(mut v,"item$i","$mark  ${fit(val(item,"slug"),18)}   ${fit(val(item,"subpath"),22)}",k,.Pick(i))
         }
     }
-    if s.checked.len() > 0 { commit_button(mut v,"add","Add ${s.checked.len()} skills",k,.Add) }
+    if s.checked.len() > 0 {
+        let noun = if s.checked.len() == 1 { "skill" } else { "skills" }
+        commit_button(mut v,"add","Add ${s.checked.len()} $noun",k,.Add)
+    }
 }
 
 fn review_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {

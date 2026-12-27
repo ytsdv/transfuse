@@ -38,7 +38,9 @@ fn sync_view(s: App, mut v: ui.View<Msg>, k: Skin) {
                     status(mut v,"status",if r.state == "failed" { .Failed } else { .Pending },k)
                     ink(mut v,"subject","${r.action}  ${fit(r.subject,42)}",.Code,k.base.text)
                     space(mut v)
-                    ink(mut v,"count","${r.attempts ?? 0} attempts",.Small,k.base.muted)
+                    let attempts = r.attempts ?? 0
+                    let count = if attempts == 1 { "1 attempt" } else { "$attempts attempts" }
+                    ink(mut v,"count",count,.Small,k.base.muted)
                     btn(mut v,"retry","Retry",k,.Retry(r.op_id.clone()))
                 }
                 if r.error is .Some(error) { body(mut v,error,k.danger) }
@@ -198,7 +200,8 @@ fn resolver(s: App, mut v: ui.View<Msg>, k: Skin) {
         v.row("save",row()) { mut v =>
             btn(mut v,"drop","Drop $name's edit",k,.Show("drop"))
             space(mut v)
-            ink(mut v,"progress","$decided of $count parts decided",.Small,k.base.muted)
+            let part = if count == 1 { "part" } else { "parts" }
+            ink(mut v,"progress","$decided of $count $part decided",.Small,k.base.muted)
             if transfuse.client.resolution(r) is .Some(_) { commit_button(mut v,"save","Save",k,.Save("part")) }
             else { btn(mut v,"disabled","Save",k,.Save("part"),true) }
         }

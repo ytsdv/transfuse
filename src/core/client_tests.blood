@@ -505,3 +505,172 @@ test "sync continues after unreadable instructions and an unreadable skill" {
         assert sql"SELECT skill_id FROM apply_errors".scalar<str>()? == "bad"
     }
 }
+
+test "remote list uses the hub snapshot without syncing the caller" {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let server_auth = first()?
+        let laptop_auth = decode<Credentials>(enroll(Device { name: "laptop", os: "linux", arch: "x86_64" })?.text())?
+        let agents: Vec<AgentSpec> = []
+        let server_home = "$base/server"
+        let laptop_home = "$base/laptop"
+        let server_dir = "$base/server-source"
+        provide { Loopback("$base/hub") } {
+            provide { sql.sqlite.Open("$base/server.db", .{}) } {
+                local_schema()?
+                let server = Client { home: server_home.clone(), root: "$server_home/config", session: Session { url: "loop", auth: server_auth.clone() }, agents: agents.clone() }
+                use_account(server)?
+                write_file("$server_dir/SKILL.md", "alpha rev one")?
+                publish_dir(server, server_dir, "alpha")?
+                send_pending(server)?
+                set_enabled(server, "alpha", true)?
+                sync(server)?
+                assert load_skill("alpha")?.rev == 1
+            }
+            provide { sql.sqlite.Open("$base/laptop.db", .{}) } {
+                local_schema()?
+                let laptop = Client { home: laptop_home.clone(), root: "$laptop_home/config", session: Session { url: "loop", auth: laptop_auth.clone() }, agents: agents.clone() }
+                use_account(laptop)?
+                sync(laptop)?
+                assert load_skill("alpha")?.rev == 1
+                assert sql"SELECT count(*) FROM catalog WHERE slug='gamma'".scalar<i64>()? == 0
+            }
+            provide { sql.sqlite.Open("$base/server.db", .{}) } {
+                local_schema()?
+                let server = Client { home: server_home.clone(), root: "$server_home/config", session: Session { url: "loop", auth: server_auth.clone() }, agents: agents.clone() }
+                use_account(server)?
+                write_file("$server_dir/SKILL.md", "alpha rev two")?
+                publish_dir(server, server_dir, "alpha")?
+                write_file("$base/gamma-source/SKILL.md", "gamma fresh")?
+                publish_dir(server, "$base/gamma-source", "gamma")?
+                send_pending(server)?
+                set_enabled(server, "gamma", true)?
+                sync(server)?
+                assert load_skill("alpha")?.rev == 2
+                assert load_skill("gamma")?.rev == 1
+            }
+            provide { sql.sqlite.Open("$base/laptop.db", .{}) } {
+                local_schema()?
+                let laptop = Client { home: laptop_home.clone(), root: "$laptop_home/config", session: Session { url: "loop", auth: laptop_auth.clone() }, agents: agents.clone() }
+                use_account(laptop)?
+                assert load_skill("alpha")?.rev == 1
+                assert sql"SELECT count(*) FROM catalog WHERE slug='gamma'".scalar<i64>()? == 0
+                let out = std.sync.Shared.new_mutex<str>("")
+                defer out.release_mutex()
+                provide { Capture(out) } {
+                    commands(laptop, ["list", "--machine", server_auth.machine_id.clone(), "--enabled", "--json"])?
+                }
+                let text = std.sync.Shared.with_mutex(out, |mut value: str| { value.trim().clone() })
+                let rows = decode<Vec<Listing>>(text)?
+                assert rows.len() == 2
+                assert rows[0].name == "alpha" && rows[0].rev == 2 && rows[0].enabled
+                assert rows[1].name == "gamma" && rows[1].rev == 1 && rows[1].enabled
+                assert load_skill("alpha")?.rev == 1
+                assert sql"SELECT count(*) FROM catalog WHERE slug='gamma'".scalar<i64>()? == 0
+            }
+        }
+    }
+}
+
+test "publish conflicts fail and surface the conflict ID directly and through the daemon" {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let server_auth = first()?
+        let laptop_auth = decode<Credentials>(enroll(Device { name: "laptop", os: "linux", arch: "x86_64" })?.text())?
+        let agents: Vec<AgentSpec> = []
+        let server_home = "$base/server"
+        let laptop_home = "$base/laptop"
+        let server_dir = "$base/server/demo"
+        let laptop_dir = "$base/laptop/demo"
+        let server_dir_two = "$base/server/demo2"
+        let laptop_dir_two = "$base/laptop/demo2"
+        provide { Loopback("$base/hub") } {
+            provide { sql.sqlite.Open("$base/laptop.db", .{}) } {
+                local_schema()?
+                let laptop = Client { home: laptop_home.clone(), root: "$laptop_home/config", session: Session { url: "loop", auth: laptop_auth.clone() }, agents: agents.clone() }
+                use_account(laptop)?
+                write_file("$laptop_dir/SKILL.md", "base")?
+                publish_dir(laptop, laptop_dir, "demo")?
+                sync(laptop)?
+                assert load_skill("demo")?.rev == 1
+            }
+            provide { sql.sqlite.Open("$base/server.db", .{}) } {
+                local_schema()?
+                let server = Client { home: server_home.clone(), root: "$server_home/config", session: Session { url: "loop", auth: server_auth.clone() }, agents: agents.clone() }
+                use_account(server)?
+                sync(server)?
+                assert load_skill("demo")?.rev == 1
+                write_file("$server_dir/SKILL.md", "theirs")?
+                publish_dir(server, server_dir, "demo")?
+                sync(server)?
+                assert load_skill("demo")?.rev == 2
+            }
+            provide { sql.sqlite.Open("$base/laptop.db", .{}) } {
+                local_schema()?
+                let laptop = Client { home: laptop_home.clone(), root: "$laptop_home/config", session: Session { url: "loop", auth: laptop_auth.clone() }, agents: agents.clone() }
+                use_account(laptop)?
+                assert load_skill("demo")?.rev == 1
+                write_file("$laptop_dir/SKILL.md", "ours")?
+                let direct_message = ""
+                let direct_failed = try {
+                    commands(laptop, ["publish", laptop_dir.clone()])?
+                    false
+                } catch {
+                    Problem { message: m, .. } => { direct_message = m; true },
+                    _ => ?,
+                }
+                assert direct_failed
+                let first = decode<Snapshot>(api(laptop, "GET", "/snapshot")?.text())?
+                assert first.conflicts.len() == 1
+                let first_id = first.conflicts[0].conflict_id
+                assert direct_message.starts_with("Conflict ") && direct_message.contains(first_id)
+                assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
+                write_file("$laptop_dir_two/SKILL.md", "base2")?
+                publish_dir(laptop, laptop_dir_two, "demo2")?
+                sync(laptop)?
+                assert load_skill("demo2")?.rev == 1
+            }
+            provide { sql.sqlite.Open("$base/server.db", .{}) } {
+                local_schema()?
+                let server = Client { home: server_home.clone(), root: "$server_home/config", session: Session { url: "loop", auth: server_auth.clone() }, agents: agents.clone() }
+                use_account(server)?
+                sync(server)?
+                assert load_skill("demo2")?.rev == 1
+                write_file("$server_dir_two/SKILL.md", "theirs2")?
+                publish_dir(server, server_dir_two, "demo2")?
+                sync(server)?
+                assert load_skill("demo2")?.rev == 2
+            }
+            provide { sql.sqlite.Open("$base/laptop.db", .{}) } {
+                local_schema()?
+                let laptop = Client { home: laptop_home.clone(), root: "$laptop_home/config", session: Session { url: "loop", auth: laptop_auth.clone() }, agents: agents.clone() }
+                use_account(laptop)?
+                assert load_skill("demo2")?.rev == 1
+                let before = decode<Snapshot>(api(laptop, "GET", "/snapshot")?.text())?
+                assert before.conflicts.len() == 1
+                let first_id = before.conflicts[0].conflict_id
+                write_file("$laptop_dir_two/SKILL.md", "ours2")?
+                let publish_args: Vec<str> = ["publish", laptop_dir_two.clone()]
+                let params = decode<std.json.Value>("{\"args\":${std.json.encode(publish_args)}}")?
+                let daemon_message = ""
+                let daemon_failed = try {
+                    let _ = operation(laptop, "cli.run", params, "publish-conflict-op")?
+                    false
+                } catch {
+                    Problem { message: m, .. } => { daemon_message = m; true },
+                    _ => ?,
+                }
+                assert daemon_failed
+                let second = decode<Snapshot>(api(laptop, "GET", "/snapshot")?.text())?
+                assert second.conflicts.len() == 2
+                let second_id = if second.conflicts[0].conflict_id == first_id { second.conflicts[1].conflict_id } else { second.conflicts[0].conflict_id }
+                assert daemon_message.starts_with("Conflict ") && daemon_message.contains(second_id)
+                assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
+            }
+        }
+    }
+}

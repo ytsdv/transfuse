@@ -460,3 +460,18 @@ test "app update badge, dialog, policy cycling, staged handoff and mismatch reco
     keypress(mut m,.{ code: 'R' })
     assert m.handoff == "restart-daemon"
 }
+
+test "outbox retry attempts use singular and plural nouns" {
+    let s = fixture()
+    s.tab = 4
+    s.section = 1
+    s.conn.view.outbox.push(transfuse.OutboxRow { op_id: "one", subject: "/skills/review", action: "skills.setEnabled",
+        state: "failed", attempts: .Some(1), next_retry: .None, error: .None })
+    s.conn.view.outbox.push(transfuse.OutboxRow { op_id: "two", subject: "/skills/review", action: "skills.setEnabled",
+        state: "failed", attempts: .Some(2), next_retry: .None, error: .None })
+    select_rows(mut s)
+    let frame = tui.TestApp.new<u8>(80,24)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert frame.contains("1 attempt") && !frame.contains("1 attempts")
+    assert frame.contains("2 attempts")
+}

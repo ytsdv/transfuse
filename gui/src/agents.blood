@@ -48,10 +48,14 @@ fn drift_banner(s: App, mut v: ui.View<Msg>, k: Skin, a: transfuse.TargetRow) {
     v.col("drift",ui.Box { gap: 5.0 }) { mut v =>
         body(mut v,"≠ $name was edited outside transfuse. Updates are paused.",k.warn,.Strong)
         copy_line(mut v,"backup",a.backup ?? "",k)
-        if removed > 0 { ink(mut v,"removed","$removed removed lines will come back.",.Small,k.warn) }
+        if removed > 0 {
+            let noun = if removed == 1 { "line" } else { "lines" }
+            ink(mut v,"removed","$removed removed $noun will come back.",.Small,k.warn)
+        }
         if !s.drift.is_null() {
+            let noun = if added == 1 { "line" } else { "lines" }
             v.row("import",row()) { mut v =>
-                btn(mut v,"local","Move $added lines to Local",k,.Recover("import"),dirty(s.local) || added == 0)
+                btn(mut v,"local","Move $added $noun to Local",k,.Recover("import"),dirty(s.local) || added == 0)
                 btn(mut v,"diff","View diff",k,.Show("diff"))
             }
             btn(mut v,"replace","Replace the file",k,.Recover("regenerate"))

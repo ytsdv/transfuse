@@ -331,12 +331,43 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 @derive(std.Json)
 struct Receipt { op_id: str, status: str }
 
+struct SyncRpcResult { deferred: bool = false, result: str = "" }
+
+fn queue_sync_run(mut d: Daemon, fd: i64, request: jsonrpc.Request, text: str) -> SyncRpcResult
+needs { sql.Db } fails { sql.Error, Problem } {
+    let j = decode<std.json.Value>(request.params ?? "{}")?
+    if !j.is_object() { fail bad("Expected object parameters") }
+    let op = field(j,"op_id")
+    let digest = sha("sync.run:${j.encode()}")
+    if op != "" {
+        if sql"SELECT digest FROM operations WHERE id=$op".scalar_opt<str>()? is .Some(prev) {
+            if digest != prev { fail stale() }
+            return SyncRpcResult { deferred: false, result: sql"SELECT receipt FROM operations WHERE id=$op".scalar<str>()? }
+        }
+    }
+    if d.client.session.auth.token == "" || d.revoked { fail unauthorized() }
+    let waiter = SyncWaiter { fd, request: text.clone(), op_id: op.clone(), digest, entity: field(j,"id",field(j,"slug")) }
+    if d.sync_busy { d.sync_next_waiters.push(waiter) } else { d.sync_waiters.push(waiter) }
+    SyncRpcResult { deferred: true }
+}
+
 fn process_rpc(mut d: Daemon, mut p: Peer, text: str)
 needs { Junction, Vault, sql.Db, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { Problem } {
+    let deferred = false
     let response = RpcReply { result: "", error: .Some(jsonrpc.RpcError.invalid_request()) }
     if (try jsonrpc.parse_message(text)) is .Ok(.Request { request }) {
-        response = try { RpcReply { result: dispatch_rpc(mut d,mut p,request)? } } catch {
+        response = try {
+            if request.method == "sync.run" {
+                let queued = queue_sync_run(mut d,p.fd,request,text)?
+                if queued.deferred {
+                    deferred = true
+                    RpcReply { result: "" }
+                } else { RpcReply { result: queued.result } }
+            } else {
+                RpcReply { result: dispatch_rpc(mut d,mut p,request)? }
+            }
+        } catch {
             Problem { status, message } => {
                 if request.method == "sync.run" || request.method == "outbox.retry" {
                     sync_failure(mut d,status,message)
@@ -349,8 +380,10 @@ fails { Problem } {
             err => rpc_error(500,database_message("Database",err)),
         }
     }
-    let server = jsonrpc.Server.new(move response)
-    if server.handle_bytes(text) is .Some(bytes) { frame(mut p,bytes.to_str() ?? "")? }
+    if !deferred {
+        let server = jsonrpc.Server.new(move response)
+        if server.handle_bytes(text) is .Some(bytes) { frame(mut p,bytes.to_str() ?? "")? }
+    }
 }
 
 fn sync_failure(mut d: Daemon, status: u16, message: str) {

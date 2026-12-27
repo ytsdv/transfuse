@@ -1011,3 +1011,88 @@ test "app update pill, settings card and unsaved draft guard pass layout and sta
         assert errors == 0
     }
 }
+
+test "active zero-count filter chip stays visible with a clear empty message" {
+    let s = sample()
+    s.width = 880.0
+    s.conn.view.skills[0].update = .None
+    s.conn.view.skills[0].enabled = true
+    let off = s.conn.view.skills[0].clone()
+    off.id = "lint"
+    off.slug = "lint"
+    off.enabled = false
+    s.conn.view.skills.push(off)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,880.0,560.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let list = ui.Id.root().child("root").child("shell").child("body").child("skills")
+    w.input_with(mut s,.Activate(list.child("chips0").child("Enabled")),scene_draw,scene_update)
+    assert s.chip == 1
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    w.input_with(mut s,.Activate(list.child("rows").child("review").child("enabled").child("hit")),scene_draw,scene_update)
+    assert !s.conn.enabled(s.conn.view.skills[0]) && s.chip == 1
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let chip = list.child("chips0").child("Enabled")
+    assert w.rect_of(chip) is .Some(_)
+    assert node_text(w,chip) == "Enabled  0"
+    let empty = list.child("empty")
+    assert w.rect_of(empty) is .Some(_)
+    assert node_text(w,empty) == "No enabled skills."
+    assert !node_text(w,empty).contains("Nothing matches")
+    assert w.rect_of(list.child("clear")) is .Some(_)
+    assert node_text(w,list.child("clear")) == "Clear filter"
+}
+
+test "outbox attempts singularize one attempt" {
+    let s = sample()
+    s.tab = .Sync
+    s.conn.view.outbox.push(transfuse.OutboxRow { op_id: "one", subject: "/skills/review", action: "skills.setEnabled",
+        state: "failed", attempts: .Some(1), next_retry: .None, error: .None })
+    s.conn.view.outbox.push(transfuse.OutboxRow { op_id: "two", subject: "/skills/review", action: "skills.setEnabled",
+        state: "failed", attempts: .Some(2), next_retry: .None, error: .None })
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let sync = ui.Id.root().child("root").child("shell").child("body").child("sync")
+    assert node_text(w,sync.child("opone").child("summary").child("count")) == "1 attempt"
+    assert node_text(w,sync.child("optwo").child("summary").child("count")) == "2 attempts"
+}
+
+test "discard confirmation singularizes one change" {
+    for count in [1u64,2] {
+        let s = sample()
+        for i in 0..count {
+            s.conn.view.outbox.push(transfuse.OutboxRow { op_id: "op$i", subject: "/skills/review", action: "skills.setEnabled",
+                state: "failed", attempts: .Some(1), next_retry: .None, error: .None })
+        }
+        show(mut s,"discard")
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+        let title = ui.Id.root().child("root").child("dialog").child("center").child("middle").child("panel").child("title")
+        let expected = if count == 1 { "Discard 1 change?" } else { "Discard 2 changes?" }
+        assert node_text(w,title) == expected
+    }
+}
+
+test "drift recovery singularizes one line" {
+    for n in [1i64,2] {
+        let s = sample()
+        s.tab = .Agents
+        s.conn.view.targets[0].drift = true
+        s.drift = std.json.Value.parse("{\"hunks\":[{\"a_len\":$n,\"b_len\":$n}]}")?
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+        let drift = ui.Id.root().child("root").child("shell").child("body").child("composer").child("result").child("drift")
+        let noun = if n == 1 { "line" } else { "lines" }
+        assert node_text(w,drift.child("removed")) == "$n removed $noun will come back."
+        assert node_text(w,drift.child("import").child("local")) == "Move $n $noun to Local"
+    }
+}

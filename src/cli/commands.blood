@@ -201,16 +201,22 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             let self_id = c.session.auth.machine_id
             let machine_id = self_id.clone()
             let machine_toggles: Vec<MachineToggle> = []
+            let remote_skills: Option<Vec<Skill>> = .None
             if machine_spec != "" {
                 let targets = resolve_machines(c, machine_spec)?
                 if targets.len() != 1 { fail bad("Specify one machine") }
                 machine_id = targets[0].machine_id.clone()
                 if machine_id != self_id {
-                    machine_toggles = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?.machine_toggles ?? []
+                    let snap = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?
+                    machine_toggles = snap.machine_toggles ?? []
+                    remote_skills = .Some(snap.skills)
                 }
             }
             let list: Vec<Listing> = []
-            for skill in sql"SELECT * FROM catalog ORDER BY slug".query_as<Skill>()? {
+            let skills: Vec<Skill> = if remote_skills is .Some(items) { items } else {
+                sql"SELECT * FROM catalog ORDER BY slug".query_as<Skill>()?
+            }
+            for skill in skills {
                 let on = if machine_id != self_id {
                     let value = false
                     for t in machine_toggles { if t.machine_id == machine_id && t.skill_id == skill.skill_id { value = t.enabled == 1 } }
@@ -264,8 +270,12 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         },
         "check" | "update" => updates(c,args)?,
         "publish" | "import" => {
-            publish_dir(c, id, flag(args, "--name", std.path.file_name(id) ?? ""))?
+            let op = secret()?
+            publish_dir(c, id, flag(args, "--name", std.path.file_name(id) ?? ""), op)?
             send_pending(c)?
+            if sql"SELECT value FROM state WHERE name=${"conflict:$op"}".scalar_opt<str>()? is .Some(cid) {
+                fail Problem { status: 409, message: "Conflict $cid. Run transfuse resolve $cid to resolve it." }
+            }
         },
         "agents" => agents_command(c, args)?,
         "outbox" => match id {

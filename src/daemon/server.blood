@@ -133,17 +133,390 @@ needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     dirty
 }
 
-fn refresh(mut d: Daemon)
-needs { Junction, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
-fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
-    if d.client.session.auth.token == "" || d.revoked { return }
-    d.client.agents = detected(d.client.home)?
-    let c = d.client
-    provide { HubHttp(c.session.url) } {
-        sync(c)?
-        d.last_ok = .Some(now())
-        d.error = .None
+struct SyncPending { idem: str, method: str, path: str, body: str }
+
+struct SyncOutcome {
+    idem: str,
+    action: str,
+    next_retry: i64 = 0,
+    conflict_id: str = "",
+    error: str = "",
+}
+
+struct SyncFailure {
+    status: u16 = 0,
+    message: str = "",
+    problem: bool = true,
+}
+
+struct SyncJob {
+    url: str,
+    token: str,
+    root: str,
+    rows: Vec<SyncPending>,
+}
+
+struct SyncResult {
+    outcomes: Vec<SyncOutcome> = [],
+    snapshot: Option<Snapshot> = .None,
+    failure: Option<SyncFailure> = .None,
+    notices: Vec<str> = [],
+}
+
+fn sync_worker(jobs: std.sync.Channel<SyncJob>, results: std.sync.Channel<SyncResult>)
+needs { std.sys.Fs, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll } {
+    while (try jobs.recv()) is .Ok(job) {
+        let result = run_sync_job(job)
+        if results.send(move result) is .Err(_) { return }
     }
+}
+
+fn run_sync_job(job: SyncJob) -> SyncResult
+needs { std.sys.Fs, std.sys.Clock, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll } {
+    let outcomes: Vec<SyncOutcome> = []
+    let notices: Vec<str> = []
+    let failure: Option<SyncFailure> = .None
+    let snapshot: Option<Snapshot> = .None
+    provide { HubHttp(job.url.clone()) } {
+        let aborted = false
+        for row in job.rows {
+            if aborted { break }
+            let outcome = SyncOutcome { idem: row.idem.clone(), action: "attempted", next_retry: now() + 10 }
+            let call = request(row.method, row.path, job.token, body: row.body.clone(), key: row.idem.clone())
+            let sent: Option<Reply> = try {
+                if row.path.starts_with("/blobs/") { call.body = blob(job.root, row.body)? }
+                .Some(SyncBackend.send(call)?)
+            } catch {
+                Problem { status, message } => {
+                    failure = .Some(SyncFailure { status, message })
+                    .None
+                },
+                std.sys.IoError { path, .. } => {
+                    failure = .Some(SyncFailure { status: 500, message: "I/O error at $path", problem: false })
+                    .None
+                },
+            }
+            let .Some(result) = sent else {
+                outcomes.push(outcome)
+                aborted = true
+                continue
+            }
+            if result.status >= 400 {
+                let error_body: Option<std.json.Value> = try {
+                    .Some(std.json.decode<std.json.Value>(result.text())?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                let conflict = field(error_body ?? .Null, "conflict_id")
+                if result.status == 409 && conflict != "" {
+                    outcome.action = "conflict"
+                    outcome.conflict_id = conflict
+                    notices.push("Conflict ${result.text()}")
+                } else if error_body is .None {
+                    failure = .Some(SyncFailure { status: 503, message: "Invalid hub response (HTTP ${result.status})" })
+                    outcomes.push(outcome)
+                    aborted = true
+                    continue
+                } else if result.status >= 500 || result.status == 408 || result.status == 429 {
+                    failure = .Some(SyncFailure { status: result.status, message: result.text() })
+                    outcomes.push(outcome)
+                    aborted = true
+                    continue
+                } else {
+                    outcome.action = "failed"
+                    outcome.error = "${result.status} ${result.text()}"
+                    failure = .Some(SyncFailure { status: result.status, message: "Request failed. Run transfuse outbox list to inspect it." })
+                }
+            } else {
+                outcome.action = "deleted"
+            }
+            outcomes.push(outcome)
+        }
+        if failure is .None {
+            let reply_opt: Option<Reply> = try {
+                .Some(checked(SyncBackend.send(request("GET", "/snapshot", job.token))?)?)
+            } catch {
+                Problem { status, message } => {
+                    failure = .Some(SyncFailure { status, message })
+                    .None
+                },
+            }
+            if reply_opt is .Some(reply) {
+                let decoded: Option<Snapshot> = try {
+                    .Some(decode<Snapshot>(reply.text())?)
+                } catch {
+                    Problem { status, message } => {
+                        failure = .Some(SyncFailure { status, message })
+                        .None
+                    },
+                }
+                if decoded is .Some(s) {
+                    for skill in s.skills {
+                        if !safe_name(skill.slug) || skill.skill_id != skill.slug {
+                            failure = .Some(SyncFailure { status: 400, message: "Invalid skill" })
+                            break
+                        }
+                        if skill.rev == 0 || skill.kind == "claude_plugin" { continue }
+                        let files: Option<Vec<Entry>> = try {
+                            let parsed = decode<Vec<Entry>>(skill.manifest)?
+                            let _ = manifest(parsed)?
+                            .Some(parsed)
+                        } catch {
+                            Problem { status, message } => {
+                                failure = .Some(SyncFailure { status, message })
+                                .None
+                            },
+                        }
+                        let .Some(items) = files else { break }
+                        let keep_going = true
+                        for f in items {
+                            let path = "${job.root}/blobs/${f.hash}"
+                            try {
+                                if std.sys.Fs.exists(path)? && sha(std.sys.Fs.read(path)?) == f.hash { continue }
+                                let r = checked(SyncBackend.send(request("GET", "/blobs/${f.hash}", job.token))?)?
+                                put_blob(job.root, f.hash, r.body)?
+                            } catch {
+                                std.sys.IoError { .. } => { notices.push("Cannot cache ${skill.slug} at $path") },
+                                Problem { status, message } => {
+                                    failure = .Some(SyncFailure { status, message })
+                                    keep_going = false
+                                },
+                            }
+                            if !keep_going { break }
+                        }
+                        if failure is .Some(_) { break }
+                    }
+                    if failure is .None { snapshot = .Some(s) }
+                }
+            }
+        }
+    }
+    SyncResult { outcomes, snapshot, failure, notices }
+}
+
+fn store_snapshot(c: Client, s: Snapshot) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        let _ = tx.exec(sql"INSERT OR REPLACE INTO docs VALUES(${s.rev},${s.text})")?
+        let _ = tx.exec(sql"INSERT OR REPLACE INTO state VALUES('snapshot',${std.json.encode(s)})")?
+        let _ = tx.exec(sql"DELETE FROM upstream_sources")?
+        let _ = tx.exec(sql"DELETE FROM plugin_versions")?
+        provide { sql.InTx(tx.id()) } {
+            for source in s.upstream_sources ?? [] { store_source(source)? }
+        }
+        let _ = tx.exec(sql"DELETE FROM catalog")?
+        let prefix = "/machines/${c.session.auth.machine_id}/skills/"
+        let _ = tx.exec(sql"DELETE FROM toggles WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE method='PUT' AND path=$prefix || toggles.skill_id AND error='')")?
+        for skill in s.skills {
+            if skill.rev > 0 {
+                let _ = tx.exec(sql"INSERT OR IGNORE INTO cached_revs VALUES(${skill.skill_id},${skill.rev},${skill.manifest})")?
+            }
+            let _ = tx.exec(sql"INSERT INTO catalog VALUES(${skill.skill_id},${skill.slug},${skill.kind},${skill.rev},${skill.manifest},${skill.title})")?
+        }
+        for t in s.toggles {
+            let _ = tx.exec(sql"INSERT OR IGNORE INTO toggles VALUES(${t.skill_id},${t.enabled})")?
+        }
+        let _ = tx.exec(sql"UPDATE account SET last_seq=${s.seq}")?
+    })?
+}
+
+fn apply_sync_snapshot(c: Client, s: Snapshot)
+needs { Junction, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env }
+fails { sql.Error, std.os.Errno } {
+    store_snapshot(c, s)?
+    try { apply_docs(c)? } catch {
+        std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("Cannot read instructions at $path"),
+        Problem { message, .. } => std.sys.Stdio.eprintln(message),
+        _ => ?,
+    }
+    for skill in s.skills {
+        let enabled = sql"SELECT enabled FROM toggles WHERE skill_id=${skill.skill_id}".scalar_opt<i64>()? ?? 0
+        let _ = sql"DELETE FROM apply_errors WHERE skill_id=${skill.skill_id}".exec()?
+        let error = try {
+            materialize(c.home, c.root, c.agents, skill, enabled == 1)?
+            ""
+        } catch {
+            Problem { message, .. } => message,
+            std.sys.IoError { path, .. } => "Cannot apply ${skill.slug} at $path",
+            std.os.Errno { code } => "Cannot apply ${skill.slug} (OS error $code)",
+            _ => ?,
+        }
+        if error != "" {
+            let _ = sql"INSERT OR REPLACE INTO apply_errors VALUES(${skill.skill_id},$error)".exec()?
+            std.sys.Stdio.eprintln(error)
+        }
+    }
+}
+
+fn start_sync(mut d: Daemon, jobs: std.sync.Channel<SyncJob>) -> bool needs { sql.Db } fails { sql.Error } {
+    if d.sync_busy { return false }
+    let token = d.client.session.auth.token.clone()
+    if token == "" || d.revoked { return false }
+    let rows: Vec<SyncPending> = []
+    for row in sql"SELECT * FROM outbox WHERE error='' ORDER BY position".query_as<Pending>()? {
+        rows.push(SyncPending { idem: row.idem.clone(), method: row.method.clone(), path: row.path.clone(), body: row.body.clone() })
+    }
+    let job = SyncJob { url: d.client.session.url.clone(), token, root: d.client.root.clone(), rows }
+    if jobs.try_send(move job) is .Ok(_) {
+        d.sync_busy = true
+        d.running = true
+        return true
+    }
+    false
+}
+
+fn deliver_waiter(mut peers: Vec<Peer>, fd: i64, request: str, response: RpcReply)
+needs { std.sys.Stdio } {
+    if fd < 0 { return }
+    let found = -1i64
+    for i in 0..peers.len() {
+        if peers[i].fd == fd { found = i.to_i64(); break }
+    }
+    if found < 0 { return }
+    let server = jsonrpc.Server.new(response.clone())
+    if server.handle_bytes(request) is .Some(bytes) {
+        let index = found.to_u64()
+        try { frame(mut peers[index], bytes.to_str() ?? "")? } catch {
+            Problem { message, .. } => std.sys.Stdio.eprintln("Cannot reply to client: $message"),
+        }
+    }
+}
+
+fn waiter_reply(mut d: Daemon, waiter: SyncWaiter) -> RpcReply needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let op = waiter.op_id
+    if op != "" {
+        if sql"SELECT digest FROM operations WHERE id=$op".scalar_opt<str>()? is .Some(prev) {
+            if prev != waiter.digest {
+                return rpc_error(409, "The revision or hash changed", "sync.run")
+            }
+            return RpcReply { result: sql"SELECT receipt FROM operations WHERE id=$op".scalar<str>()? }
+        }
+    }
+    if sql"SELECT value FROM state WHERE name=${"conflict:$op"}".scalar_opt<str>()? is .Some(cid) {
+        return rpc_error(422, cid, "sync.run")
+    }
+    let queued = sql"SELECT count(*) FROM outbox WHERE error='' AND idem=$op".scalar<i64>()? > 0
+    if queued { d.error = .Some("Hub unavailable") }
+    d.last_ok = .Some(now())
+    d.error = .None
+    let status = if queued { "queued" } else { "applied" }
+    let receipt = std.json.encode(Receipt { op_id: op.clone(), status })
+    if op != "" {
+        let _ = sql"INSERT INTO operations VALUES($op,${waiter.digest},$receipt)".exec()?
+    }
+    RpcReply { result: receipt }
+}
+
+fn ensure_sync_waiters(mut d: Daemon, mut peers: Vec<Peer>, jobs: std.sync.Channel<SyncJob>) -> bool
+needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    if d.sync_busy || d.sync_waiters.len() == 0 { return false }
+    if d.client.session.auth.token == "" || d.revoked {
+        let rejected = std.mem.take(mut d.sync_waiters)
+        for waiter in rejected {
+            deliver_waiter(mut peers, waiter.fd, waiter.request, rpc_error(401, "Invalid or expired credentials", "sync.run"))
+        }
+        return false
+    }
+    start_sync(mut d, jobs)?
+}
+
+fn sync_tick(mut d: Daemon, mut peers: Vec<Peer>, jobs: std.sync.Channel<SyncJob>, results: std.sync.Channel<SyncResult>, transport: str) -> bool
+needs { Junction, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
+fails { sql.Error } {
+    let done: Option<SyncResult> = match results.try_recv() { .Ok(result) => .Some(result), _ => .None }
+    let .Some(result) = done else { return false }
+    let SyncResult { outcomes, snapshot, failure, notices } = result
+    for notice in notices { std.sys.Stdio.eprintln(notice) }
+    if outcomes.len() > 0 {
+        sql.tx_write(|mut tx: sql.Tx| {
+            for outcome in outcomes {
+                let next_retry = outcome.next_retry
+                let _ = tx.exec(sql"UPDATE outbox SET attempts=attempts+1,next_retry=$next_retry WHERE idem=${outcome.idem}")?
+                match outcome.action {
+                    "deleted" => {
+                        let _ = tx.exec(sql"DELETE FROM outbox WHERE idem=${outcome.idem}")?
+                    },
+                    "conflict" => {
+                        let _ = tx.exec(sql"INSERT OR REPLACE INTO state VALUES(${"conflict:${outcome.idem}"},${outcome.conflict_id})")?
+                        let _ = tx.exec(sql"DELETE FROM outbox WHERE idem=${outcome.idem}")?
+                    },
+                    "failed" => {
+                        let _ = tx.exec(sql"UPDATE outbox SET error=${outcome.error},next_retry=NULL WHERE idem=${outcome.idem}")?
+                    },
+                    _ => {},
+                }
+            }
+        })?
+    }
+    let failure_now = failure
+    if failure_now is .None {
+        if snapshot is .Some(s) {
+            try { d.client.agents = detected(d.client.home)? } catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("Cannot detect agents"),
+            }
+            let applied = try {
+                apply_sync_snapshot(d.client, s)?
+                true
+            } catch {
+                std.os.Errno { .. } => {
+                    failure_now = .Some(SyncFailure { status: 500, message: "Operating system error", problem: false })
+                    false
+                },
+                err => {
+                    failure_now = .Some(SyncFailure { status: 500, message: database_message("Database", err), problem: false })
+                    false
+                },
+            }
+            if applied {
+                d.last_ok = .Some(now())
+                d.error = .None
+            }
+        } else {
+            failure_now = .Some(SyncFailure { status: 500, message: "Cannot apply snapshot", problem: false })
+        }
+    }
+    let failed = false
+    let fail_status = 0u16
+    let fail_message = ""
+    if failure_now is .Some(f) {
+        failed = true
+        fail_status = f.status
+        fail_message = f.message.clone()
+    }
+    if failed {
+        if failure_now is .Some(f) && f.problem {
+            sync_failure(mut d, fail_status, fail_message)
+            if d.error is .None && d.sync_waiters.len() == 0 && d.sync_next_waiters.len() == 0 {
+                std.sys.Stdio.eprintln(fail_message)
+            }
+        } else {
+            if d.sync_waiters.len() == 0 && d.sync_next_waiters.len() == 0 { std.sys.Stdio.eprintln("Cannot apply snapshot") }
+            d.error = .None
+        }
+    }
+    d.transport = transport.clone()
+    d.sync_busy = false
+    d.running = false
+    let waiters = std.mem.take(mut d.sync_waiters)
+    for waiter in waiters {
+        let response = if failed {
+            rpc_error(fail_status, fail_message, "sync.run")
+        } else {
+            try { waiter_reply(mut d, waiter)? } catch { err => rpc_error(500, database_message("Database", err), "sync.run") }
+        }
+        deliver_waiter(mut peers, waiter.fd, waiter.request, response)
+    }
+    d.sync_waiters = std.mem.take(mut d.sync_next_waiters)
+    if d.sync_waiters.len() > 0 {
+        if d.client.session.auth.token == "" || d.revoked {
+            let rejected = std.mem.take(mut d.sync_waiters)
+            for waiter in rejected {
+                deliver_waiter(mut peers, waiter.fd, waiter.request, rpc_error(401, "Invalid or expired credentials", "sync.run"))
+            }
+        } else {
+            let _ = start_sync(mut d, jobs)?
+        }
+    }
+    true
 }
 
 fn watch_config() -> watch.Config {
@@ -357,7 +730,8 @@ fn sync_request(method: str) -> bool {
 fn serve_clients(mut d: Daemon, mut peers: Vec<Peer>, mut listener: i64, mut watcher: watch.Watch,
     mut parents: Vec<str>, jobs: std.sync.Channel<Source>, checked: std.sync.Channel<CheckResult>,
     app_jobs: std.sync.Channel<AppUpdateJob>, app_events: std.sync.Channel<AppUpdateEvent>,
-    signals: std.sys.SignalWatcher, changes: std.sync.Channel<str>, polls: std.sync.Channel<LoginPoll>, results: std.sync.Channel<LoginResult>)
+    signals: std.sys.SignalWatcher, changes: std.sync.Channel<str>, polls: std.sync.Channel<LoginPoll>, results: std.sync.Channel<LoginResult>,
+    sync_jobs: std.sync.Channel<SyncJob>, sync_results: std.sync.Channel<SyncResult>)
 needs { Junction, Vault, sql.Db, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let root = d.client.root.clone()
@@ -411,21 +785,40 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             if d.last_ok is .Some(_) { d.transport = transport.clone() }
             next_sync = 0
         }
-        if time >= next_sync && std.sys.Clock.now() >= first_sync_ready && machine != "" && !d.revoked && !d.update_draining {
-            d.running = true
-            publish_view(d,mut peers,true)?
-            try { refresh(mut d)? } catch {
-                Problem { status, message } => {
-                    sync_failure(mut d,status,message)
-                    if d.error is .None { std.sys.Stdio.eprintln(message) }
-                },
-                _ => { std.sys.Stdio.eprintln("Cannot apply snapshot"); d.error = .None },
-            }
+        let sync_completed = try {
+            sync_tick(mut d,mut peers,sync_jobs,sync_results,transport)?
+        } catch {
+            err => { std.sys.Stdio.eprintln(database_message("Database",err)); d.error = .None; false },
+        }
+        if sync_completed {
             docs = watch_docs(d.client,mut watcher,mut parents)
-            d.running = false
-            d.transport = transport.clone()
-            next_sync = time + if d.error is .Some(_) { 10 } else { 60 }
+            next_sync = now() + if d.error is .Some(_) { 10 } else { 60 }
             dirty = true
+            for p in mut peers {
+                if p.fd >= 0 && p.tx.len() > 0 {
+                    try { drain_output(mut p)? } catch { Problem { message, .. } => std.sys.Stdio.eprintln("Cannot flush reply: $message") }
+                }
+            }
+        }
+        if ensure_sync_waiters(mut d,mut peers,sync_jobs)? {
+            publish_view(d,mut peers,true)?
+            dirty = true
+        }
+        if time >= next_sync && std.sys.Clock.now() >= first_sync_ready && machine != "" && !d.revoked && d.client.session.auth.token != "" && !d.update_draining && !d.sync_busy {
+            let detected_ok = true
+            try { d.client.agents = detected(d.client.home)? } catch {
+                std.sys.IoError { .. } => {
+                    detected_ok = false
+                    std.sys.Stdio.eprintln("Cannot apply snapshot")
+                    d.error = .None
+                },
+            }
+            if detected_ok {
+                if start_sync(mut d,sync_jobs)? {
+                    publish_view(d,mut peers,true)?
+                    dirty = true
+                } else { next_sync = now() + 5 }
+            } else { next_sync = now() + if d.error is .Some(_) { 10 } else { 60 } }
         }
         if machine != "" && !d.revoked && d.error is .None && d.last_ok is .Some(_) && !d.update_draining {
             if time >= check_at {
@@ -489,12 +882,17 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                         d.running = true
                         dirty = true
                         publish_view(d,mut peers,true)?
-                        if peers[i].fd < 0 { d.running = false; break }
+                        if peers[i].fd < 0 { if !d.sync_busy { d.running = false }; break }
                     }
                     process_rpc(mut d,mut peers[i],text)?
                     drain_output(mut peers[i])?
                     if d.stop { return }
-                    d.running = false
+                    if !d.sync_busy { d.running = false }
+                    if ensure_sync_waiters(mut d,mut peers,sync_jobs)? {
+                        publish_view(d,mut peers,true)?
+                        dirty = true
+                        if peers[i].fd < 0 { break }
+                    }
                     if writes_state(method) && cli != "status" && cli != "list" {
                         dirty = true
                         let retry = sql"SELECT min(next_retry) FROM outbox".scalar_opt<i64>()? ?? 0
@@ -507,8 +905,11 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             } catch {
                 Problem { message, .. } => {
                     if message != "Disconnected" { std.sys.Stdio.eprintln(message) }
-                    d.running = false
-                    Transport.close(peers[i].fd)
+                    if !d.sync_busy { d.running = false }
+                    let closed_fd = peers[i].fd
+                    d.sync_waiters.retain { w => w.fd != closed_fd }
+                    d.sync_next_waiters.retain { w => w.fd != closed_fd }
+                    Transport.close(closed_fd)
                     peers[i].fd = -1
                 },
                 _ => ?,
@@ -574,6 +975,10 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         d.update_job = ""
         d.update_draining = false
         d.update_draining_until = 0
+        d.sync_busy = false
+        d.running = false
+        d.sync_waiters.clear()
+        d.sync_next_waiters.clear()
         if d.app_update.state == "checking" || d.app_update.state == "downloading" {
             let (reset_update, reset_reason) = init_app_update(root)
             d.app_update = reset_update
@@ -593,6 +998,10 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         defer app_jobs.release()
         let app_events = std.sync.Channel.new<AppUpdateEvent>(32)
         defer app_events.release()
+        let sync_jobs = std.sync.Channel.new<SyncJob>(2)
+        defer sync_jobs.release()
+        let sync_results = std.sync.Channel.new<SyncResult>(2)
+        defer sync_results.release()
         let current = d.client.session.clone()
         let since = cached_snapshot()?.seq
         scope {
@@ -604,7 +1013,9 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             defer std.tasks.Task.cancel(move checks)
             let app_updates = fork { provide { std.sys.Env.Snapshot } { app_update_worker(app_jobs,app_events) } }
             defer std.tasks.Task.cancel(move app_updates)
-            serve_clients(mut d,mut peers,mut listener,mut watcher,mut parents,jobs,checked,app_jobs,app_events,signals,channel,polls,results)?
+            let sync_worker_task = fork { sync_worker(sync_jobs,sync_results) }
+            defer std.tasks.Task.cancel(move sync_worker_task)
+            serve_clients(mut d,mut peers,mut listener,mut watcher,mut parents,jobs,checked,app_jobs,app_events,signals,channel,polls,results,sync_jobs,sync_results)?
         }
         if current.auth.machine_id == d.client.session.auth.machine_id { return }
     }

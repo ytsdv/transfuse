@@ -310,3 +310,69 @@ test "conflict edits preserve executable flags for new text and existing blobs" 
         }
     }
 }
+
+test "daemon answers status and stop while a sync is stalled" {
+    provide { NativeVault, SystemVault, Junction, std.os.Libc, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        local_schema()?
+        let d = daemon_fixture(tmp.path())
+        d.client.session.auth = Credentials { machine_id: "one", token: "secret" }
+        let sync_jobs = std.sync.Channel.new<SyncJob>(2)
+        defer sync_jobs.release()
+        let sync_results = std.sync.Channel.new<SyncResult>(2)
+        defer sync_results.release()
+        queue("POST", "/docs/agents-base/revs", "{}", false, "row1")?
+        let run = peer(9)
+        process_rpc(mut d, mut run, r#"{"jsonrpc":"2.0","id":1,"method":"sync.run","params":{}}"#)?
+        assert !d.sync_busy && !d.running && next_frame(mut run.tx)? is .None
+        let no_peers: Vec<Peer> = []
+        assert ensure_sync_waiters(mut d, mut no_peers, sync_jobs)? && d.sync_busy && d.running
+        let .Ok(job) = sync_jobs.try_recv() else { fail bad("Expected a sync job") }
+        assert job.rows.len() == 1 && job.rows[0].idem == "row1"
+        let status_peer = peer(10)
+        process_rpc(mut d, mut status_peer, r#"{"jsonrpc":"2.0","id":2,"method":"daemon.status","params":{}}"#)?
+        let status = decode<std.json.Value>(next_frame(mut status_peer.tx)? ?? "")?
+        assert (status.get("result")? .get("running") ?? .Null).as_bool() == .Some(true)
+        let stop_peer = peer(11)
+        process_rpc(mut d, mut stop_peer, r#"{"jsonrpc":"2.0","id":3,"method":"daemon.stop","params":{}}"#)?
+        let stopped = decode<std.json.Value>(next_frame(mut stop_peer.tx)? ?? "")?
+        assert stopped.get("result")?.encode() == "{}" && d.stop
+        assert sync_results.try_send(SyncResult { failure: .Some(SyncFailure { status: 503, message: "Cannot reach hub" }) }) is .Ok(_)
+        let waiting: Vec<Peer> = []
+        waiting.push(run)
+        assert sync_tick(mut d, mut waiting, sync_jobs, sync_results, "sse")?
+        let failed = decode<std.json.Value>(next_frame(mut waiting[0].tx)? ?? "")?
+        assert number(failed.get("error")?, "code") == -32003
+        assert !d.sync_busy && !d.running && d.error is .Some(_)
+    }
+}
+
+test "sync tick applies outbox outcomes and a snapshot on the main thread" {
+    provide { NativeVault, SystemVault, Junction, std.os.Libc, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        local_schema()?
+        let d = daemon_fixture(tmp.path())
+        d.client.session.auth = Credentials { machine_id: "one", token: "secret" }
+        d.sync_busy = true
+        d.running = true
+        queue("POST", "/docs/agents-base/revs", "{}", false, "row1")?
+        let sync_jobs = std.sync.Channel.new<SyncJob>(2)
+        defer sync_jobs.release()
+        let sync_results = std.sync.Channel.new<SyncResult>(2)
+        defer sync_results.release()
+        let snapshot = Snapshot { seq: 5, rev: 2, text: "hello", skills: [], toggles: [], conflicts: [], pending_pairs: [] }
+        assert sync_results.try_send(SyncResult {
+            outcomes: [SyncOutcome { idem: "row1", action: "deleted", next_retry: now() + 10 }],
+            snapshot: .Some(snapshot)
+        }) is .Ok(_)
+        let peers: Vec<Peer> = []
+        assert sync_tick(mut d, mut peers, sync_jobs, sync_results, "sse")?
+        assert !d.sync_busy && !d.running && d.last_ok is .Some(_) && d.error is .None
+        assert d.transport == "sse"
+        assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
+        assert cached_snapshot()?.seq == 5 && cached_snapshot()?.text == "hello"
+        assert sql"SELECT count(*) FROM docs WHERE rev=2".scalar<i64>()? == 1
+    }
+}
