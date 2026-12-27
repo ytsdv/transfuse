@@ -22,7 +22,7 @@ jobs:
     steps:
       - if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Blood
         if: runner.os != 'Windows'
         run: |
@@ -90,7 +90,7 @@ jobs:
   docker:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: docker compose config -q
       - run: docker build -t transfuse:ci .
       - run: docker run --rm transfuse:ci --help
