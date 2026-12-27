@@ -363,7 +363,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let root = d.client.root.clone()
     let machine = d.client.session.auth.machine_id.clone()
     let next_sync = 0i64
-    let first_sync_ready = std.sys.Clock.now() + 200000000u64
+    let first_sync_ready = std.u64.MAX
     let transport = "interval"
     let next_scan = 0i64
     let claude = claude_home(d.client.home)
@@ -456,6 +456,8 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             }
             next_scan = time+30
             if before != "" && before != std.json.encode(discoveries()?) { dirty = true }
+            // Give status requests the full startup window after plugin discovery.
+            if first_sync_ready == std.u64.MAX { first_sync_ready = std.sys.Clock.now() + 200000000u64 }
         }
         if peers.len() < 64 {
             let fd = Transport.accept(listener)

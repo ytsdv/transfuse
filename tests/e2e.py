@@ -1179,11 +1179,16 @@ def app_updates(root):
             "url": f"http://127.0.0.1:{hung_port}",
             "auth": {"machine_id": "hung-test", "token": "tok"},
         }))
-        hh_env = dict(environment(hh_home), TRANSFUSE_DISABLE_AUTOUPDATE="1")
+        # Plugin discovery can take longer than the startup window for status requests.
+        slow_plugin = hh_home / "claude"
+        slow_plugin.write_text("#!/bin/sh\nsleep 0.35\necho '[]'\n")
+        slow_plugin.chmod(0o700)
+        hh_env = dict(environment(hh_home), TRANSFUSE_DISABLE_AUTOUPDATE="1", TRANSFUSE_CLAUDE=str(slow_plugin))
         hh_daemon = subprocess.Popen([str(inst_cli), "daemon", "run"], env=hh_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             answered = 0
-            for _ in range(40):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
                 res = subprocess.run([str(inst_cli), "daemon", "status"], env=hh_env, text=True, capture_output=True, timeout=3)
                 if res.returncode == 0:
                     st = json.loads(res.stdout)
@@ -1196,11 +1201,12 @@ def app_updates(root):
         finally:
             if hh_daemon.poll() is None:
                 hh_daemon.terminate()
-                hh_daemon.wait(timeout=5)
             hung_stop.set()
             hung_sock.close()
+            hung_thread.join()
             for c in hung_conns:
                 c.close()
+            hh_daemon.wait(timeout=5)
 
         # Full stopped-daemon self-upgrade swaps both CLI and sibling GUI atomically and supports --json.
         up_info = json.loads(subprocess.check_output([str(inst_cli), "upgrade", "--json"], env=env, text=True, timeout=20))
