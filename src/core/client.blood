@@ -21,7 +21,7 @@ fn queue(method: str, path: str, body: str, replace: bool = false, op: str = "")
 needs { sql.Db, std.sys.Random }
 fails { sql.Error, std.os.Errno } {
     let key = if op == "" { secret()? } else { op.clone() }
-    if replace && sql"UPDATE outbox SET idem=$key,body=$body,attempts=0,next_retry=NULL WHERE method=$method AND path=$path AND error=''".exec()? > 0 { return }
+    if replace && sql"UPDATE outbox SET idem=$key,body=$body,attempts=0,next_retry=NULL WHERE method=$method AND path=$path AND error='' AND in_flight=0".exec()? > 0 { return }
     let _ = sql"INSERT INTO outbox(idem,method,path,body) VALUES($key,$method,$path,$body)".exec()?
 }
 
@@ -32,7 +32,7 @@ fails { sql.Error, std.os.Errno, Problem } {
     sql.tx_write(|mut tx: sql.Tx| {
         provide { sql.InTx(tx.id()) } {
             let base = rev
-            if sql"SELECT body FROM outbox WHERE path=$path AND error=''".scalar_opt<str>()? is .Some(body) {
+            if sql"SELECT body FROM outbox WHERE path=$path AND error='' AND in_flight=0".scalar_opt<str>()? is .Some(body) {
                 base = number(decode<std.json.Value>(body)?, "base_rev")
             }
             queue("POST", path, "{\"base_rev\":$base,\"text\":${std.json.encode(text)}}", true, op)?
@@ -106,8 +106,16 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 fn set_remote_enabled(c: Client, target_id: str, name: str, enabled: bool, op: str = "")
 needs { sql.Db, SyncBackend }
 fails { sql.Error, Problem } {
-    let skill = load_skill(name)?
-    let id = skill.skill_id
+    let id = ""
+    if sql"SELECT skill_id FROM catalog WHERE slug=$name".scalar_opt<str>()? is .Some(found) {
+        id = found
+    } else {
+        let snap = decode<Snapshot>(api(c, "GET", "/snapshot")?.text())?
+        for skill in snap.skills {
+            if skill.slug == name || skill.skill_id == name { id = skill.skill_id.clone(); break }
+        }
+        if id == "" { fail Problem { status: 404, message: "Unknown skill $name" } }
+    }
     let path = "/machines/$target_id/skills/$id"
     let _ = checked(SyncBackend.send(request("PUT", path, c.session.auth.token, body: "{\"enabled\":$enabled}", key: op.clone()))?)?
 }
@@ -222,7 +230,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             let revs = "/skills/$name/revs"
             let path = if known is .None { "/skills" } else { revs.clone() }
             // Queue the replacement after its blobs and keep the original merge base.
-            for row in sql"SELECT * FROM outbox WHERE method='POST' AND (path='/skills' OR path=$revs) AND error='' ORDER BY position".query_as<Pending>()? {
+            for row in sql"SELECT * FROM outbox WHERE method='POST' AND (path='/skills' OR path=$revs) AND error='' AND in_flight=0 ORDER BY position".query_as<Pending>()? {
                 let body = decode<std.json.Value>(row.body)?
                 if field(body,"slug") != name { continue }
                 base = number(body,"base_rev")

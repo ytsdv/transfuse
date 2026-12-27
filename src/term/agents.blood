@@ -63,8 +63,10 @@ fn agents(s: App, mut v: tui.View<u8>) {
     let base = num(ranges,"base_lines")
     let local = num(ranges,"local_lines")
     v.row(.{ width: .Fill, height: fixed(1) }) { v =>
-        cell(mut v," Base  r${num(s.docs,"base_rev")}, $base lines, every machine")
-        cell(mut v," Local  $local lines, never leaves here",s.width/2,v.theme().accent)
+        let base_noun = if base == 1 { "line" } else { "lines" }
+        let local_noun = if local == 1 { "line" } else { "lines" }
+        cell(mut v," Base  r${num(s.docs,"base_rev")}, $base $base_noun, every machine")
+        cell(mut v," Local  $local $local_noun, never leaves here",s.width/2,v.theme().accent)
     }
     v.divider()
     if s.rows.len() == 0 { cell(mut v," No matching agent."); return }

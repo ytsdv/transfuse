@@ -272,17 +272,23 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         "publish" | "import" => {
             let op = secret()?
             publish_dir(c, id, flag(args, "--name", std.path.file_name(id) ?? ""), op)?
-            send_pending(c)?
-            if sql"SELECT value FROM state WHERE name=${"conflict:$op"}".scalar_opt<str>()? is .Some(cid) {
-                fail Problem { status: 409, message: "Conflict $cid. Run transfuse resolve $cid to resolve it." }
+            let send_err: Option<Problem> = .None
+            try { send_pending(c)? } catch {
+                Problem { status, message } => send_err = .Some(Problem { status, message }),
+                _ => ?,
             }
+            if sql"SELECT value FROM state WHERE name=${"conflict:$op"}".scalar_opt<str>()? is .Some(cid) {
+                fail Problem { status: 409, message: "Conflict $cid. Run transfuse resolve $cid --ours|--theirs|--edit|--abandon to resolve it." }
+            }
+            if send_err is .Some(problem) { fail problem }
         },
         "agents" => agents_command(c, args)?,
         "outbox" => match id {
             "" | "list" => print_line(std.json.encode_pretty(sql"SELECT * FROM outbox ORDER BY position".query_as<Pending>()?))?,
             "clear" => {
-                let count = sql"DELETE FROM outbox WHERE error!=''".exec()?
-                print_line("Removed $count failed requests")?
+                let count = sql"DELETE FROM outbox WHERE error!='' AND in_flight=0".exec()?
+                let noun = if count == 1 { "request" } else { "requests" }
+                print_line("Removed $count failed $noun")?
             },
             _ => fail bad("Use outbox list or clear"),
         },

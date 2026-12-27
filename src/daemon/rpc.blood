@@ -88,17 +88,18 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         },
         "sync.run" => sync(c)?,
         "outbox.retry" => {
-            if sql"UPDATE outbox SET error='',next_retry=NULL WHERE idem=$id OR $id=''".exec()? == 0 { fail stale() }
+            if sql"UPDATE outbox SET error='',next_retry=NULL WHERE (idem=$id OR $id='') AND in_flight=0".exec()? == 0 { fail stale() }
             sync(c)?
         },
         "outbox.clear" => {
             if j.get_view("confirmed_ids") is .Some(ids) {
+                if sql"SELECT count(*) FROM outbox WHERE in_flight=1".scalar<i64>()? > 0 { fail stale() }
                 let expected = decode<Vec<str>>(ids.encode())?
                 let current: Vec<str> = []
                 for item in sql"SELECT * FROM outbox ORDER BY position".query_as<Pending>()? { current.push(item.idem.clone()) }
                 if expected != current || current.len() == 0 { fail stale() }
-                let _ = sql"DELETE FROM outbox".exec()?
-            } else if sql"DELETE FROM outbox WHERE error!='' AND (idem=$id OR $id='')".exec()? == 0 { fail bad("Only failed changes can be cleared") }
+                let _ = sql"DELETE FROM outbox WHERE in_flight=0".exec()?
+            } else if sql"DELETE FROM outbox WHERE error!='' AND in_flight=0 AND (idem=$id OR $id='')".exec()? == 0 { fail bad("Only failed changes can be cleared") }
         },
         "skills.get" => return skill_details(c,id)?,
         "skills.setEnabled" => {
@@ -333,22 +334,121 @@ struct Receipt { op_id: str, status: str }
 
 struct SyncRpcResult { deferred: bool = false, result: str = "" }
 
-fn queue_sync_run(mut d: Daemon, fd: i64, request: jsonrpc.Request, text: str) -> SyncRpcResult
-needs { sql.Db } fails { sql.Error, Problem } {
+fn cli_args_of(j: std.json.Value) -> Vec<str> {
+    decode<Vec<str>>((j.get("args") ?? .Null).encode()) ?? []
+}
+
+fn should_defer_while_syncing(d: Daemon, method: str, j: std.json.Value) -> bool {
+    if !d.sync_busy { return false }
+    if method == "cli.run" {
+        let args = cli_args_of(j)
+        let cmd = arg(args, 0)
+        return match cmd {
+            "enable" | "disable" | "publish" | "import" | "update" | "add" | "adopt" | "dismiss" | "resolve" | "machines" => true,
+            _ => false,
+        }
+    }
+    if method == "skills.setEnabled" {
+        let machine_id = field(j, "machine_id")
+        return machine_id != "" && machine_id != d.client.session.auth.machine_id
+    }
+    match method {
+        "agents.saveBase" | "skills.publish" | "skills.add" | "skills.update" | "skills.adopt" |
+        "machines.invite" | "machines.revoke" | "machines.decide" | "conflicts.resolve" | "conflicts.abandon" => true,
+        _ => false,
+    }
+}
+
+fn enqueue_sync_waiter(mut d: Daemon, move waiter: SyncWaiter) {
+    if d.sync_busy { d.sync_next_waiters.push(move waiter) } else { d.sync_waiters.push(move waiter) }
+}
+
+fn try_async_sync_rpc(mut d: Daemon, fd: i64, request: jsonrpc.Request, text: str) -> Option<SyncRpcResult>
+needs { Junction, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let method = request.method
     let j = decode<std.json.Value>(request.params ?? "{}")?
     if !j.is_object() { fail bad("Expected object parameters") }
-    let op = field(j,"op_id")
-    let digest = sha("sync.run:${j.encode()}")
+    if should_defer_while_syncing(d, method, j) {
+        d.deferred_rpcs.push(DeferredRpc { fd, text: text.clone(), method: method.clone() })
+        return .Some(SyncRpcResult { deferred: true })
+    }
+    let is_cli_sync = method == "cli.run" && cli_args_of(j) == ["sync"]
+    let is_cli_publish = method == "cli.run" && (arg(cli_args_of(j), 0) == "publish" || arg(cli_args_of(j), 0) == "import")
+    let is_local_toggle = method == "skills.setEnabled" && {
+        let machine_id = field(j, "machine_id")
+        machine_id == "" || machine_id == d.client.session.auth.machine_id
+    }
+    let handled = method == "sync.run" || method == "outbox.retry" || is_local_toggle ||
+        method == "agents.saveBase" || method == "skills.publish" || is_cli_sync || is_cli_publish
+    if !handled { return .None }
+    let op = field(j, "op_id")
+    let digest = sha("$method:${j.encode()}")
     if op != "" {
         if sql"SELECT digest FROM operations WHERE id=$op".scalar_opt<str>()? is .Some(prev) {
             if digest != prev { fail stale() }
-            return SyncRpcResult { deferred: false, result: sql"SELECT receipt FROM operations WHERE id=$op".scalar<str>()? }
+            return .Some(SyncRpcResult { deferred: false, result: sql"SELECT receipt FROM operations WHERE id=$op".scalar<str>()? })
         }
     }
     if d.client.session.auth.token == "" || d.revoked { fail unauthorized() }
-    let waiter = SyncWaiter { fd, request: text.clone(), op_id: op.clone(), digest, entity: field(j,"id",field(j,"slug")) }
-    if d.sync_busy { d.sync_next_waiters.push(waiter) } else { d.sync_waiters.push(waiter) }
-    SyncRpcResult { deferred: true }
+    if method == "sync.run" || is_cli_sync {
+        enqueue_sync_waiter(mut d, SyncWaiter {
+            fd, request: text.clone(), method: method.clone(), op_id: op, digest,
+            entity: field(j, "id", field(j, "slug")), offline_ok: false, cli_output: is_cli_sync
+        })
+        return .Some(SyncRpcResult { deferred: true })
+    }
+    if method == "outbox.retry" {
+        let id = field(j, "id")
+        if sql"UPDATE outbox SET error='',next_retry=NULL WHERE (idem=$id OR $id='') AND in_flight=0".exec()? == 0 { fail stale() }
+        enqueue_sync_waiter(mut d, SyncWaiter {
+            fd, request: text.clone(), method: method.clone(), op_id: op, digest,
+            entity: id, offline_ok: false, cli_output: false
+        })
+        return .Some(SyncRpcResult { deferred: true })
+    }
+    if is_local_toggle {
+        let id = field(j, "id")
+        let .Some(on) = (j.get("enabled") ?? .Null).as_bool() else { fail bad("Expected enabled") }
+        set_enabled(d.client, id, on, op)?
+        enqueue_sync_waiter(mut d, SyncWaiter {
+            fd, request: text.clone(), method: method.clone(), op_id: op, digest,
+            entity: id, offline_ok: true, cli_output: false
+        })
+        return .Some(SyncRpcResult { deferred: true })
+    }
+    if method == "agents.saveBase" {
+        let rev = cached_snapshot()?.rev
+        let base = number(j, "base_rev")
+        if base < 0 || base > rev { fail stale() }
+        queue_base(base, required(j, "text")?, op)?
+        apply_docs(d.client)?
+        enqueue_sync_waiter(mut d, SyncWaiter {
+            fd, request: text.clone(), method: method.clone(), op_id: op, digest,
+            entity: "agents-base", offline_ok: true, cli_output: false
+        })
+        return .Some(SyncRpcResult { deferred: true })
+    }
+    if method == "skills.publish" {
+        let slug = required(j, "slug")?
+        if (sql"SELECT rev FROM catalog WHERE slug=$slug".scalar_opt<i64>()? ?? 0) != number(j, "base_rev") { fail stale() }
+        publish_dir(d.client, required(j, "path")?, slug, op)?
+        enqueue_sync_waiter(mut d, SyncWaiter {
+            fd, request: text.clone(), method: method.clone(), op_id: op, digest,
+            entity: slug, offline_ok: true, cli_output: false
+        })
+        return .Some(SyncRpcResult { deferred: true })
+    }
+    // cli.run publish / import
+    let args = cli_args_of(j)
+    let id = arg(args, 1)
+    let pub_op = secret()?
+    publish_dir(d.client, id, flag(args, "--name", std.path.file_name(id) ?? ""), pub_op)?
+    enqueue_sync_waiter(mut d, SyncWaiter {
+        fd, request: text.clone(), method: method.clone(), op_id: pub_op, digest: "",
+        entity: id, offline_ok: true, cli_output: true
+    })
+    .Some(SyncRpcResult { deferred: true })
 }
 
 fn process_rpc(mut d: Daemon, mut p: Peer, text: str)
@@ -358,8 +458,7 @@ fails { Problem } {
     let response = RpcReply { result: "", error: .Some(jsonrpc.RpcError.invalid_request()) }
     if (try jsonrpc.parse_message(text)) is .Ok(.Request { request }) {
         response = try {
-            if request.method == "sync.run" {
-                let queued = queue_sync_run(mut d,p.fd,request,text)?
+            if try_async_sync_rpc(mut d, p.fd, request, text)? is .Some(queued) {
                 if queued.deferred {
                     deferred = true
                     RpcReply { result: "" }

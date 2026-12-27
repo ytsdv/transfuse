@@ -111,7 +111,9 @@ fn skills(s: App, mut v: tui.View<u8>) {
         let names = data.discoveries[0].slug.clone()
         if data.discoveries.len() > 1 { names.push(", ${data.discoveries[1].slug}") }
         v.row(.{ width: .Fill, height: fixed(1) }) { v =>
-            cell(mut v," + ${data.discoveries.len()} skills on this machine are not synced  $names")
+            let n = data.discoveries.len()
+            let phrase = if n == 1 { "1 skill on this machine is not synced" } else { "$n skills on this machine are not synced" }
+            cell(mut v," + $phrase  $names")
             cell(mut v,"i review",10,v.theme().title)
         }
     }

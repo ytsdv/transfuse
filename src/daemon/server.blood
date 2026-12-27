@@ -347,19 +347,34 @@ fails { sql.Error, std.os.Errno } {
     }
 }
 
+fn prune_peer_waiters(mut d: Daemon, fd: i64) {
+    if fd < 0 { return }
+    d.sync_waiters.retain { w => w.fd != fd }
+    d.sync_next_waiters.retain { w => w.fd != fd }
+    d.deferred_rpcs.retain { r => r.fd != fd }
+}
+
 fn start_sync(mut d: Daemon, jobs: std.sync.Channel<SyncJob>) -> bool needs { sql.Db } fails { sql.Error } {
     if d.sync_busy { return false }
     let token = d.client.session.auth.token.clone()
     if token == "" || d.revoked { return false }
     let rows: Vec<SyncPending> = []
-    for row in sql"SELECT * FROM outbox WHERE error='' ORDER BY position".query_as<Pending>()? {
-        rows.push(SyncPending { idem: row.idem.clone(), method: row.method.clone(), path: row.path.clone(), body: row.body.clone() })
-    }
-    let job = SyncJob { url: d.client.session.url.clone(), token, root: d.client.root.clone(), rows }
+    sql.tx_write(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            for row in sql"SELECT * FROM outbox WHERE error='' AND in_flight=0 ORDER BY position".query_as<Pending>()? {
+                let _ = sql"UPDATE outbox SET in_flight=1 WHERE idem=${row.idem}".exec()?
+                rows.push(SyncPending { idem: row.idem.clone(), method: row.method.clone(), path: row.path.clone(), body: row.body.clone() })
+            }
+        }
+    })?
+    let job = SyncJob { url: d.client.session.url.clone(), token, root: d.client.root.clone(), rows: rows.clone() }
     if jobs.try_send(move job) is .Ok(_) {
         d.sync_busy = true
         d.running = true
         return true
+    }
+    if rows.len() > 0 {
+        let _ = sql"UPDATE outbox SET in_flight=0".exec()?
     }
     false
 }
@@ -381,27 +396,63 @@ needs { std.sys.Stdio } {
     }
 }
 
-fn waiter_reply(mut d: Daemon, waiter: SyncWaiter) -> RpcReply needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn record_pending_op(mut peers: Vec<Peer>, waiter: SyncWaiter) {
+    if waiter.fd < 0 || waiter.op_id == "" { return }
+    for p in mut peers {
+        if p.fd == waiter.fd {
+            p.pending.push(PendingOp { id: waiter.op_id.clone(), entity: waiter.entity.clone() })
+            return
+        }
+    }
+}
+
+fn waiter_reply(mut d: Daemon, mut peers: Vec<Peer>, waiter: SyncWaiter, failed: bool, fail_status: u16, fail_message: str) -> RpcReply
+needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let op = waiter.op_id
-    if op != "" {
+    if op != "" && !waiter.cli_output {
         if sql"SELECT digest FROM operations WHERE id=$op".scalar_opt<str>()? is .Some(prev) {
             if prev != waiter.digest {
-                return rpc_error(409, "The revision or hash changed", "sync.run")
+                return rpc_error(409, "The revision or hash changed", waiter.method)
             }
             return RpcReply { result: sql"SELECT receipt FROM operations WHERE id=$op".scalar<str>()? }
         }
     }
-    if sql"SELECT value FROM state WHERE name=${"conflict:$op"}".scalar_opt<str>()? is .Some(cid) {
-        return rpc_error(422, cid, "sync.run")
+    if op != "" {
+        if sql"SELECT value FROM state WHERE name=${"conflict:$op"}".scalar_opt<str>()? is .Some(cid) {
+            if waiter.cli_output {
+                return rpc_error(409, "Conflict $cid. Run transfuse resolve $cid --ours|--theirs|--edit|--abandon to resolve it.", waiter.method)
+            }
+            return rpc_error(422, cid, waiter.method)
+        }
     }
-    let queued = sql"SELECT count(*) FROM outbox WHERE error='' AND idem=$op".scalar<i64>()? > 0
-    if queued { d.error = .Some("Hub unavailable") }
-    d.last_ok = .Some(now())
-    d.error = .None
+    if failed {
+        if waiter.offline_ok && fail_status == 503 {
+            d.error = .Some("Hub unavailable")
+            if waiter.cli_output { return RpcReply { result: std.json.encode("") } }
+            let receipt = std.json.encode(Receipt { op_id: op.clone(), status: "queued" })
+            record_pending_op(mut peers, waiter)
+            if op != "" {
+                let _ = sql"INSERT OR IGNORE INTO operations VALUES($op,${waiter.digest},$receipt)".exec()?
+            }
+            return RpcReply { result: receipt }
+        }
+        return rpc_error(fail_status, fail_message, waiter.method)
+    }
+    if waiter.cli_output {
+        return RpcReply { result: std.json.encode("") }
+    }
+    let queued = op != "" && sql"SELECT count(*) FROM outbox WHERE error='' AND idem=$op".scalar<i64>()? > 0
+    if queued {
+        d.error = .Some("Hub unavailable")
+        record_pending_op(mut peers, waiter)
+    } else {
+        d.last_ok = .Some(now())
+        d.error = .None
+    }
     let status = if queued { "queued" } else { "applied" }
     let receipt = std.json.encode(Receipt { op_id: op.clone(), status })
     if op != "" {
-        let _ = sql"INSERT INTO operations VALUES($op,${waiter.digest},$receipt)".exec()?
+        let _ = sql"INSERT OR IGNORE INTO operations VALUES($op,${waiter.digest},$receipt)".exec()?
     }
     RpcReply { result: receipt }
 }
@@ -412,7 +463,7 @@ needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
     if d.client.session.auth.token == "" || d.revoked {
         let rejected = std.mem.take(mut d.sync_waiters)
         for waiter in rejected {
-            deliver_waiter(mut peers, waiter.fd, waiter.request, rpc_error(401, "Invalid or expired credentials", "sync.run"))
+            deliver_waiter(mut peers, waiter.fd, waiter.request, rpc_error(401, "Invalid or expired credentials", waiter.method))
         }
         return false
     }
@@ -420,17 +471,17 @@ needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
 }
 
 fn sync_tick(mut d: Daemon, mut peers: Vec<Peer>, jobs: std.sync.Channel<SyncJob>, results: std.sync.Channel<SyncResult>, transport: str) -> bool
-needs { Junction, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process }
-fails { sql.Error } {
+needs { Junction, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let done: Option<SyncResult> = match results.try_recv() { .Ok(result) => .Some(result), _ => .None }
     let .Some(result) = done else { return false }
     let SyncResult { outcomes, snapshot, failure, notices } = result
     for notice in notices { std.sys.Stdio.eprintln(notice) }
-    if outcomes.len() > 0 {
+    let failure_now = failure
+    try {
         sql.tx_write(|mut tx: sql.Tx| {
             for outcome in outcomes {
                 let next_retry = outcome.next_retry
-                let _ = tx.exec(sql"UPDATE outbox SET attempts=attempts+1,next_retry=$next_retry WHERE idem=${outcome.idem}")?
+                let _ = tx.exec(sql"UPDATE outbox SET attempts=attempts+1,next_retry=$next_retry,in_flight=0 WHERE idem=${outcome.idem}")?
                 match outcome.action {
                     "deleted" => {
                         let _ = tx.exec(sql"DELETE FROM outbox WHERE idem=${outcome.idem}")?
@@ -440,14 +491,19 @@ fails { sql.Error } {
                         let _ = tx.exec(sql"DELETE FROM outbox WHERE idem=${outcome.idem}")?
                     },
                     "failed" => {
-                        let _ = tx.exec(sql"UPDATE outbox SET error=${outcome.error},next_retry=NULL WHERE idem=${outcome.idem}")?
+                        let _ = tx.exec(sql"UPDATE outbox SET error=${outcome.error},next_retry=NULL,in_flight=0 WHERE idem=${outcome.idem}")?
                     },
                     _ => {},
                 }
             }
+            let _ = tx.exec(sql"UPDATE outbox SET in_flight=0 WHERE in_flight=1")?
         })?
+    } catch {
+        err => {
+            failure_now = .Some(SyncFailure { status: 500, message: database_message("Database", err), problem: false })
+            if (try sql"UPDATE outbox SET in_flight=0 WHERE in_flight=1".exec()) is .Err(_) {}
+        },
     }
-    let failure_now = failure
     if failure_now is .None {
         if snapshot is .Some(s) {
             try { d.client.agents = detected(d.client.home)? } catch {
@@ -489,7 +545,7 @@ fails { sql.Error } {
                 std.sys.Stdio.eprintln(fail_message)
             }
         } else {
-            if d.sync_waiters.len() == 0 && d.sync_next_waiters.len() == 0 { std.sys.Stdio.eprintln("Cannot apply snapshot") }
+            if d.sync_waiters.len() == 0 && d.sync_next_waiters.len() == 0 { std.sys.Stdio.eprintln(fail_message) }
             d.error = .None
         }
     }
@@ -498,22 +554,30 @@ fails { sql.Error } {
     d.running = false
     let waiters = std.mem.take(mut d.sync_waiters)
     for waiter in waiters {
-        let response = if failed {
-            rpc_error(fail_status, fail_message, "sync.run")
-        } else {
-            try { waiter_reply(mut d, waiter)? } catch { err => rpc_error(500, database_message("Database", err), "sync.run") }
+        let response = try { waiter_reply(mut d, mut peers, waiter, failed, fail_status, fail_message)? } catch {
+            err => rpc_error(500, database_message("Database", err), waiter.method),
         }
         deliver_waiter(mut peers, waiter.fd, waiter.request, response)
     }
+    let remaining_outbox = if failed { 0i64 } else {
+        match (try sql"SELECT count(*) FROM outbox WHERE error='' AND in_flight=0".scalar<i64>()) {
+            .Ok(n) => n,
+            .Err(_) => 0,
+        }
+    }
+    if remaining_outbox > 0 { d.sync_needed = true }
     d.sync_waiters = std.mem.take(mut d.sync_next_waiters)
-    if d.sync_waiters.len() > 0 {
+    // Only auto-start next sync here if no deferred RPCs need to run first (serve_clients drains deferred_rpcs first).
+    if d.deferred_rpcs.len() == 0 && d.sync_waiters.len() > 0 {
         if d.client.session.auth.token == "" || d.revoked {
             let rejected = std.mem.take(mut d.sync_waiters)
             for waiter in rejected {
-                deliver_waiter(mut peers, waiter.fd, waiter.request, rpc_error(401, "Invalid or expired credentials", "sync.run"))
+                deliver_waiter(mut peers, waiter.fd, waiter.request, rpc_error(401, "Invalid or expired credentials", waiter.method))
             }
         } else {
-            let _ = start_sync(mut d, jobs)?
+            try { let _ = start_sync(mut d, jobs)? } catch {
+                err => std.sys.Stdio.eprintln(database_message("Database", err)),
+            }
         }
     }
     true
@@ -551,7 +615,7 @@ fn needs_view(peers: Vec<Peer>, dirty: bool) -> bool {
     false
 }
 
-fn publish_view(d: Daemon, mut peers: Vec<Peer>, dirty: bool)
+fn publish_view(mut d: Daemon, mut peers: Vec<Peer>, dirty: bool)
 needs { Transport, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env }
 fails { sql.Error } {
     if !needs_view(peers,dirty) { return }
@@ -562,6 +626,7 @@ fails { sql.Error } {
         p.cursor += 1
         p.last = hash.clone()
         if (try notify_peer(mut p,"view.changed","{\"cursor\":${p.cursor},\"replace\":$view}")) is .Err(_) || (try drain_output(mut p)) is .Err(_) {
+            prune_peer_waiters(mut d, p.fd)
             Transport.close(p.fd)
             p.fd = -1
         }
@@ -783,25 +848,54 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             dirty = true
             transport = mode
             if d.last_ok is .Some(_) { d.transport = transport.clone() }
+            if d.sync_busy { d.sync_needed = true }
             next_sync = 0
         }
-        let sync_completed = try {
-            sync_tick(mut d,mut peers,sync_jobs,sync_results,transport)?
-        } catch {
-            err => { std.sys.Stdio.eprintln(database_message("Database",err)); d.error = .None; false },
-        }
+        let sync_completed = sync_tick(mut d,mut peers,sync_jobs,sync_results,transport)
         if sync_completed {
             docs = watch_docs(d.client,mut watcher,mut parents)
-            next_sync = now() + if d.error is .Some(_) { 10 } else { 60 }
+            if d.sync_needed {
+                d.sync_needed = false
+                next_sync = 0
+            } else {
+                next_sync = now() + if d.error is .Some(_) { 10 } else { 60 }
+            }
             dirty = true
             for p in mut peers {
                 if p.fd >= 0 && p.tx.len() > 0 {
                     try { drain_output(mut p)? } catch { Problem { message, .. } => std.sys.Stdio.eprintln("Cannot flush reply: $message") }
                 }
             }
+            // Drain any mutating RPCs deferred while sync was in flight (now seeing the fresh catalog/revs).
+            if !d.sync_busy && d.deferred_rpcs.len() > 0 {
+                let pending_rpcs = std.mem.take(mut d.deferred_rpcs)
+                for req in pending_rpcs {
+                    let target_idx = -1i64
+                    for idx in 0..peers.len() {
+                        if peers[idx].fd == req.fd { target_idx = idx.to_i64(); break }
+                    }
+                    if target_idx < 0 { continue }
+                    let idx = target_idx.to_u64()
+                    try {
+                        process_rpc(mut d, mut peers[idx], req.text)?
+                        drain_output(mut peers[idx])?
+                        if d.stop { return }
+                        if !d.sync_busy { d.running = false }
+                    } catch {
+                        Problem { message, .. } => {
+                            if message != "Disconnected" { std.sys.Stdio.eprintln(message) }
+                            if !d.sync_busy { d.running = false }
+                            prune_peer_waiters(mut d, peers[idx].fd)
+                            Transport.close(peers[idx].fd)
+                            peers[idx].fd = -1
+                        },
+                    }
+                    if d.client.session.auth.machine_id != machine { break }
+                }
+            }
         }
         if ensure_sync_waiters(mut d,mut peers,sync_jobs)? {
-            publish_view(d,mut peers,true)?
+            publish_view(mut d,mut peers,true)?
             dirty = true
         }
         if time >= next_sync && std.sys.Clock.now() >= first_sync_ready && machine != "" && !d.revoked && d.client.session.auth.token != "" && !d.update_draining && !d.sync_busy {
@@ -815,7 +909,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             }
             if detected_ok {
                 if start_sync(mut d,sync_jobs)? {
-                    publish_view(d,mut peers,true)?
+                    publish_view(mut d,mut peers,true)?
                     dirty = true
                 } else { next_sync = now() + 5 }
             } else { next_sync = now() + if d.error is .Some(_) { 10 } else { 60 } }
@@ -881,7 +975,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                     if pass && machine != "" && !d.revoked {
                         d.running = true
                         dirty = true
-                        publish_view(d,mut peers,true)?
+                        publish_view(mut d,mut peers,true)?
                         if peers[i].fd < 0 { if !d.sync_busy { d.running = false }; break }
                     }
                     process_rpc(mut d,mut peers[i],text)?
@@ -889,7 +983,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                     if d.stop { return }
                     if !d.sync_busy { d.running = false }
                     if ensure_sync_waiters(mut d,mut peers,sync_jobs)? {
-                        publish_view(d,mut peers,true)?
+                        publish_view(mut d,mut peers,true)?
                         dirty = true
                         if peers[i].fd < 0 { break }
                     }
@@ -907,8 +1001,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
                     if message != "Disconnected" { std.sys.Stdio.eprintln(message) }
                     if !d.sync_busy { d.running = false }
                     let closed_fd = peers[i].fd
-                    d.sync_waiters.retain { w => w.fd != closed_fd }
-                    d.sync_next_waiters.retain { w => w.fd != closed_fd }
+                    prune_peer_waiters(mut d, closed_fd)
                     Transport.close(closed_fd)
                     peers[i].fd = -1
                 },
@@ -918,9 +1011,24 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         }
         peers.retain { p => p.fd >= 0 }
         if d.client.session.auth.machine_id != machine {
+            let aborted = std.mem.take(mut d.sync_waiters)
+            for waiter in aborted {
+                deliver_waiter(mut peers, waiter.fd, waiter.request, rpc_error(401, "Session changed", waiter.method))
+            }
+            let aborted_next = std.mem.take(mut d.sync_next_waiters)
+            for waiter in aborted_next {
+                deliver_waiter(mut peers, waiter.fd, waiter.request, rpc_error(401, "Session changed", waiter.method))
+            }
+            let aborted_deferred = std.mem.take(mut d.deferred_rpcs)
+            for req in aborted_deferred {
+                deliver_waiter(mut peers, req.fd, req.text, rpc_error(401, "Session changed", req.method))
+            }
             for p in mut peers {
                 if p.subscribed { notify_peer(mut p,"view.reset","{}")? }
                 p.subscribed = false
+                if p.tx.len() > 0 {
+                    try { drain_output(mut p)? } catch { Problem { message, .. } => std.sys.Stdio.eprintln("Cannot flush session reset: $message") }
+                }
                 provide { HubHttp(p.hub.clone()) } { cancel_attempt(mut p) }
             }
             return
@@ -929,12 +1037,12 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             for p in mut peers {
                 if p.pending.len() == 0 { continue }
                 try { finish_operations(mut p)? } catch {
-                    Problem { .. } => { Transport.close(p.fd); p.fd = -1 },
+                    Problem { .. } => { prune_peer_waiters(mut d, p.fd); Transport.close(p.fd); p.fd = -1 },
                     _ => ?,
                 }
             }
         }
-        publish_view(d,mut peers,dirty)?
+        publish_view(mut d,mut peers,dirty)?
         dirty = false
         peers.retain { p => p.fd >= 0 }
     }
@@ -961,6 +1069,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let session = if raw == "" { Session { url: "", auth: Credentials { machine_id: "", token: "" } } } else { decode<Session>(raw)? }
     let c = Client { home: home.clone(), root: root.clone(), session, agents: detected(home)? }
     local_schema()?
+    let _ = sql"UPDATE outbox SET in_flight=0 WHERE in_flight=1".exec()?
     if c.session.auth.token != "" { use_account(c)? }
     let (initial_update, update_reason) = init_app_update(root)
     let d = Daemon { client: c, app_update: initial_update, update_reason }
@@ -976,9 +1085,12 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         d.update_draining = false
         d.update_draining_until = 0
         d.sync_busy = false
+        d.sync_needed = false
         d.running = false
         d.sync_waiters.clear()
         d.sync_next_waiters.clear()
+        d.deferred_rpcs.clear()
+        let _ = sql"UPDATE outbox SET in_flight=0 WHERE in_flight=1".exec()?
         if d.app_update.state == "checking" || d.app_update.state == "downloading" {
             let (reset_update, reset_reason) = init_app_update(root)
             d.app_update = reset_update

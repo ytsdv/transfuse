@@ -1,7 +1,12 @@
 namespace transfuse
 
 struct SyncWaiter {
-    fd: i64, request: str, op_id: str, digest: str, entity: str = ""
+    fd: i64, request: str, method: str = "sync.run", op_id: str = "", digest: str = "",
+    entity: str = "", offline_ok: bool = false, cli_output: bool = false
+}
+
+struct DeferredRpc {
+    fd: i64, text: str, method: str
 }
 
 struct Daemon {
@@ -11,7 +16,9 @@ struct Daemon {
     app_update: AppUpdateRow = AppUpdateRow { current_version: APP_VERSION },
     update_reason: str = "",
     update_draining: bool = false, update_draining_until: i64 = 0, update_job: str = "", update_busy: bool = false,
-    sync_busy: bool = false, sync_waiters: Vec<SyncWaiter> = [], sync_next_waiters: Vec<SyncWaiter> = []
+    sync_busy: bool = false, sync_needed: bool = false,
+    sync_waiters: Vec<SyncWaiter> = [], sync_next_waiters: Vec<SyncWaiter> = [],
+    deferred_rpcs: Vec<DeferredRpc> = []
 }
 
 fn init_app_update(root: str) -> (AppUpdateRow, str) needs { std.os.Libc, std.sys.Fs, std.sys.Random } {

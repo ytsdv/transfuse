@@ -208,7 +208,8 @@ fn sign_in(s: App, mut v: ui.View<Msg>, k: Skin) {
     ink(mut v,"title","Connect this machine",.Title,k.base.text)
     let count = s.conn.view.outbox.len()
     if count > 0 {
-        body(mut v,"$count changes haven't reached the old hub.",k.warn)
+        let msg = if count == 1 { "1 change hasn't reached the old hub." } else { "$count changes haven't reached the old hub." }
+        body(mut v,msg,k.warn)
         v.row("changes",row()) { mut v =>
             if s.conn.view.session.state == "revoked" { ink(mut v,"notice","This machine can no longer send changes.",.Small,k.warn) }
             else { btn(mut v,"send","Send them",k,.Sync) }

@@ -341,7 +341,7 @@ test "daemon answers status and stop while a sync is stalled" {
         assert sync_results.try_send(SyncResult { failure: .Some(SyncFailure { status: 503, message: "Cannot reach hub" }) }) is .Ok(_)
         let waiting: Vec<Peer> = []
         waiting.push(run)
-        assert sync_tick(mut d, mut waiting, sync_jobs, sync_results, "sse")?
+        assert sync_tick(mut d, mut waiting, sync_jobs, sync_results, "sse")
         let failed = decode<std.json.Value>(next_frame(mut waiting[0].tx)? ?? "")?
         assert number(failed.get("error")?, "code") == -32003
         assert !d.sync_busy && !d.running && d.error is .Some(_)
@@ -368,11 +368,93 @@ test "sync tick applies outbox outcomes and a snapshot on the main thread" {
             snapshot: .Some(snapshot)
         }) is .Ok(_)
         let peers: Vec<Peer> = []
-        assert sync_tick(mut d, mut peers, sync_jobs, sync_results, "sse")?
+        assert sync_tick(mut d, mut peers, sync_jobs, sync_results, "sse")
         assert !d.sync_busy && !d.running && d.last_ok is .Some(_) && d.error is .None
         assert d.transport == "sse"
         assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 0
         assert cached_snapshot()?.seq == 5 && cached_snapshot()?.text == "hello"
         assert sql"SELECT count(*) FROM docs WHERE rev=2".scalar<i64>()? == 1
+    }
+}
+
+test "in-flight outbox rows block coalescing and clear, preserve local toggles, and recover from DB errors" {
+    provide { NativeVault, SystemVault, Junction, std.os.Libc, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        local_schema()?
+        let d = daemon_fixture(tmp.path())
+        d.client.session.auth = Credentials { machine_id: "one", token: "secret" }
+        let _ = sql"INSERT INTO catalog VALUES('demo','demo','custom',0,'[]','Demo')".exec()?
+        let _ = sql"INSERT INTO toggles VALUES('demo',0)".exec()?
+        queue("PUT", "/machines/one/skills/demo", "{\"enabled\":false}", true, "op-off")?
+        let sync_jobs = std.sync.Channel.new<SyncJob>(4)
+        defer sync_jobs.release()
+        let sync_results = std.sync.Channel.new<SyncResult>(4)
+        defer sync_results.release()
+
+        // Start sync: op-off is marked in_flight=1.
+        assert start_sync(mut d, sync_jobs)? && d.sync_busy
+        let .Ok(first_job) = sync_jobs.try_recv() else { fail bad("Expected first sync job") }
+        assert first_job.rows.len() == 1 && first_job.rows[0].idem == "op-off"
+
+        // H1: outbox.clear must reject while an outbox row is in flight.
+        let clear_peer = peer(12)
+        process_rpc(mut d, mut clear_peer, r#"{"jsonrpc":"2.0","id":1,"method":"outbox.clear","params":{"confirmed_ids":["op-off"]}}"#)?
+        let clear_resp = decode<std.json.Value>(next_frame(mut clear_peer.tx)? ?? "")?
+        assert number(clear_resp.get("error")?, "code") == -32004
+
+        // C1 & H2: re-enabling while op-off is in flight queues a new row without overwriting op-off.
+        let toggle_peer = peer(13)
+        process_rpc(mut d, mut toggle_peer, r#"{"jsonrpc":"2.0","id":2,"method":"skills.setEnabled","params":{"id":"demo","enabled":true,"op_id":"op-on"}}"#)?
+        assert next_frame(mut toggle_peer.tx)? is .None
+        assert sql"SELECT count(*) FROM outbox".scalar<i64>()? == 2
+        assert sql"SELECT enabled FROM toggles WHERE skill_id='demo'".scalar<i64>()? == 1
+
+        // H4: skills.publish during sync_busy is deferred until sync finishes.
+        let pub_peer = peer(14)
+        process_rpc(mut d, mut pub_peer, r#"{"jsonrpc":"2.0","id":3,"method":"skills.publish","params":{"slug":"demo","path":"/tmp/x","base_rev":0}}"#)?
+        assert next_frame(mut pub_peer.tx)? is .None && d.deferred_rpcs.len() == 1
+
+        // H6: cli.run ["sync"] during sync_busy defers cleanly to sync_next_waiters without blocking.
+        let cli_sync_peer = peer(15)
+        process_rpc(mut d, mut cli_sync_peer, r#"{"jsonrpc":"2.0","id":4,"method":"cli.run","params":{"args":["sync"]}}"#)?
+        assert next_frame(mut cli_sync_peer.tx)? is .None && d.sync_next_waiters.len() == 2
+
+        // Worker returns a stale snapshot showing demo disabled; local toggle must survive because op-on is still queued.
+        let stale = Snapshot {
+            seq: 2, rev: 0, text: "",
+            skills: [Skill { skill_id: "demo", slug: "demo", kind: "custom", rev: 0, manifest: "[]", title: "Demo" }],
+            toggles: [Toggle { skill_id: "demo", enabled: 0 }],
+            conflicts: [], pending_pairs: []
+        }
+        assert sync_results.try_send(SyncResult {
+            outcomes: [SyncOutcome { idem: "op-off", action: "deleted", next_retry: now() + 10 }],
+            snapshot: .Some(stale)
+        }) is .Ok(_)
+        let peers: Vec<Peer> = []
+        assert sync_tick(mut d, mut peers, sync_jobs, sync_results, "sse")
+        assert !d.sync_busy && d.sync_needed
+        assert sql"SELECT enabled FROM toggles WHERE skill_id='demo'".scalar<i64>()? == 1
+        assert sql"SELECT idem FROM outbox".scalar<str>()? == "op-on"
+
+        // H5: a DB error during sync_tick outcome recording must NOT wedge sync_busy or leave waiters unanswered.
+        d.deferred_rpcs.clear()
+        d.sync_waiters.clear()
+        let err_peer = peer(16)
+        process_rpc(mut d, mut err_peer, r#"{"jsonrpc":"2.0","id":5,"method":"sync.run","params":{}}"#)?
+        let empty: Vec<Peer> = []
+        assert ensure_sync_waiters(mut d, mut empty, sync_jobs)? && d.sync_busy
+        let _ = sync_jobs.try_recv()
+        sql.exec_script("CREATE TRIGGER fail_outbox_update BEFORE UPDATE ON outbox BEGIN SELECT RAISE(FAIL, 'boom'); END;")?
+        assert sync_results.try_send(SyncResult {
+            outcomes: [SyncOutcome { idem: "op-on", action: "deleted", next_retry: now() + 10 }]
+        }) is .Ok(_)
+        let waiting_err: Vec<Peer> = []
+        waiting_err.push(err_peer)
+        assert sync_tick(mut d, mut waiting_err, sync_jobs, sync_results, "sse")
+        sql.exec_script("DROP TRIGGER fail_outbox_update;")?
+        assert !d.sync_busy && !d.running
+        let err_reply = decode<std.json.Value>(next_frame(mut waiting_err[0].tx)? ?? "")?
+        assert err_reply.get_view("error") is .Some(_)
     }
 }
