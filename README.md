@@ -1,4 +1,4 @@
-# transfuse
+<h1 align="center"><img src="assets/logo.svg" alt="transfuse" width="720"></h1>
 
 Cross-machine sync for AI coding agent skills and `AGENTS.md` instructions — written in [Blood](https://blood-lang.org).
 
@@ -83,6 +83,12 @@ preview. Select **Save** in transfuse to send it to the daemon. If the
 source changed, compare the versions first. **Edit result** uses the same
 editor for conflict decisions. The app removes draft files on normal exit.
 See [the desktop design](UI_DESIGN.md#4-views).
+
+Blood UI 0.0.23 cannot set a window or app icon, so the desktop app shows the
+system default. Use these files in a launcher or app bundle:
+[`icon.svg`](assets/icon.svg) or [`icon-1024.png`](assets/icon-1024.png) for 48
+pixels and up, `icon-32` and `icon-16` for smaller sizes, and
+[`icon-mono.svg`](assets/icon-mono.svg) for a single color.
 
 ### Use the terminal app
 
