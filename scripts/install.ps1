@@ -49,8 +49,13 @@ if ($arch -ne 'AMD64') {
 }
 $target = 'windows-x86_64'
 
-if (-not (Get-Command tar.exe -ErrorAction SilentlyContinue)) {
-    throw 'tar.exe is required (included in Windows 10 1803+ and Windows 11).'
+$tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
+if (-not (Test-Path $tarExe)) {
+    $tarCmd = Get-Command tar.exe -ErrorAction SilentlyContinue
+    if (-not $tarCmd) {
+        throw 'tar.exe is required (included in Windows 10 1803+ and Windows 11).'
+    }
+    $tarExe = $tarCmd.Source
 }
 
 if (-not [string]::IsNullOrWhiteSpace($Version)) {
@@ -92,7 +97,12 @@ function Install-Archive {
     }
 
     New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-    & tar.exe -xzf $archivePath -C $extractDir
+    Push-Location $tmpRoot
+    try {
+        & $tarExe -xzf "$BinName.tar.gz" -C "extract-$BinName"
+    } finally {
+        Pop-Location
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to extract $archivePath (tar exit $LASTEXITCODE)"
     }
