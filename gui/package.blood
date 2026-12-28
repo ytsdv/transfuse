@@ -1,6 +1,6 @@
 Package {
     name: "transfuse-gui"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "transfuse.gui.main"
     windows: Windows {
         icon: "assets/icon.ico"
