@@ -73,6 +73,19 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
         }
         return
     }
+    if s.panel == "review" {
+        let count = s.conn.view.discoveries.len()
+        let title = if count > 0 { "Found on this machine ($count)" } else { "Found on this machine" }
+        ui.kit.drawer(mut v,"review",true,title,k.mode,.{ size: 540.0 },.Close) { mut v =>
+            review_dialog(s,mut v,k)
+            if s.error && s.message != "" { body(mut v,s.message,k.danger,.Small) }
+            v.row("footer",row()) { mut v =>
+                space(mut v)
+                btn(mut v,"cancel","Close",k,.Close)
+            }
+        }
+        return
+    }
     if s.panel == "diff" || s.panel == "compare" {
         ui.kit.drawer(mut v,"diff",true,"Compare changes",k.mode,.{ size: 640.0 },.Close) { mut v =>
             if s.panel == "compare" {
@@ -89,7 +102,7 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
     let name = machine_name(s,s.confirm)
     let title = match s.panel {
         "invite" => "Invite a machine", "add" => "Add a skill", "publish" => "Publish folder",
-        "review" => "Found on this machine", "drop" => "Drop ${s.author}'s edit?",
+        "drop" => "Drop ${s.author}'s edit?",
         "leave" => "Discard conflict decisions?", "quit" => "Close without saving?",
         "discard" => if s.confirmed_ids.len() == 1 { "Discard 1 change?" } else { "Discard ${s.confirmed_ids.len()} changes?" },
         "app_update" => "App update", "update_dirty" => "Restart without saving?",
@@ -99,7 +112,6 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
         match s.panel {
             "invite" => invite_dialog(s,mut v,k),
             "add" | "publish" => add_dialog(s,mut v,k),
-            "review" => review_dialog(s,mut v,k),
             "app_update" => app_update_dialog(s,mut v,k),
             _ => {
                 let warning = match s.panel {
@@ -116,7 +128,7 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
         if s.error && s.message != "" { ink(mut v,"error",fit(s.message,46),.Small,k.danger) }
         v.row("footer",row()) { mut v =>
             space(mut v)
-            btn(mut v,"cancel",if s.panel == "invite" || s.panel == "review" || s.panel == "app_update" { "Close" } else { "Cancel" },k,.Close)
+            btn(mut v,"cancel",if s.panel == "invite" || s.panel == "app_update" { "Close" } else { "Cancel" },k,.Close)
             let label = match s.panel {
                 "leave" => "Discard decisions", "discard" => "Discard all", "drop" => "Drop edit", "quit" => "Close without saving",
                 "update_dirty" => "Restart anyway",

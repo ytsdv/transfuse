@@ -1096,3 +1096,30 @@ test "drift recovery singularizes one line" {
         assert node_text(w,drift.child("import").child("local")) == "Move $n $noun to Local"
     }
 }
+
+test "found on this machine drawer scrolls and preserves long names and paths" {
+    let s = sample()
+    let long_slug = "cc-plugin-you-should-know-extra-long-name"
+    let long_path = "C:\\Users\\tim/.agents/skills/grill-with-docs"
+    for i in 0u64..10 {
+        let slug = if i == 0 { long_slug.clone() } else { "discovered-skill-$i" }
+        let path = if i == 0 { long_path.clone() } else { "C:\\Users\\tim/.agents/skills/discovered-skill-$i" }
+        s.conn.view.discoveries.push(transfuse.Discovery {
+            id: "d$i", slug, source_kind: "claude-plugin", source: "", plugin_id: "", path, fingerprint: "fp$i"
+        })
+    }
+    show(mut s,"review")
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let panel = ui.Id.root().child("root").child("review").child("anchor").child("panel")
+    assert node_text(w,panel.child("title")) == "Found on this machine (10)"
+    let found = panel.child("found")
+    assert w.rect_of(found) is .Some(_)
+    let first = found.child("d0")
+    assert node_text(w,first.child("head").child("name")) == long_slug
+    assert node_text(w,first.child("head").child("kind")) == "claude-plugin"
+    assert node_text(w,first.child("path")) == "C:\\Users\\tim\\.agents\\skills\\grill-with-docs"
+    assert w.rect_of(panel.child("footer").child("cancel")) is .Some(_)
+}

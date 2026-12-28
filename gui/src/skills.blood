@@ -12,14 +12,26 @@ fn source(r: transfuse.SkillRow) -> str {
     url.strip_prefix("https://github.com/") ?? url.clone()
 }
 
+fn display_path(path: str) -> str {
+    if path.contains("\\") || std.os.target() is .Windows { path.replace("/", "\\") } else { path.clone() }
+}
+
 fn skill_row(s: App, mut v: ui.View<Msg>, k: Skin, r: transfuse.SkillRow) {
     let selected = r.id == s.selected
     let st = v.style(row_style(k,selected))
     let (fleet_on, fleet_total) = s.conn.skill_fleet_counts(r.id)
+    let compact = s.wide() && s.selected != ""
+    let slug_w = if compact { 176.0f32 } else { 228.0f32 }
+    let slug_limit = if compact { 22u64 } else { 30u64 }
     v.row(r.id,ui.Box { style: st, ..row() }) { mut v =>
         machine_switch(mut v,"enabled",r.slug,s.conn.enabled(r),k,.Toggle(r.id.clone()))
         let label = v.style(text_style(.Code,k.base.text))
-        v.text_box("slug",fit(r.slug,17),.Fixed(138.0),.Hug,label)
+        let slug_id = v.scope_id().child("slug")
+        let shown_slug = fit(r.slug,slug_limit)
+        v.text_box("slug",shown_slug.clone(),.Fixed(slug_w),.Hug,label)
+        if shown_slug != r.slug {
+            ui.kit.tooltip_with(mut v,"slug-tip",v.is_hovered(slug_id),r.slug,k.mode,.{ side: .Bottom })
+        }
         let src = v.style(text_style(.Small,k.base.muted))
         v.text_box("source",fit(source(r),17),.Fill,.Hug,src)
         if fleet_total > 0 {
@@ -92,7 +104,7 @@ fn skills(s: App, mut v: ui.View<Msg>, k: Skin) {
         let found = s.conn.view.discoveries
         if found.len() > 0 {
             v.row("discoveries",row()) { mut v =>
-                ink(mut v,"summary","${found.len()} found here  ·  ${fit(found[0].slug,24)}",.Body,k.base.text)
+                ink(mut v,"summary","${found.len()} found here  ·  ${fit(found[0].slug,36)}",.Body,k.base.text)
                 space(mut v)
                 btn(mut v,"review","Review",k,.Show("review"))
             }
@@ -141,9 +153,9 @@ fn inspector(s: App, mut v: ui.View<Msg>, k: Skin) {
     for r in s.conn.view.skills {
         if r.id != s.selected { continue }
         v.scroll("detail",ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-            v.row("header",row()) { mut v =>
-                ink(mut v,"title",fit(r.slug,22),.Title,k.base.text)
-                space(mut v)
+            v.row("header",ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                let title_st = v.style(text_style(.Title,k.base.text))
+                v.text_box("title",r.slug,.Fill,.Hug,title_st)
                 machine_switch(mut v,"toggle",r.slug,s.conn.enabled(r),k,.Toggle(r.id.clone()))
             }
             if r.error is .Some(err) {
@@ -224,11 +236,11 @@ fn add_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {
     let items = s.inspection.get("candidates") ?? .Null
     let noun = if items.len() == 1 { "skill" } else { "skills" }
     ink(mut v,"commit","${version(val(s.inspection,"commit"))}  ·  ${items.len()} $noun",.Code,k.base.muted)
-    v.scroll("candidates",ui.Box { h: .Fixed(176.0), gap: 4.0 }) { mut v =>
+    v.scroll("candidates",ui.Box { h: .Fixed(176.0), gap: 4.0, pad: ui.Insets { top: 4.0, bottom: 4.0, left: 0.0, right: 8.0 } }) { mut v =>
         for i in 0..items.len() {
             let item = items.at(i) ?? .Null
             let mark = if s.checked.contains(i) { "[x]" } else { "[ ]" }
-            btn(mut v,"item$i","$mark  ${fit(val(item,"slug"),18)}   ${fit(val(item,"subpath"),22)}",k,.Pick(i))
+            btn(mut v,"item$i","$mark  ${fit(val(item,"slug"),26)}   ${fit(val(item,"subpath"),22)}",k,.Pick(i))
         }
     }
     if s.checked.len() > 0 {
@@ -238,11 +250,40 @@ fn add_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {
 }
 
 fn review_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {
-    v.scroll("found",ui.Box { h: .Fixed(280.0), gap: 8.0 }) { mut v =>
+    let card_st = v.style(ui.Style {
+        bg: .Some(k.base.bg),
+        border_w: 1.0,
+        border: .Some(k.hairline),
+        radius: 6.0,
+        pad: ui.Insets.all(12.0)
+    })
+    let name_st = v.style(text_style(.Heading,k.base.text))
+    let kind_st = v.style(ui.Style {
+        font: Type.Small.font(),
+        color: .Some(k.base.muted),
+        bg: .Some(k.base.subtle.with_alpha(0.18)),
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0,2.0)
+    })
+    let path_st = v.style(ui.Style {
+        font: Type.CodeSmall.font(),
+        color: .Some(k.base.muted),
+        hover_bg: .Some(k.hover),
+        radius: 4.0,
+        pad: ui.Insets.xy(4.0,2.0)
+    })
+    v.scroll("found",ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets { top: 4.0, bottom: 12.0, left: 0.0, right: 10.0 } }) { mut v =>
         for r in s.conn.view.discoveries {
-            v.col(r.id,ui.Box { gap: 5.0 }) { mut v =>
-                ink(mut v,"name","${fit(r.slug,24)} · ${r.source_kind}",.Heading,k.base.text)
-                copy_line(mut v,"path",r.path,k)
+            v.col(r.id,ui.Box { style: card_st, gap: 6.0 }) { mut v =>
+                v.row("head",ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("name",r.slug,.Fill,.Hug,name_st)
+                    v.text_box("kind",r.source_kind,.Hug,.Hug,kind_st)
+                }
+                if r.path != "" {
+                    let shown_path = display_path(r.path)
+                    v.text_box("path",shown_path.clone(),.Fill,.Hug,path_st)
+                    v.on_click(.Copy(shown_path))
+                }
                 v.row("actions",row()) { mut v =>
                     btn(mut v,"sync","Sync it",k,.Discovery { id: r.id.clone(), ignore: false })
                     btn(mut v,"ignore","Ignore",k,.Discovery { id: r.id.clone(), ignore: true })

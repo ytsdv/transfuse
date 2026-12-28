@@ -116,7 +116,7 @@ fn machine_inspector(s: App, mut v: ui.View<Msg>, k: Skin) {
             v.row("skill-${r.id}",row(30.0)) { mut v =>
                 machine_switch(mut v,"toggle",r.slug,s.conn.enabled_on(r.id,m.id),k,.ToggleOn { id: r.id.clone(), machine: m.id.clone() },tone,remote_disabled)
                 let label = v.style(text_style(.Code,k.base.text))
-                v.text_box("slug",fit(r.slug,22),.Fill,.Hug,label)
+                v.text_box("slug",r.slug,.Fill,.Hug,label)
                 let (on, total) = s.conn.skill_fleet_counts(r.id)
                 if total > 0 { ink(mut v,"fleet","$on/$total",.Small,k.base.muted) }
             }
