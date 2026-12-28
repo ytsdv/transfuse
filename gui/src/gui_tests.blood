@@ -1123,3 +1123,32 @@ test "found on this machine drawer scrolls and preserves long names and paths" {
     assert node_text(w,first.child("path")) == "C:\\Users\\tim\\.agents\\skills\\grill-with-docs"
     assert w.rect_of(panel.child("footer").child("cancel")) is .Some(_)
 }
+
+test "machines table columns align with headers and fit full system labels" {
+    for width in [880.0f32,1040.0,1240.0] {
+        let s = two_machines()
+        s.tab = .Machines
+        s.width = width
+        s.conn.view.machines[0].name = "DESKTOP-SGH4O35"
+        s.conn.view.machines[0].os = "windows"
+        s.conn.view.machines[0].arch = "x86_64"
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(256,width,720.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+        let body = ui.Id.root().child("root").child("shell").child("body").child("machines")
+        let hdr = body.child("columns")
+        let row0 = body.child("one")
+        let row1 = body.child("two")
+        for col in ["system","skills","seen","behind"] {
+            let .Some(hr) = w.rect_of(hdr.child(col)) else { assert false; break }
+            let .Some(r0) = w.rect_of(row0.child(col)) else { assert false; break }
+            let .Some(r1) = w.rect_of(row1.child(col)) else { assert false; break }
+            assert hr.x == r0.x && hr.x == r1.x
+        }
+        assert node_text(w,row0.child("system")) == "windows x86_64"
+        if width != 1040.0 {
+            assert node_text(w,row0.child("name")) == "DESKTOP-SGH4O35 · This machine"
+        }
+    }
+}

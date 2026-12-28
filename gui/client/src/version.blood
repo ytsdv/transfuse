@@ -21,7 +21,13 @@ pub fn current_arch() -> str needs { std.sys.Env } {
     match std.os.host_arch() {
         .Some(.Aarch64) => "arm64",
         .Some(.X86_64) => "x86_64",
-        _ => "unknown",
+        _ => {
+            let raw = (std.sys.Env.var_non_empty("PROCESSOR_ARCHITEW6432")
+                ?? std.sys.Env.var_non_empty("PROCESSOR_ARCHITECTURE") ?? "").lower()
+            if raw == "amd64" || raw == "x86_64" || raw == "x64" { "x86_64" }
+            else if raw == "arm64" || raw == "aarch64" { "arm64" }
+            else { "unknown" }
+        },
     }
 }
 

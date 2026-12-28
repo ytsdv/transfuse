@@ -55,22 +55,91 @@ fn selected_machine(s: App) -> Option<transfuse.Presence> {
     .None
 }
 
-fn machine_row(s: App, mut v: ui.View<Msg>, k: Skin, m: transfuse.Presence) {
+@derive(Copy)
+struct MachineCols {
+    system: f32,
+    skills: f32,
+    seen: f32,
+    behind: f32,
+    action: f32,
+    compact_skills: bool,
+}
+
+fn machine_cols(s: App) -> MachineCols {
+    if s.wide() && s.width < 1100.0 {
+        MachineCols { system: 98.0, skills: 40.0, seen: 64.0, behind: 42.0, action: 56.0, compact_skills: true }
+    } else {
+        MachineCols { system: 108.0, skills: 70.0, seen: 66.0, behind: 44.0, action: 56.0, compact_skills: false }
+    }
+}
+
+fn more_btn(mut v: ui.View<Msg>, w: f32, k: Skin, id: str) {
+    let me = v.scope_id().child("more")
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(11.5,ui.FACE_MEDIUM,.Center)
+        bg: .Some(k.base.surface)
+        hover_bg: .Some(ui.Color.over_srgb(k.base.surface,k.base.text,0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(k.base.surface,k.base.text,0.12))
+        color: .Some(k.base.text)
+        border_w: 1.0
+        border: .Some(k.base.subtle.with_alpha(0.25))
+        radius: ui.tokens.RADIUS_MD
+        pad: ui.Insets.xy(8.0,4.0)
+        focus_for: me
+    })
+    v.button_box("more","More…",.Fixed(w),.Fixed(26.0),st,.More(id.clone()))
+}
+
+fn fit_machine_name(mut v: ui.View<Msg>, name: str, suffix: str, avail: f32) -> (str, str) {
+    let font = Type.Strong.font()
+    let full = if suffix == "" { name.clone() } else { "$name$suffix" }
+    if avail <= 0.0 || v.measure_text(full,font) <= avail { return (name.clone(), full) }
+    let lo = 4u64
+    let hi = name.len()
+    let best = fit(name,lo)
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let cand = fit(name,mid)
+        let label = if suffix == "" { cand.clone() } else { "$cand$suffix" }
+        if v.measure_text(label,font) <= avail {
+            best = cand
+            lo = mid + 1
+        } else {
+            if mid == 0 { break }
+            hi = mid - 1
+        }
+    }
+    let label = if suffix == "" { best.clone() } else { "$best$suffix" }
+    (best, label)
+}
+
+fn machine_row(s: App, mut v: ui.View<Msg>, k: Skin, m: transfuse.Presence, cols: MachineCols, has_inspector: bool) {
     let local = m.id == s.conn.view.session.machine_id
     let behind = s.conn.view.sync.seq - m.last_seq
     let active = m.revoked_at is .None
     let st = v.style(row_style(k,active && s.machine == m.id))
+    let pane_w = if has_inspector { s.width - SIDEBAR_W - INSPECTOR_W } else { s.width - SIDEBAR_W }
+    let trailing = cols.system + cols.skills + cols.seen + cols.behind + cols.action
+    let name_avail = pane_w - 48.0 - 40.0 - trailing - 2.0
     v.row(m.id,ui.Box { style: st, ..row() }) { mut v =>
-        let label = if local { "${fit(m.name,8)} · This machine" } else { fit(m.name,18) }
+        let suffix = if local { " · This machine" } else { "" }
+        let (shown_name, label) = fit_machine_name(mut v,m.name,suffix,name_avail)
+        let name_id = v.scope_id().child("name")
         v.text_box("name",label,.Fill,.Hug,v.style(text_style(.Strong,if local { k.machine_ink } else { k.base.text })))
-        cell(mut v,"system",fit("${m.os} ${m.arch}",14),84.0,k.base.muted)
+        if shown_name != m.name {
+            ui.kit.tooltip_with(mut v,"name-tip",v.is_hovered(name_id),m.name,k.mode,.{ side: .Bottom })
+        }
+        cell(mut v,"system",fit("${m.os} ${m.arch}",18),cols.system,k.base.muted)
         if active {
             let total = s.conn.view.skills.len()
-            cell(mut v,"skills","${s.conn.machine_skill_count(m.id)}/$total skills",66.0,k.base.muted)
-            cell(mut v,"seen",if m.online { "Online" } else { age(s.now,m.last_seen) },56.0,k.base.muted)
-            cell(mut v,"behind",if behind > 0 { "$behind" } else { "" },36.0,k.base.text)
-            if !local && active_count(s) > 1 { btn(mut v,"more","More…",k,.More(m.id.clone())) }
-            else { v.spacer("end",.Fixed(52.0),.Fixed(1.0)) }
+            let count = s.conn.machine_skill_count(m.id)
+            let skills_text = if cols.compact_skills { "$count/$total" } else { "$count/$total skills" }
+            cell(mut v,"skills",skills_text,cols.skills,k.base.muted)
+            cell(mut v,"seen",if m.online { "Online" } else { age(s.now,m.last_seen) },cols.seen,k.base.muted)
+            cell(mut v,"behind",if behind > 0 { "$behind" } else { "" },cols.behind,k.base.text)
+            if !local && active_count(s) > 1 {
+                more_btn(mut v,cols.action,k,m.id)
+            } else { v.spacer("end",.Fixed(cols.action),.Fixed(1.0)) }
         } else {
             let style = v.style(text_style(.Small,k.base.muted))
             v.text_box("removed","Removed ${age(s.now,m.revoked_at ?? 0)}",.Fill,.Hug,style)
@@ -91,9 +160,10 @@ fn machine_inspector(s: App, mut v: ui.View<Msg>, k: Skin) {
     let tone: SwitchTone = if local { .Local } else { .Remote }
     let remote_disabled = !local && offline
     v.scroll("detail",ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-        ink(mut v,"name",fit(m.name,24),.Title,if local { k.machine_ink } else { k.base.text })
+        let title_st = v.style(text_style(.Title,if local { k.machine_ink } else { k.base.text }))
+        v.text_box("name",m.name,.Fill,.Hug,title_st)
         let seen = if m.online { "Online" } else { age(s.now,m.last_seen) }
-        ink(mut v,"system",fit("${m.os} ${m.arch}",20),.Small,k.base.muted)
+        ink(mut v,"system",fit("${m.os} ${m.arch}",24),.Small,k.base.muted)
         ink(mut v,"seen",seen,.Small,k.base.muted)
         if !local && !m.online {
             v.col("offline-note",ui.Box { gap: 0.0 }) { mut v =>
@@ -130,6 +200,8 @@ fn machine_inspector(s: App, mut v: ui.View<Msg>, k: Skin) {
 
 fn machines(s: App, mut v: ui.View<Msg>, k: Skin) {
     let view = s.conn.view
+    let cols = machine_cols(s)
+    let has_inspector = s.wide() && selected_machine(s) is .Some(_)
     v.scroll("machines",ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 6.0 }) { mut v =>
         v.row("title",row()) { mut v =>
             ink(mut v,"name","Machines",.Title,k.base.text)
@@ -138,27 +210,26 @@ fn machines(s: App, mut v: ui.View<Msg>, k: Skin) {
         }
         divider(mut v,"edge",k)
         if oldest(s) is .Some(a) { pair_card(s,mut v,k,a) }
-        v.row("columns",ui.Box { pad: ui.Insets.xy(8.0,0.0), ..row() }) { mut v =>
+        v.row("columns",ui.Box { pad: ui.Insets.xy(ui.tokens.SPACE_SM,0.0), ..row() }) { mut v =>
             v.text_box("machine","Machine",.Fill,.Hug,v.style(text_style(.Heading,k.base.muted)))
-            cell(mut v,"system","System",84.0,k.base.muted)
-            cell(mut v,"skills","Skills",66.0,k.base.muted)
-            cell(mut v,"seen","Seen",56.0,k.base.muted)
-            cell(mut v,"behind","Behind",104.0,k.base.muted)
+            cell(mut v,"system","System",cols.system,k.base.muted)
+            cell(mut v,"skills","Skills",cols.skills,k.base.muted)
+            cell(mut v,"seen","Seen",cols.seen,k.base.muted)
+            cell(mut v,"behind","Behind",cols.behind,k.base.muted)
+            v.spacer("end",.Fixed(cols.action),.Fixed(1.0))
         }
-        for m in view.machines { if m.revoked_at is .None { machine_row(s,mut v,k,m) } }
+        for m in view.machines { if m.revoked_at is .None { machine_row(s,mut v,k,m,cols,has_inspector) } }
         let first = true
         for m in view.machines {
             if m.revoked_at is .None { continue }
             if first { divider(mut v,"revoked",k); first = false }
-            machine_row(s,mut v,k,m)
+            machine_row(s,mut v,k,m,cols,has_inspector)
         }
     }
-    if s.wide() {
-        if selected_machine(s) is .Some(_) {
-            let st = v.style(ui.Style { bg: .Some(k.base.surface), pad: ui.Insets.all(16.0) })
-            v.col("machine_inspector",ui.Box { w: .Fixed(INSPECTOR_W), h: .Fill, style: st }) { mut v =>
-                machine_inspector(s,mut v,k)
-            }
+    if has_inspector {
+        let st = v.style(ui.Style { bg: .Some(k.base.surface), pad: ui.Insets.all(16.0) })
+        v.col("machine_inspector",ui.Box { w: .Fixed(INSPECTOR_W), h: .Fill, style: st }) { mut v =>
+            machine_inspector(s,mut v,k)
         }
     }
 }

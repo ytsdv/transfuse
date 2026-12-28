@@ -202,7 +202,7 @@ fn use_account(c: Client) needs { sql.Db } fails { sql.Error, Problem } {
 }
 
 fn enrollment_data(name: str, code: str) -> str needs { std.sys.Env } {
-    let os = match std.os.target() { .MacOs => "macos", .Linux => "linux", .Windows => "windows", _ => "other" }
-    let arch = match std.os.host_arch() { .Some(.Aarch64) => "arm64", .Some(.X86_64) => "x86_64", _ => "unknown" }
+    let os = current_os()
+    let arch = current_arch()
     "{\"code\":${std.json.encode(code)},\"name\":${std.json.encode(name)},\"os\":\"$os\",\"arch\":\"$arch\"}"
 }
