@@ -6,7 +6,7 @@ pub const UPDATE_CHANNEL: str = "stable"
 pub const UPDATE_BASE_URL: str = "https://transfuse-releases.dstyv.lol"
 // Hex-encoded 32-byte Ed25519 release signing public key.
 // Generate a keypair with `python3 scripts/release.py keygen` and paste the public key here before publishing releases.
-pub const UPDATE_PUBKEY_HEX: str = ""
+pub const UPDATE_PUBKEY_HEX: str = "cb82d446f0bd4a9d706a8ed5f886c98fc3a2ff48bb7216cea83d84e81a8190da"
 
 pub fn current_os() -> str {
     match std.os.target() {
