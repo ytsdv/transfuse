@@ -72,8 +72,8 @@ test "install detection identifies containers, package managers and sibling GUI"
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let dir = tmp.path()
-        let cli = "$dir/${cli_binary_name()}"
-        let gui = "$dir/${gui_binary_name()}"
+        let cli = path_join(dir, cli_binary_name())
+        let gui = path_join(dir, gui_binary_name())
         write_file(cli, "cli")?
 
         let self_only = detect_install_at(cli, false)
