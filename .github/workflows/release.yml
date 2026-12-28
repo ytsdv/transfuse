@@ -90,10 +90,11 @@ jobs:
             target: linux-x86_64
             desktop: true
             windows: false
-          - os: macos-15
-            target: macos-arm64
-            desktop: true
-            windows: false
+          # Temporarily skipped while GitHub macos-15 runners are backed up
+          # - os: macos-15
+          #   target: macos-arm64
+          #   desktop: true
+          #   windows: false
           - os: windows-2025
             target: windows-x86_64
             desktop: false
