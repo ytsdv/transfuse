@@ -35,6 +35,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import zipfile
 
 SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$")
 WIN_ICO_MAX_BYTES = 4_194_304
@@ -163,6 +164,20 @@ def make_tar_gz(binary_path: Path, archive_name: str, out_path: Path) -> tuple[i
             info.uname = ""
             info.gname = ""
             tf.addfile(info, io.BytesIO(data))
+    archive_bytes = buf.getvalue()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(archive_bytes)
+    return len(archive_bytes), hashlib.sha256(archive_bytes).hexdigest()
+
+
+def make_zip(binary_path: Path, archive_name: str, out_path: Path) -> tuple[int, str]:
+    data = binary_path.read_bytes()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        info = zipfile.ZipInfo(filename=archive_name, date_time=(1980, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o100755 << 16
+        zf.writestr(info, data)
     archive_bytes = buf.getvalue()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(archive_bytes)
@@ -316,8 +331,11 @@ def cmd_package(args):
     if args.verify_binary:
         verify_binary_version(cli_path, version, args.target, is_gui=False)
 
-    cli_rel = f"releases/v{version}/transfuse-{args.target}.tar.gz"
-    cli_size, cli_sha = make_tar_gz(cli_path, cli_bin, out_root / cli_rel)
+    ext = "zip" if is_win else "tar.gz"
+    pack = make_zip if is_win else make_tar_gz
+
+    cli_rel = f"releases/v{version}/transfuse-{args.target}.{ext}"
+    cli_size, cli_sha = pack(cli_path, cli_bin, out_root / cli_rel)
     target_entry = {
         "cli": {"path": cli_rel, "size": cli_size, "sha256": cli_sha}
     }
@@ -326,8 +344,8 @@ def cmd_package(args):
         gui_path = Path(args.gui)
         if args.verify_binary:
             verify_binary_version(gui_path, version, args.target, is_gui=True)
-        gui_rel = f"releases/v{version}/transfuse-gui-{args.target}.tar.gz"
-        gui_size, gui_sha = make_tar_gz(gui_path, gui_bin, out_root / gui_rel)
+        gui_rel = f"releases/v{version}/transfuse-gui-{args.target}.{ext}"
+        gui_size, gui_sha = pack(gui_path, gui_bin, out_root / gui_rel)
         target_entry["gui"] = {"path": gui_rel, "size": gui_size, "sha256": gui_sha}
 
     manifest_path = rel_dir / "manifest.json"

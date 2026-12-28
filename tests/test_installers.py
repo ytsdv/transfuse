@@ -206,7 +206,7 @@ def test_windows(work: Path, base_url: str, feed_dir: Path, target: str):
 
     # Tampered archive must fail SHA-256 check
     bad_dir = work / "win-bad"
-    archive = feed_dir / f"releases/v0.1.0/transfuse-{target}.tar.gz"
+    archive = feed_dir / f"releases/v0.1.0/transfuse-{target}.zip"
     orig = archive.read_bytes()
     try:
         archive.write_bytes(orig + b"tampered")

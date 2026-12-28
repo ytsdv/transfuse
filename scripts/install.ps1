@@ -18,10 +18,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-if ($PSVersionTable.PSVersion.Major -lt 6) {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-}
-
 if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
     $BaseUrl = 'https://transfuse-releases.dstyv.lol'
 }
@@ -46,15 +42,6 @@ if ($arch -ne 'AMD64') {
     throw "Unsupported Windows architecture: $arch (prebuilt releases currently support windows-x86_64)."
 }
 $target = 'windows-x86_64'
-
-$tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
-if (-not (Test-Path $tarExe)) {
-    $tarCmd = Get-Command tar.exe -ErrorAction SilentlyContinue
-    if (-not $tarCmd) {
-        throw 'tar.exe is required (included in Windows 10 1803+ and Windows 11).'
-    }
-    $tarExe = $tarCmd.Source
-}
 
 if (-not [string]::IsNullOrWhiteSpace($Version)) {
     $cleanVersion = $Version.Trim().TrimStart('v')
@@ -82,7 +69,7 @@ function Install-Archive {
         [string]$ExpectedSha,
         [string]$BinName
     )
-    $archivePath = Join-Path $tmpRoot "$BinName.tar.gz"
+    $archivePath = Join-Path $tmpRoot "$BinName.zip"
     $extractDir = Join-Path $tmpRoot "extract-$BinName"
     $url = "$BaseUrl/$RelPath"
 
@@ -94,16 +81,7 @@ function Install-Archive {
         throw "SHA-256 mismatch for $BinName (expected $ExpectedSha, got $actualSha)"
     }
 
-    New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-    Push-Location $tmpRoot
-    try {
-        & $tarExe -xzf "$BinName.tar.gz" -C "extract-$BinName"
-    } finally {
-        Pop-Location
-    }
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to extract $archivePath (tar exit $LASTEXITCODE)"
-    }
+    Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
 
     $src = Join-Path $extractDir $BinName
     if (-not (Test-Path $src)) {

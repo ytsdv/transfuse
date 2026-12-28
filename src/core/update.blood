@@ -5,8 +5,8 @@ namespace transfuse
 //   /stable.json.sig
 //   /releases/v<ver>/manifest.json
 //   /releases/v<ver>/manifest.json.sig
-//   /releases/v<ver>/transfuse-<target>.tar.gz
-//   /releases/v<ver>/transfuse-gui-<target>.tar.gz
+//   /releases/v<ver>/transfuse-<target>.tar.gz (or .zip on Windows)
+//   /releases/v<ver>/transfuse-gui-<target>.tar.gz (or .zip on Windows)
 
 const MAX_MANIFEST_BYTES: u64 = 1048576
 const MAX_SIG_BYTES: u64 = 4096
@@ -458,7 +458,45 @@ fn write_executable_atomic(path: str, data: [u8]) needs { std.os.Libc, std.sys.F
     std.sys.AtomicFile.commit_durable(move f, .Stable)?
 }
 
+fn extract_single_binary_zip(archive_bytes: [u8], expected_name: str) -> std.bytes.Bytes fails { Problem } {
+    let invalid = bad("Invalid or unsafe update archive.")
+    let opts = zip.Options {
+        max_entries: 64,
+        max_archive_bytes: MAX_ARTIFACT_BYTES,
+        max_entry_bytes: MAX_ARTIFACT_BYTES,
+        max_inflated_bytes: MAX_ARTIFACT_BYTES,
+        max_inflate_bytes: MAX_ARTIFACT_BYTES
+    }
+    let .Ok(archive) = (try zip.Archive.from_bytes_with(archive_bytes, opts)) else { fail invalid }
+    let entries = archive.entries()
+    let matched_idx: Option<u64> = .None
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.path.starts_with("/") || e.path.contains("\\") || e.path.contains("..") { fail invalid }
+        if e.path.ends_with("/") { continue }
+        // Reject Unix symlinks (S_IFLNK = 0o120000 in upper 16 bits of external_attrs when made on Unix).
+        if (e.version_made_by >> 8) == 3 && ((e.external_attrs >> 16) & 61440u32) == 40960u32 { fail invalid }
+        let clean = e.path.strip_prefix("./") ?? e.path.clone()
+        let parts = clean.split("/")
+        for part in parts { if !safe_part(part) { fail invalid } }
+        let leaf = parts[parts.len() - 1]
+        if leaf == expected_name && parts.len() <= 2 {
+            if matched_idx is .Some(_) { fail invalid }
+            matched_idx = .Some(i)
+        }
+    }
+    let .Some(idx) = matched_idx else { fail bad("Archive did not contain $expected_name.") }
+    let .Ok(raw) = (try archive.bytes_at(idx, opts)) else { fail invalid }
+    if raw.len() == 0 { fail bad("Archive did not contain $expected_name.") }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(raw)
+    out
+}
+
 fn extract_single_binary(archive_bytes: [u8], expected_name: str) -> std.bytes.Bytes fails { Problem } {
+    if archive_bytes.len() >= 4 && archive_bytes[0] == 80u8 && archive_bytes[1] == 75u8 && archive_bytes[2] == 3u8 && archive_bytes[3] == 4u8 {
+        return extract_single_binary_zip(archive_bytes, expected_name)?
+    }
     let invalid = bad("Invalid or unsafe update archive.")
     let .Ok(raw) = (try std.compress.gzip.decompress(archive_bytes, MAX_ARTIFACT_BYTES)) else { fail invalid }
     let reader = tar.Reader.with_options(tar.Options { max_entry_bytes: MAX_ARTIFACT_BYTES, validate_paths: false, skip_root_entry: false })

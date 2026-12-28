@@ -259,3 +259,25 @@ test "wait_owner_released observes lock contention and release" {
         assert !wait_owner_released("$root/nonexistent", 50)
     }
 }
+
+test "extract_single_binary extracts zip archives and rejects unsafe entries" {
+    let good = zip.Archive.new()
+    good.put("transfuse.exe", "MZ-zip-payload", .Deflated)?
+    let good_bytes = zip.Archive.to_bytes(good)
+    let extracted = extract_single_binary(good_bytes, "transfuse.exe")?
+    assert std.bytes.to_str(extracted.view_of())? == "MZ-zip-payload"
+
+    // Nested depth <= 2 works; missing target fails cleanly.
+    let nested = zip.Archive.new()
+    nested.put("bin/transfuse.exe", "MZ-nested", .Stored)?
+    let nested_bytes = zip.Archive.to_bytes(nested)
+    assert std.bytes.to_str(extract_single_binary(nested_bytes, "transfuse.exe")?.view_of())? == "MZ-nested"
+    let missing: Option<std.bytes.Bytes> = try extract_single_binary(nested_bytes, "other.exe")
+    assert missing is .None
+
+    // Path traversal is rejected.
+    let evil = zip.Archive.new()
+    evil.put("../transfuse.exe", "bad", .Stored)?
+    let bad_trav: Option<std.bytes.Bytes> = try extract_single_binary(zip.Archive.to_bytes(evil), "transfuse.exe")
+    assert bad_trav is .None
+}
