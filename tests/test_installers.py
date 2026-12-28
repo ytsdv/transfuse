@@ -180,32 +180,37 @@ def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
 
 def test_windows(work: Path, base_url: str, feed_dir: Path, target: str):
     install_ps1 = ROOT / "scripts/install.ps1"
-    shell = shutil.which("pwsh") or shutil.which("powershell.exe")
-    if not shell:
+    shells = [s for s in (shutil.which("powershell.exe"), shutil.which("pwsh")) if s]
+    if not shells:
         raise SystemExit("No PowerShell binary found on Windows runner")
 
     install_dir = work / "win-bin"
-    subprocess.check_call(
-        [
-            shell,
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(install_ps1),
-            "-BaseUrl",
-            base_url,
-            "-InstallDir",
-            str(install_dir),
-            "-NoModifyPath",
-            "-NoShortcut",
-        ],
-        stdout=subprocess.DEVNULL,
-    )
-    exe = install_dir / "transfuse.exe"
-    gui_exe = install_dir / "transfuse-gui.exe"
-    assert exe.is_file() and exe.read_bytes() == b"MZfake-transfuse-cli-0.1.0\n"
-    assert gui_exe.is_file() and gui_exe.read_bytes() == b"MZfake-transfuse-gui-0.1.0\n"
+    for shell in shells:
+        # First run installs fresh; second run verifies overwrite on existing binaries (including PS 5.1)
+        for _ in range(2):
+            subprocess.check_call(
+                [
+                    shell,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(install_ps1),
+                    "-BaseUrl",
+                    base_url,
+                    "-InstallDir",
+                    str(install_dir),
+                    "-NoModifyPath",
+                    "-NoShortcut",
+                ],
+                stdout=subprocess.DEVNULL,
+            )
+        exe = install_dir / "transfuse.exe"
+        gui_exe = install_dir / "transfuse-gui.exe"
+        assert exe.is_file() and exe.read_bytes() == b"MZfake-transfuse-cli-0.1.0\n"
+        assert gui_exe.is_file() and gui_exe.read_bytes() == b"MZfake-transfuse-gui-0.1.0\n"
+
+    shell = shells[0]
 
     # -CliOnly skips transfuse-gui.exe
     cli_only_dir = work / "win-cli-only"

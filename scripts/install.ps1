@@ -93,9 +93,35 @@ function Install-Archive {
     }
 
     $dest = Join-Path $InstallDir $BinName
-    $staging = Join-Path $InstallDir ".$BinName.new.$PID"
+    $suffix = [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $staging = Join-Path $InstallDir ".$BinName.new.$PID.$suffix"
+    $backup = "$dest.old-$PID-$suffix"
     Copy-Item -Path $src -Destination $staging -Force
-    Move-Item -Path $staging -Destination $dest -Force
+
+    $hadExisting = Test-Path $dest
+    if ($hadExisting) {
+        if ($BinName -eq 'transfuse.exe') {
+            try {
+                & $dest daemon stop 2>$null | Out-Null
+                Start-Sleep -Milliseconds 300
+            } catch {
+                # Daemon may not be running or binary may be a stub
+            }
+        }
+        Move-Item -Path $dest -Destination $backup -Force
+    }
+    try {
+        Move-Item -Path $staging -Destination $dest -Force
+    } catch {
+        Remove-Item -Path $staging -Force -ErrorAction SilentlyContinue
+        if ($hadExisting -and (Test-Path $backup) -and -not (Test-Path $dest)) {
+            Move-Item -Path $backup -Destination $dest -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+    if ($hadExisting) {
+        Remove-Item -Path $backup -Force -ErrorAction SilentlyContinue
+    }
 }
 
 try {

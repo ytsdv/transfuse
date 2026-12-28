@@ -1,0 +1,65 @@
+name: Publish Installers to R2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/install.sh'
+      - 'scripts/install.ps1'
+      - '.github/workflows/installers.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-installers
+  cancel-in-progress: false
+
+jobs:
+  test:
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+      - name: Run installer end-to-end tests
+        shell: bash
+        run: |
+          if python3 --version >/dev/null 2>&1; then
+            python3 tests/test_installers.py
+          else
+            python tests/test_installers.py
+          fi
+
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Load R2 credentials from 1Password
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
+        with:
+          export-env: true
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          AWS_ACCESS_KEY_ID: op://Prod/transfuse-r2/R2_ACCESS_KEY_ID
+          AWS_SECRET_ACCESS_KEY: op://Prod/transfuse-r2/R2_SECRET_ACCESS_KEY
+          R2_ENDPOINT: op://Prod/transfuse-r2/R2_ENDPOINT_URL
+          R2_BUCKET: op://Prod/transfuse-r2/R2_BUCKET
+      - name: Upload install.sh and install.ps1 to Cloudflare R2
+        env:
+          AWS_DEFAULT_REGION: auto
+        run: |
+          aws s3 cp scripts/install.sh "s3://$R2_BUCKET/install.sh" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "text/x-shellscript; charset=utf-8" \
+            --cache-control "public, max-age=300"
+          aws s3 cp scripts/install.ps1 "s3://$R2_BUCKET/install.ps1" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "text/plain; charset=utf-8" \
+            --cache-control "public, max-age=300"
