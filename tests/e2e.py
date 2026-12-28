@@ -9,6 +9,7 @@ import tarfile
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -20,6 +21,10 @@ import urllib.request
 
 
 os.environ["TRANSFUSE_CREDENTIAL_STORE"] = "file"
+APP_VERSION = re.search(
+    r'APP_VERSION:\s*str\s*=\s*"([^"]+)"',
+    (Path(__file__).resolve().parent.parent / "gui/client/src/version.blood").read_text(encoding="utf-8"),
+).group(1)
 
 
 def environment(home):
@@ -571,7 +576,7 @@ def daemon_tests(root, a, b, full):
         assert sock.stat().st_mode & 0o777 == 0o600
         daemon_status = json.loads(cli(a, "daemon", "status", "--json"))
         assert daemon_status["running"] is True and daemon_status["pid"] == daemon.pid
-        assert daemon_status["version"] == "0.1.0" and daemon_status["protocol_version"] == 1
+        assert daemon_status["version"] == APP_VERSION and daemon_status["protocol_version"] == 1
         assert "already running" in rejected(a, "daemon", "run")
         rpc = Rpc(sock)
         view = rpc.call("view.subscribe", version=1)
@@ -989,10 +994,10 @@ def app_updates(root):
     home = root / "uh"
     home.mkdir()
     ver_info = json.loads(cli(home, "version", "--json"))
-    assert ver_info["name"] == "transfuse" and ver_info["version"] == "0.1.0"
+    assert ver_info["name"] == "transfuse" and ver_info["version"] == APP_VERSION
     assert ver_info["protocol_version"] == 1
     target = ver_info["target"]
-    assert "0.1.0" in cli(home, "--version")
+    assert APP_VERSION in cli(home, "--version")
 
     # Generate an Ed25519 release signing keypair with strict 0600 permissions.
     key_path = root / "release.key"
@@ -1138,7 +1143,7 @@ def app_updates(root):
             for _ in range(50):
                 st = json.loads(subprocess.check_output([str(inst_cli), "daemon", "status"], env=rb_env, text=True, timeout=10))
                 if st.get("running"):
-                    assert st["version"] == "0.1.0"
+                    assert st["version"] == APP_VERSION
                     break
                 time.sleep(0.1)
             else:
@@ -1151,7 +1156,7 @@ def app_updates(root):
             assert (rb_home / ".config/transfuse/update-failed-version").read_text().strip() == "9.9.9"
             for _ in range(50):
                 st_after = json.loads(subprocess.check_output([str(inst_cli), "daemon", "status"], env=rb_env, text=True, timeout=10))
-                if st_after.get("running") and st_after.get("version") == "0.1.0":
+                if st_after.get("running") and st_after.get("version") == APP_VERSION:
                     break
                 time.sleep(0.1)
             else:
@@ -1205,7 +1210,7 @@ def app_updates(root):
                 res = subprocess.run([str(inst_cli), "daemon", "status"], env=hh_env, text=True, capture_output=True, timeout=3)
                 if res.returncode == 0:
                     st = json.loads(res.stdout)
-                    if st.get("running") and st.get("version") == "0.1.0":
+                    if st.get("running") and st.get("version") == APP_VERSION:
                         answered += 1
                         if answered >= 2:
                             break
@@ -1219,7 +1224,7 @@ def app_updates(root):
                 s.sendall(len(req).to_bytes(4, "big") + req)
                 time.sleep(0.35)
                 during_sync = json.loads(subprocess.check_output([str(inst_cli), "daemon", "status"], env=hh_env, text=True, timeout=3))
-                assert during_sync["running"] is True and during_sync["version"] == "0.1.0"
+                assert during_sync["running"] is True and during_sync["version"] == APP_VERSION
                 stop_req = b'{"jsonrpc":"2.0","id":8,"method":"daemon.stop","params":{}}'
                 s.sendall(len(stop_req).to_bytes(4, "big") + stop_req)
                 assert hh_daemon.wait(timeout=3) == 0
@@ -1236,7 +1241,7 @@ def app_updates(root):
 
         # Full stopped-daemon self-upgrade swaps both CLI and sibling GUI atomically and supports --json.
         up_info = json.loads(subprocess.check_output([str(inst_cli), "upgrade", "--json"], env=env, text=True, timeout=20))
-        assert up_info["upgraded"] is True and up_info["from"] == "0.1.0" and up_info["to"] == "9.9.9"
+        assert up_info["upgraded"] is True and up_info["from"] == APP_VERSION and up_info["to"] == "9.9.9"
         assert up_info["gui_upgraded"] is True
         assert subprocess.check_output([str(inst_cli)], text=True, timeout=5).strip() == "upgraded-cli-9.9.9"
         assert subprocess.check_output([str(inst_gui)], text=True, timeout=5).strip() == "upgraded-gui-9.9.9"
