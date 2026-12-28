@@ -6,6 +6,8 @@ on:
     paths:
       - 'scripts/install.sh'
       - 'scripts/install.ps1'
+      - 'assets/icon.svg'
+      - 'assets/Transfuse.icns'
       - '.github/workflows/installers.yml'
   workflow_dispatch:
 
@@ -51,7 +53,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: op://Prod/transfuse-r2/R2_SECRET_ACCESS_KEY
           R2_ENDPOINT: op://Prod/transfuse-r2/R2_ENDPOINT_URL
           R2_BUCKET: op://Prod/transfuse-r2/R2_BUCKET
-      - name: Upload install.sh and install.ps1 to Cloudflare R2
+      - name: Upload install.sh, install.ps1, and desktop icons to Cloudflare R2
         env:
           AWS_DEFAULT_REGION: auto
         run: |
@@ -63,3 +65,11 @@ jobs:
             --endpoint-url "$R2_ENDPOINT" \
             --content-type "text/plain; charset=utf-8" \
             --cache-control "public, max-age=300"
+          aws s3 cp assets/icon.svg "s3://$R2_BUCKET/assets/icon.svg" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "image/svg+xml" \
+            --cache-control "public, max-age=3600"
+          aws s3 cp assets/Transfuse.icns "s3://$R2_BUCKET/assets/Transfuse.icns" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "image/icns" \
+            --cache-control "public, max-age=3600"

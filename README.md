@@ -13,15 +13,18 @@ Cross-machine sync for AI coding agent skills and `AGENTS.md` instructions — w
 
 ## Install
 
-Prebuilt signed releases (macOS Apple Silicon, Linux `x86_64`, Windows `x86_64`) install `transfuse` (and `transfuse-gui` where available) as siblings so built-in self-updates upgrade both together:
+Prebuilt signed releases install `transfuse` (and `transfuse-gui` as a sibling when enabled) so built-in self-updates upgrade both together:
 
 ```sh
-# macOS / Linux (pass --cli-only on headless servers)
+# macOS (CLI + ~/Applications/Transfuse.app) / Linux (CLI only by default)
 curl -fsSL https://transfuse-releases.dstyv.lol/install.sh | sh
+
+# Linux desktop (adds transfuse-gui + .desktop launcher; requires wgpu-native)
+curl -fsSL https://transfuse-releases.dstyv.lol/install.sh | sh -s -- --gui
 ```
 
 ```powershell
-# Windows (PowerShell)
+# Windows (PowerShell: CLI + GUI + Start Menu shortcut + Installed Apps entry)
 irm https://transfuse-releases.dstyv.lol/install.ps1 | iex
 ```
 

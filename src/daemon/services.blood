@@ -39,13 +39,18 @@ fn service_file(os: str, home: str, exe: str) -> ServiceFile needs { std.sys.Env
             ServiceFile { path: "$home/.config/systemd/user/transfuse.service",
                 body: "[Unit]\nDescription=Transfuse daemon\n\n[Service]\n${service_env(home)}ExecStart=\"$path\" daemon run\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n" }
         },
-        "macos" => ServiceFile { path: "$home/Library/LaunchAgents/dev.transfuse.daemon.plist",
-            body: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>
+        "macos" => {
+            let assoc = if app_bundle_of(exe) is .Some(_) {
+                "<key>AssociatedBundleIdentifiers</key><string>dev.transfuse.app</string>\n"
+            } else { "" }
+            ServiceFile { path: "$home/Library/LaunchAgents/dev.transfuse.daemon.plist",
+                body: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>
 <key>Label</key><string>dev.transfuse.daemon</string>
-<key>ProgramArguments</key><array><string>$xml</string><string>daemon</string><string>run</string></array>
+${assoc}<key>ProgramArguments</key><array><string>$xml</string><string>daemon</string><string>run</string></array>
 <key>EnvironmentVariables</key><dict>${macos_plist_env(home)}</dict>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
-</dict></plist>\n" },
+</dict></plist>\n" }
+        },
         "windows" => ServiceFile { path: "$home/.config/transfuse/task.xml",
             body: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">
 <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
@@ -58,10 +63,16 @@ fn service_file(os: str, home: str, exe: str) -> ServiceFile needs { std.sys.Env
     }
 }
 
+fn resolved_self_path() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let raw = std.os.self_path()?
+    let phys: Option<str> = try std.os.physical_path(raw)
+    strip_win_extended(phys ?? raw)
+}
+
 fn install_service(home: str, install: bool)
 needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem, std.os.Errno, std.sys.IoError } {
     let os = match std.os.target() { .MacOs => "macos", .Linux => "linux", .Windows => "windows", _ => fail bad("Unsupported OS") }
-    configure_service(os,home,std.os.self_path()?,install)?
+    configure_service(os,home,resolved_self_path()?,install)?
 }
 
 fn configure_service(os: str, home: str, exe: str, install: bool)
@@ -90,12 +101,41 @@ needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoEr
     }
 }
 
-fn detect_service_manager(home: str, cli_path: str = "") -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn extract_service_exe(os: str, body: str) -> str {
+    if os == "macos" {
+        let marker = "<key>ProgramArguments</key><array><string>"
+        let parts = body.split(marker)
+        if parts.len() >= 2 {
+            let tail = parts[1].split("</string>")
+            if tail.len() >= 1 { return tail[0].replace("&amp;","&").replace("&lt;","<").replace("&gt;",">") }
+        }
+    } else if os == "linux" {
+        for line in body.split("\n") {
+            let opt: Option<str> = try line.strip_prefix("ExecStart=\"")
+            if opt is .Some(rest) {
+                let tail = rest.split("\"")
+                if tail.len() >= 1 { return tail[0].replace("$$","$").replace("%%","%").replace("\\\"","\"").replace("\\\\","\\") }
+            }
+        }
+    }
+    ""
+}
+
+fn service_matches_cli(os: str, body: str, cli_path: str) -> bool needs { std.os.Libc } {
+    if cli_path == "" || body.contains(cli_path) { return true }
+    let exe = extract_service_exe(os, body)
+    if exe == "" { return false }
+    let resolved_exe: Option<str> = try std.os.physical_path(exe)
+    let resolved_cli: Option<str> = try std.os.physical_path(cli_path)
+    strip_win_extended(resolved_exe ?? exe) == strip_win_extended(resolved_cli ?? cli_path.clone())
+}
+
+fn detect_service_manager(home: str, cli_path: str = "") -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env } {
     match std.os.target() {
         .Linux => {
             let unit = "$home/.config/systemd/user/transfuse.service"
             let body = std.sys.Fs.read_text(unit) ?? ""
-            if body == "" || (cli_path != "" && !body.contains(cli_path)) { return "unmanaged" }
+            if body == "" || !service_matches_cli("linux", body, cli_path) { return "unmanaged" }
             if (try run_tool("systemctl", ["--user", "is-active", "transfuse.service"])) is .Ok(out) {
                 if out.trim() == "active" { return "systemd" }
             }
@@ -104,7 +144,7 @@ fn detect_service_manager(home: str, cli_path: str = "") -> str needs { std.sys.
         .MacOs => {
             let plist = "$home/Library/LaunchAgents/dev.transfuse.daemon.plist"
             let body = std.sys.Fs.read_text(plist) ?? ""
-            if body == "" || (cli_path != "" && !body.contains(cli_path)) { return "unmanaged" }
+            if body == "" || !service_matches_cli("macos", body, cli_path) { return "unmanaged" }
             let target = "gui/${std.os.current_euid() ?? 0}/dev.transfuse.daemon"
             if (try run_tool("launchctl", ["print", target])) is .Ok(_) { return "launchd" }
             "unmanaged"

@@ -2,14 +2,25 @@
 # Install transfuse (CLI + optional desktop GUI) from https://transfuse-releases.dstyv.lol
 # Usage:
 #   curl -fsSL https://transfuse-releases.dstyv.lol/install.sh | sh
-#   curl -fsSL https://transfuse-releases.dstyv.lol/install.sh | sh -s -- --cli-only
+#   curl -fsSL https://transfuse-releases.dstyv.lol/install.sh | sh -s -- --gui
 set -eu
 
 BASE_URL="${TRANSFUSE_UPDATE_URL:-https://transfuse-releases.dstyv.lol}"
 INSTALL_DIR="${TRANSFUSE_INSTALL_DIR:-$HOME/.local/bin}"
+APP_DIR="${TRANSFUSE_APP_DIR:-$HOME/Applications}"
 VERSION="${TRANSFUSE_VERSION:-}"
-CLI_ONLY="${TRANSFUSE_CLI_ONLY:-0}"
+GUI_MODE=""
 NO_MODIFY_PATH="${TRANSFUSE_NO_MODIFY_PATH:-0}"
+NO_DESKTOP="${TRANSFUSE_NO_DESKTOP:-0}"
+
+if [ "${TRANSFUSE_CLI_ONLY:-0}" = "1" ]; then
+    GUI_MODE="cli"
+elif [ "${TRANSFUSE_GUI:-0}" = "1" ]; then
+    GUI_MODE="gui"
+fi
+
+ICON_SVG_SHA256="35a873180d432d6de782712fc6210c873d7caa2835830d324dd37bc62d9848d7"
+ICON_ICNS_SHA256="03b5d95a8a80872c452be0ca570175ab738f7aca27f8036b9cd9d2e07edf644c"
 
 usage() {
     cat <<'EOF'
@@ -20,15 +31,18 @@ Usage:
 
 Options:
   --version <X.Y.Z>   Install a specific release version instead of latest stable
-  --dir <path>        Install directory (default: ~/.local/bin)
+  --dir <path>        CLI install directory (default: ~/.local/bin)
+  --app-dir <path>    macOS .app bundle directory (default: ~/Applications)
   --base-url <url>    Release feed base URL (default: https://transfuse-releases.dstyv.lol)
+  --gui               Also install transfuse-gui and desktop integration
   --cli-only          Install only the headless transfuse CLI/daemon/TUI binary
+  --no-desktop        Skip macOS .app bundle / Linux .desktop launcher creation
   --no-modify-path    Do not edit shell profile files to add the install directory
   -h, --help          Show this help message
 
-Environment variables:
-  TRANSFUSE_VERSION, TRANSFUSE_INSTALL_DIR, TRANSFUSE_UPDATE_URL,
-  TRANSFUSE_CLI_ONLY=1, TRANSFUSE_NO_MODIFY_PATH=1
+Defaults:
+  macOS: installs CLI + GUI in ~/Applications/Transfuse.app (with ~/.local/bin/transfuse symlink)
+  Linux: installs CLI only by default; pass --gui for transfuse-gui + .desktop launcher
 EOF
 }
 
@@ -61,6 +75,15 @@ while [ "$#" -gt 0 ]; do
             INSTALL_DIR="${1#--dir=}"
             shift
             ;;
+        --app-dir)
+            [ "$#" -ge 2 ] || die "--app-dir requires an argument"
+            APP_DIR="$2"
+            shift 2
+            ;;
+        --app-dir=*)
+            APP_DIR="${1#--app-dir=}"
+            shift
+            ;;
         --base-url)
             [ "$#" -ge 2 ] || die "--base-url requires an argument"
             BASE_URL="$2"
@@ -70,8 +93,16 @@ while [ "$#" -gt 0 ]; do
             BASE_URL="${1#--base-url=}"
             shift
             ;;
+        --gui)
+            GUI_MODE="gui"
+            shift
+            ;;
         --cli-only)
-            CLI_ONLY=1
+            GUI_MODE="cli"
+            shift
+            ;;
+        --no-desktop)
+            NO_DESKTOP=1
             shift
             ;;
         --no-modify-path)
@@ -220,6 +251,7 @@ install_archive() {
     rel_path="$1"
     expected_sha="$2"
     bin_name="$3"
+    dest_dir="$4"
     archive_file="$TMPDIR_WORK/${bin_name}.tar.gz"
     extract_dir="$TMPDIR_WORK/extract-${bin_name}"
 
@@ -231,18 +263,129 @@ install_archive() {
         die "SHA-256 mismatch for $bin_name (expected $expected_sha, got $actual_sha)"
     fi
 
-    mkdir -p "$extract_dir"
+    mkdir -p "$extract_dir" "$dest_dir"
     tar -xzf "$archive_file" -C "$extract_dir"
     [ -f "$extract_dir/$bin_name" ] || die "archive did not contain expected binary: $bin_name"
     chmod 0755 "$extract_dir/$bin_name"
 
-    tmp_dest="$INSTALL_DIR/.${bin_name}.new.$$"
+    tmp_dest="$dest_dir/.${bin_name}.new.$$"
     cp "$extract_dir/$bin_name" "$tmp_dest"
     chmod 0755 "$tmp_dest"
-    mv -f "$tmp_dest" "$INSTALL_DIR/$bin_name"
+    mv -f "$tmp_dest" "$dest_dir/$bin_name"
 
     if [ "$(uname -s)" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
-        xattr -dr com.apple.quarantine "$INSTALL_DIR/$bin_name" 2>/dev/null || true
+        xattr -dr com.apple.quarantine "$dest_dir/$bin_name" 2>/dev/null || true
+    fi
+}
+
+download_verified_asset() {
+    rel_path="$1"
+    expected_sha="$2"
+    dest_path="$3"
+    tmp_asset="$TMPDIR_WORK/$(basename "$dest_path")"
+    if ! download "$BASE_URL/$rel_path" "$tmp_asset" 2>/dev/null; then
+        printf 'warning: could not fetch %s/%s; skipping icon install.\n' "$BASE_URL" "$rel_path" >&2
+        return 1
+    fi
+    actual_sha="$(sha256_file "$tmp_asset")"
+    if [ "$actual_sha" != "$expected_sha" ]; then
+        die "SHA-256 mismatch for $rel_path (expected $expected_sha, got $actual_sha)"
+    fi
+    mkdir -p "$(dirname "$dest_path")"
+    cp "$tmp_asset" "${dest_path}.new.$$"
+    mv -f "${dest_path}.new.$$" "$dest_path"
+}
+
+install_macos_bundle() {
+    bundle="$APP_DIR/Transfuse.app"
+    contents="$bundle/Contents"
+    macos_dir="$contents/MacOS"
+    res_dir="$contents/Resources"
+
+    mkdir -p "$macos_dir" "$res_dir" "$INSTALL_DIR"
+    install_archive "$CLI_PATH" "$CLI_SHA" "transfuse" "$macos_dir"
+    install_archive "$GUI_PATH" "$GUI_SHA" "transfuse-gui" "$macos_dir"
+    download_verified_asset "assets/Transfuse.icns" "$ICON_ICNS_SHA256" "$res_dir/Transfuse.icns" || true
+
+    cat > "$contents/Info.plist.new.$$" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Transfuse</string>
+  <key>CFBundleExecutable</key>
+  <string>transfuse-gui</string>
+  <key>CFBundleIconFile</key>
+  <string>Transfuse</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.transfuse.app</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Transfuse</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>$RESOLVED_VERSION</string>
+  <key>CFBundleVersion</key>
+  <string>$RESOLVED_VERSION</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.developer-tools</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.4</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
+</dict>
+</plist>
+EOF
+    mv -f "$contents/Info.plist.new.$$" "$contents/Info.plist"
+
+    # Replace any older flat CLI/GUI copy in $INSTALL_DIR with a symlink to the bundle CLI
+    ln -sfn "$macos_dir/transfuse" "$INSTALL_DIR/transfuse"
+    if [ -e "$INSTALL_DIR/transfuse-gui" ] || [ -L "$INSTALL_DIR/transfuse-gui" ]; then
+        rm -f "$INSTALL_DIR/transfuse-gui"
+    fi
+
+    if command -v xattr >/dev/null 2>&1; then
+        xattr -dr com.apple.quarantine "$bundle" 2>/dev/null || true
+    fi
+    touch "$bundle" 2>/dev/null || true
+    lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    if [ -x "$lsreg" ]; then
+        "$lsreg" -f "$bundle" >/dev/null 2>&1 || true
+    fi
+}
+
+install_linux_desktop() {
+    xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    icon_dir="$xdg_data/icons/hicolor"
+    icon_dest="$icon_dir/scalable/apps/transfuse.svg"
+    app_dest="$xdg_data/applications/transfuse.desktop"
+
+    download_verified_asset "assets/icon.svg" "$ICON_SVG_SHA256" "$icon_dest" || true
+    mkdir -p "$xdg_data/applications"
+    cat > "$app_dest.new.$$" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Transfuse
+Comment=Cross-machine sync for AI coding agent skills and AGENTS.md
+Exec="$INSTALL_DIR/transfuse-gui"
+Icon=transfuse
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=Transfuse-gui
+EOF
+    mv -f "$app_dest.new.$$" "$app_dest"
+
+    if [ -f "$icon_dir/icon-theme.cache" ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "$icon_dir" >/dev/null 2>&1 || true
+    else
+        touch "$icon_dir" 2>/dev/null || true
     fi
 }
 
@@ -295,6 +438,14 @@ need_cmd tar
 need_cmd awk
 
 TARGET="$(detect_target)"
+if [ -z "$GUI_MODE" ]; then
+    if [ "$TARGET" = "macos-arm64" ]; then
+        GUI_MODE="gui"
+    else
+        GUI_MODE="cli"
+    fi
+fi
+
 TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/transfuse-install.XXXXXX")"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
 
@@ -317,20 +468,40 @@ GUI_SHA="$(printf '%s\n' "$PARSED" | sed -n '5p')"
 
 [ -n "$CLI_PATH" ] && [ -n "$CLI_SHA" ] || die "incomplete CLI entry in manifest for $TARGET"
 
-mkdir -p "$INSTALL_DIR"
-install_archive "$CLI_PATH" "$CLI_SHA" "transfuse"
-
-INSTALLED_GUI=0
-if [ "$CLI_ONLY" != "1" ] && [ -n "$GUI_PATH" ] && [ -n "$GUI_SHA" ]; then
-    install_archive "$GUI_PATH" "$GUI_SHA" "transfuse-gui"
-    INSTALLED_GUI=1
+WANT_GUI=0
+if [ "$GUI_MODE" = "gui" ] && [ -n "$GUI_PATH" ] && [ -n "$GUI_SHA" ]; then
+    WANT_GUI=1
 fi
 
-printf '\nInstalled transfuse v%s (%s) to %s\n' "$RESOLVED_VERSION" "$TARGET" "$INSTALL_DIR"
-if [ "$INSTALLED_GUI" = "1" ]; then
+INSTALLED_BUNDLE=0
+INSTALLED_DESKTOP=0
+if [ "$TARGET" = "macos-arm64" ] && [ "$WANT_GUI" = "1" ] && [ "$NO_DESKTOP" != "1" ]; then
+    install_macos_bundle
+    INSTALLED_BUNDLE=1
+else
+    install_archive "$CLI_PATH" "$CLI_SHA" "transfuse" "$INSTALL_DIR"
+    if [ "$WANT_GUI" = "1" ]; then
+        install_archive "$GUI_PATH" "$GUI_SHA" "transfuse-gui" "$INSTALL_DIR"
+        if [ "$TARGET" = "linux-x86_64" ] && [ "$NO_DESKTOP" != "1" ]; then
+            install_linux_desktop
+            INSTALLED_DESKTOP=1
+        fi
+    fi
+fi
+
+printf '\nInstalled transfuse v%s (%s)\n' "$RESOLVED_VERSION" "$TARGET"
+if [ "$INSTALLED_BUNDLE" = "1" ]; then
+    printf '  - %s/Transfuse.app\n  - %s/transfuse -> %s/Transfuse.app/Contents/MacOS/transfuse\n' "$APP_DIR" "$INSTALL_DIR" "$APP_DIR"
+elif [ "$WANT_GUI" = "1" ]; then
     printf '  - %s/transfuse\n  - %s/transfuse-gui\n' "$INSTALL_DIR" "$INSTALL_DIR"
+    if [ "$INSTALLED_DESKTOP" = "1" ]; then
+        printf '  - %s/applications/transfuse.desktop\n' "${XDG_DATA_HOME:-$HOME/.local/share}"
+    fi
 else
     printf '  - %s/transfuse\n' "$INSTALL_DIR"
+    if [ "$TARGET" = "linux-x86_64" ] && [ -n "$GUI_PATH" ]; then
+        printf 'Tip: pass --gui to also install transfuse-gui and a desktop launcher (requires wgpu-native).\n'
+    fi
 fi
 
 ensure_path

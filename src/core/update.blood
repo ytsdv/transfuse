@@ -901,6 +901,67 @@ fn daemon_is_running(root: str) -> bool needs { Transport, std.sys.Clock, std.sy
     false
 }
 
+fn app_bundle_of(bin_path: str) -> Option<str> {
+    let dir = path_parent(bin_path) ?? ""
+    let macos_parent = path_parent(dir) ?? ""
+    if (path_leaf(dir) ?? "") != "MacOS" || (path_leaf(macos_parent) ?? "") != "Contents" {
+        return .None
+    }
+    let bundle = path_parent(macos_parent) ?? ""
+    if bundle.ends_with(".app") { .Some(bundle) } else { .None }
+}
+
+fn replace_plist_string(body: str, key: str, value: str) -> str {
+    let marker = "<key>$key</key>"
+    let parts = body.split(marker)
+    if parts.len() != 2 { return body.clone() }
+    let tail = parts[1]
+    let open_parts = tail.split("<string>")
+    if open_parts.len() < 2 { return body.clone() }
+    let after_open = open_parts[1]
+    let close_parts = after_open.split("</string>")
+    if close_parts.len() < 2 { return body.clone() }
+    let rest = close_parts[1].clone()
+    for i in 2u64..close_parts.len() {
+        rest.push("</string>")
+        rest.push(close_parts[i])
+    }
+    let tail_rest = ""
+    for i in 2u64..open_parts.len() {
+        tail_rest.push("<string>")
+        tail_rest.push(open_parts[i])
+    }
+    "${parts[0]}$marker${open_parts[0]}<string>${xml_text(value)}</string>$rest$tail_rest"
+}
+
+fn sync_installed_version_metadata(cli_target: str, version: str) needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        if app_bundle_of(cli_target) is .Some(bundle) {
+            let plist_path = "$bundle/Contents/Info.plist"
+            let raw = std.sys.Fs.read_text(plist_path) ?? ""
+            if raw != "" {
+                let updated = replace_plist_string(replace_plist_string(raw, "CFBundleShortVersionString", version), "CFBundleVersion", version)
+                if updated != raw {
+                    if (try write_file(plist_path, updated)) is .Err(_) {}
+                }
+            }
+        }
+    } else if std.os.target() is .Windows {
+        let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Transfuse"
+        let check = std.sys.command("reg.exe")
+        check.args = ["query", key.clone(), "/v", "DisplayVersion"]
+        check.timeout_ns = 3000000000
+        if (try std.sys.Process.run_status(check)) is .Ok(out) {
+            if out.status is .Code { code: 0 } {
+                let upd = std.sys.command("reg.exe")
+                upd.args = ["add", key, "/v", "DisplayVersion", "/t", "REG_SZ", "/d", version.clone(), "/f"]
+                upd.timeout_ns = 3000000000
+                if (try std.sys.Process.run_status(upd)) is .Err(_) {}
+            }
+        }
+    }
+}
+
 fn recover_daemon_after_failure(plan: ApplyPlan, mgr: str, swap_first: bool)
 needs { Transport, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
     if swap_first {
@@ -977,6 +1038,7 @@ fails { Problem, std.sys.IoError } {
     }
     cleanup_old_backups(plan.cli_target)
     clear_failed_update(plan.root)
+    sync_installed_version_metadata(plan.cli_target, meta.version)
     if (try std.sys.Fs.remove_tree(plan.stage_dir)) is .Err(_) {}
     if (try std.sys.Fs.remove("${plan.root}/update-last-error")) is .Err(_) {}
     meta.version
@@ -1029,7 +1091,15 @@ fails { Problem } {
         std.sys.Stdio.eprintln("Update failed: $failed_msg")
     }
     if relaunch_gui_bin != "" && (std.sys.Fs.exists(relaunch_gui_bin) ?? false) {
-        let launched: Option<()> = try spawn_detached_exec([relaunch_gui_bin.clone()])
+        let launched: Option<()> = .None
+        if std.os.target() is .MacOs {
+            if app_bundle_of(relaunch_gui_bin) is .Some(bundle) {
+                launched = try spawn_detached_exec(["open", bundle])
+            }
+        }
+        if launched is .None {
+            launched = try spawn_detached_exec([relaunch_gui_bin.clone()])
+        }
         if launched is .None { std.sys.Stdio.eprintln("Cannot relaunch $relaunch_gui_bin") }
     }
     if failed_msg != "" { fail bad(failed_msg) }

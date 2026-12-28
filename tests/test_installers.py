@@ -72,6 +72,12 @@ def build_fixture(work: Path, target: str) -> tuple[Path, Path]:
         "--publish-stable",
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+
+    # Mirror desktop assets uploaded to R2
+    assets_dir = feed_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "assets/icon.svg", assets_dir / "icon.svg")
+    shutil.copyfile(ROOT / "assets/Transfuse.icns", assets_dir / "Transfuse.icns")
     return feed_dir, key_path
 
 
@@ -92,28 +98,71 @@ def start_server(directory: Path):
 def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
     install_sh = ROOT / "scripts/install.sh"
 
-    # 1. Default install (CLI + GUI + PATH RC update + idempotent re-run)
+    # 1. Default install behavior + PATH RC update + idempotent re-run
     home1 = work / "home1"
     home1.mkdir()
     install_dir1 = home1 / ".local/bin"
+    xdg1 = home1 / ".local/share"
+    app_dir1 = home1 / "Applications"
     env1 = os.environ.copy()
-    env1.update({"HOME": str(home1), "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin"})
-    out = subprocess.check_output(
-        ["sh", str(install_sh), "--base-url", base_url, "--dir", str(install_dir1)],
-        env=env1,
-        text=True,
-    )
-    assert "Installed transfuse v0.1.0" in out, out
-    assert (install_dir1 / "transfuse").is_file()
-    assert (install_dir1 / "transfuse-gui").is_file()
-    assert subprocess.check_output([str(install_dir1 / "transfuse")], text=True).strip() == "transfuse-0.1.0"
-    assert subprocess.check_output([str(install_dir1 / "transfuse-gui")], text=True).strip() == "transfuse-gui-0.1.0"
+    env1.update({
+        "HOME": str(home1),
+        "XDG_DATA_HOME": str(xdg1),
+        "SHELL": "/bin/zsh",
+        "PATH": "/usr/bin:/bin",
+    })
+
+    if target == "macos-arm64":
+        # macOS default installs ~/Applications/Transfuse.app + symlink in ~/.local/bin/transfuse
+        out = subprocess.check_output(
+            ["sh", str(install_sh), "--base-url", base_url, "--dir", str(install_dir1), "--app-dir", str(app_dir1)],
+            env=env1,
+            text=True,
+        )
+        assert "Installed transfuse v0.1.0" in out, out
+        bundle = app_dir1 / "Transfuse.app"
+        assert (bundle / "Contents/MacOS/transfuse").is_file()
+        assert (bundle / "Contents/MacOS/transfuse-gui").is_file()
+        assert (bundle / "Contents/Resources/Transfuse.icns").is_file()
+        plist = (bundle / "Contents/Info.plist").read_text(encoding="utf-8")
+        assert "<string>0.1.0</string>" in plist and "<string>Transfuse</string>" in plist
+        assert (install_dir1 / "transfuse").is_symlink()
+        assert (install_dir1 / "transfuse").resolve() == (bundle / "Contents/MacOS/transfuse").resolve()
+        assert not (install_dir1 / "transfuse-gui").exists()
+        assert subprocess.check_output([str(install_dir1 / "transfuse")], text=True).strip() == "transfuse-0.1.0"
+        assert subprocess.check_output([str(bundle / "Contents/MacOS/transfuse-gui")], text=True).strip() == "transfuse-gui-0.1.0"
+    else:
+        # Linux default is CLI-only (avoids broken libwgpu_native.so on servers/minimal desktops)
+        out = subprocess.check_output(
+            ["sh", str(install_sh), "--base-url", base_url, "--dir", str(install_dir1)],
+            env=env1,
+            text=True,
+        )
+        assert "Installed transfuse v0.1.0" in out, out
+        assert (install_dir1 / "transfuse").is_file()
+        assert not (install_dir1 / "transfuse-gui").exists()
+        assert not (xdg1 / "applications/transfuse.desktop").exists()
+        assert subprocess.check_output([str(install_dir1 / "transfuse")], text=True).strip() == "transfuse-0.1.0"
+
+        # Passing --gui installs transfuse-gui + .desktop + hicolor icon.svg
+        out_gui = subprocess.check_output(
+            ["sh", str(install_sh), "--base-url", base_url, "--dir", str(install_dir1), "--gui"],
+            env=env1,
+            text=True,
+        )
+        assert "transfuse.desktop" in out_gui, out_gui
+        assert (install_dir1 / "transfuse-gui").is_file()
+        assert subprocess.check_output([str(install_dir1 / "transfuse-gui")], text=True).strip() == "transfuse-gui-0.1.0"
+        desktop = (xdg1 / "applications/transfuse.desktop").read_text(encoding="utf-8")
+        assert "StartupWMClass=Transfuse-gui" in desktop and "Icon=transfuse" in desktop
+        assert (xdg1 / "icons/hicolor/scalable/apps/transfuse.svg").is_file()
+
     zshrc = (home1 / ".zshrc").read_text(encoding="utf-8")
     assert str(install_dir1) in zshrc
 
     # Re-running should not duplicate the PATH line in ~/.zshrc
     subprocess.check_call(
-        ["sh", str(install_sh), "--base-url", base_url, "--dir", str(install_dir1)],
+        ["sh", str(install_sh), "--base-url", base_url, "--dir", str(install_dir1), "--app-dir", str(app_dir1)],
         env=env1,
         stdout=subprocess.DEVNULL,
     )
@@ -125,7 +174,7 @@ def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
     install_dir2 = home2 / "bin"
     minimal_bin = work / "minbin"
     minimal_bin.mkdir()
-    for tool in ("sh", "uname", "curl", "wget", "tar", "gzip", "awk", "sed", "mktemp", "mkdir", "cp", "mv", "rm", "chmod", "basename", "dirname", "grep", "sha256sum", "shasum", "openssl", "xattr"):
+    for tool in ("sh", "uname", "curl", "wget", "tar", "gzip", "awk", "sed", "mktemp", "mkdir", "cp", "mv", "rm", "ln", "touch", "chmod", "basename", "dirname", "grep", "sha256sum", "shasum", "openssl", "xattr"):
         found = shutil.which(tool)
         if found:
             link = minimal_bin / tool
@@ -147,14 +196,17 @@ def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
             "0.1.0",
             "--dir",
             str(install_dir2),
+            "--app-dir",
+            str(home2 / "Applications"),
             "--cli-only",
             "--no-modify-path",
         ],
         env=env2,
         stdout=subprocess.DEVNULL,
     )
-    assert (install_dir2 / "transfuse").is_file()
+    assert (install_dir2 / "transfuse").is_file() and not (install_dir2 / "transfuse").is_symlink()
     assert not (install_dir2 / "transfuse-gui").exists()
+    assert not (home2 / "Applications/Transfuse.app").exists()
     assert not (home2 / ".bashrc").exists()
 
     # 3. SHA-256 mismatch must fail without installing the tampered binary
@@ -164,7 +216,7 @@ def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
     try:
         archive.write_bytes(orig + b"tampered")
         res = subprocess.run(
-            ["sh", str(install_sh), "--base-url", base_url, "--dir", str(bad_dir), "--no-modify-path"],
+            ["sh", str(install_sh), "--base-url", base_url, "--dir", str(bad_dir), "--cli-only", "--no-modify-path"],
             env=env1,
             capture_output=True,
             text=True,
@@ -202,6 +254,7 @@ def test_windows(work: Path, base_url: str, feed_dir: Path, target: str):
                     str(install_dir),
                     "-NoModifyPath",
                     "-NoShortcut",
+                    "-NoRegister",
                 ],
                 stdout=subprocess.DEVNULL,
             )
@@ -229,6 +282,7 @@ def test_windows(work: Path, base_url: str, feed_dir: Path, target: str):
             "-CliOnly",
             "-NoModifyPath",
             "-NoShortcut",
+            "-NoRegister",
         ],
         stdout=subprocess.DEVNULL,
     )
@@ -255,6 +309,7 @@ def test_windows(work: Path, base_url: str, feed_dir: Path, target: str):
                 str(bad_dir),
                 "-NoModifyPath",
                 "-NoShortcut",
+                "-NoRegister",
             ],
             capture_output=True,
             text=True,

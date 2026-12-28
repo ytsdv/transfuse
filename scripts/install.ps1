@@ -5,7 +5,7 @@
 .EXAMPLE
   irm https://transfuse-releases.dstyv.lol/install.ps1 | iex
 .EXAMPLE
-  $env:TRANSFUSE_VERSION = "0.1.0"; irm https://transfuse-releases.dstyv.lol/install.ps1 | iex
+  $env:TRANSFUSE_VERSION = "0.1.2"; irm https://transfuse-releases.dstyv.lol/install.ps1 | iex
 #>
 [CmdletBinding()]
 param(
@@ -14,7 +14,8 @@ param(
     [string]$BaseUrl = $env:TRANSFUSE_UPDATE_URL,
     [switch]$CliOnly,
     [switch]$NoModifyPath,
-    [switch]$NoShortcut
+    [switch]$NoShortcut,
+    [switch]$NoRegister
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,6 +37,9 @@ if (-not $NoModifyPath -and $env:TRANSFUSE_NO_MODIFY_PATH -eq '1') {
 }
 if (-not $NoShortcut -and $env:TRANSFUSE_NO_SHORTCUT -eq '1') {
     $NoShortcut = $true
+}
+if (-not $NoRegister -and $env:TRANSFUSE_NO_REGISTER -eq '1') {
+    $NoRegister = $true
 }
 
 $arch = $env:PROCESSOR_ARCHITECTURE
@@ -124,6 +128,99 @@ function Install-Archive {
     }
 }
 
+function Write-UninstallRegistration {
+    param(
+        [string]$InstallDirPath,
+        [string]$VersionStr,
+        [bool]$HasGui
+    )
+    $parentDir = Split-Path -Parent $InstallDirPath
+    $baseDir = if ((Split-Path -Leaf $InstallDirPath) -ieq 'bin' -and $parentDir) { $parentDir } else { $InstallDirPath }
+    $uninstallPath = Join-Path $baseDir 'uninstall.ps1'
+    $escapedInstallDir = $InstallDirPath.Replace("'", "''")
+    $escapedBaseDir = $baseDir.Replace("'", "''")
+
+    $uninstallBody = @"
+#Requires -Version 5.1
+param([switch]`$Purge)
+`$ErrorActionPreference = 'SilentlyContinue'
+Set-Location `$env:TEMP
+
+`$installDir = '$escapedInstallDir'
+`$baseDir = '$escapedBaseDir'
+`$cliExe = Join-Path `$installDir 'transfuse.exe'
+
+if (Test-Path `$cliExe) {
+    try { & `$cliExe daemon uninstall 2>`$null | Out-Null } catch {}
+    try { & `$cliExe daemon stop 2>`$null | Out-Null } catch {}
+}
+try { & schtasks.exe /End /TN Transfuse 2>`$null | Out-Null } catch {}
+try { & schtasks.exe /Delete /TN Transfuse /F 2>`$null | Out-Null } catch {}
+
+`$prefix = `$installDir.TrimEnd('\') + '\'
+Get-Process -Name 'transfuse-gui','transfuse' -ErrorAction SilentlyContinue | ForEach-Object {
+    try {
+        if (`$_.Path -and `$_.Path.StartsWith(`$prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Process -Id `$_.Id -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
+Start-Sleep -Milliseconds 500
+
+if (Test-Path `$installDir) {
+    Get-ChildItem -Path `$installDir -Force -ErrorAction SilentlyContinue | Where-Object {
+        `$_.Name -like 'transfuse*.exe*' -or `$_.Name -like '.transfuse*'
+    } | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (-not (Get-ChildItem -Path `$installDir -Force -ErrorAction SilentlyContinue)) {
+        Remove-Item -Path `$installDir -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if (`$env:APPDATA) {
+    `$lnk = Join-Path `$env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Transfuse.lnk'
+    Remove-Item -Path `$lnk -Force -ErrorAction SilentlyContinue
+}
+
+`$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (`$userPath) {
+    `$trimmed = `$installDir.TrimEnd('\')
+    `$kept = `$userPath.Split(';') | Where-Object { `$_ -ne '' -and `$_.TrimEnd('\') -ine `$trimmed }
+    [Environment]::SetEnvironmentVariable('Path', (`$kept -join ';'), 'User')
+}
+
+Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Transfuse' -Force -ErrorAction SilentlyContinue
+
+if (`$Purge -and `$env:USERPROFILE) {
+    `$cfg = Join-Path `$env:USERPROFILE '.config\transfuse'
+    Remove-Item -Path `$cfg -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Remove-Item -Path `$PSCommandPath -Force -ErrorAction SilentlyContinue
+if (`$baseDir -ne `$installDir -and (Test-Path `$baseDir)) {
+    if (-not (Get-ChildItem -Path `$baseDir -Force -ErrorAction SilentlyContinue)) {
+        Remove-Item -Path `$baseDir -Force -ErrorAction SilentlyContinue
+    }
+}
+"@
+    Set-Content -Path $uninstallPath -Value $uninstallBody -Encoding UTF8
+
+    $regKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Transfuse'
+    New-Item -Path $regKey -Force | Out-Null
+    $iconExe = if ($HasGui) { Join-Path $InstallDirPath 'transfuse-gui.exe' } else { Join-Path $InstallDirPath 'transfuse.exe' }
+    $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstallPath`""
+
+    Set-ItemProperty -Path $regKey -Name 'DisplayName' -Value 'Transfuse' -Type String
+    Set-ItemProperty -Path $regKey -Name 'DisplayVersion' -Value $VersionStr -Type String
+    Set-ItemProperty -Path $regKey -Name 'Publisher' -Value 'transfuse' -Type String
+    Set-ItemProperty -Path $regKey -Name 'InstallLocation' -Value $InstallDirPath -Type String
+    Set-ItemProperty -Path $regKey -Name 'DisplayIcon' -Value "$iconExe,0" -Type String
+    Set-ItemProperty -Path $regKey -Name 'UninstallString' -Value $uninstallCmd -Type String
+    Set-ItemProperty -Path $regKey -Name 'URLInfoAbout' -Value 'https://github.com/ytsdv/transfuse' -Type String
+    Set-ItemProperty -Path $regKey -Name 'NoModify' -Value 1 -Type DWord
+    Set-ItemProperty -Path $regKey -Name 'NoRepair' -Value 1 -Type DWord
+    Write-Host "  - Registered in Installed Apps (uninstall: $uninstallPath)"
+}
+
 try {
     Install-Archive -RelPath $entry.cli.path -ExpectedSha $entry.cli.sha256 -BinName 'transfuse.exe'
 
@@ -156,6 +253,14 @@ try {
             } catch {
                 Write-Warning "Could not create Start Menu shortcut: $_"
             }
+        }
+    }
+
+    if (-not $NoRegister) {
+        try {
+            Write-UninstallRegistration -InstallDirPath $InstallDir -VersionStr $resolvedVersion -HasGui $installedGui
+        } catch {
+            Write-Warning "Could not register in Installed Apps: $_"
         }
     }
 

@@ -298,3 +298,24 @@ test "cross-platform path helpers handle Windows backslashes and extended prefix
     assert path_leaf("/usr/local/bin/transfuse/") == .Some("transfuse")
     assert path_leaf("C:\\") is .None
 }
+
+test "macOS app bundle detection, Info.plist version sync and launchd association" {
+    provide { std.sys.Host } {
+        let bundle_cli = "/Users/tim/Applications/Transfuse.app/Contents/MacOS/transfuse"
+        assert app_bundle_of(bundle_cli) == .Some("/Users/tim/Applications/Transfuse.app")
+        assert app_bundle_of("/Users/tim/.local/bin/transfuse") is .None
+
+        let plist = "<?xml version=\"1.0\"?>\n<plist><dict>\n\t<key>CFBundleShortVersionString</key>\n\t<string>0.1.2</string>\n\t<key>CFBundleVersion</key>\n\t<string>0.1.2</string>\n</dict></plist>\n"
+        let updated = replace_plist_string(replace_plist_string(plist, "CFBundleShortVersionString", "0.1.3"), "CFBundleVersion", "0.1.3")
+        assert updated.contains("<key>CFBundleShortVersionString</key>\n\t<string>0.1.3</string>")
+        assert updated.contains("<key>CFBundleVersion</key>\n\t<string>0.1.3</string>")
+        assert !updated.contains("0.1.2")
+
+        let sf = service_file("macos", "/Users/tim", bundle_cli)?
+        assert sf.body.contains("<key>AssociatedBundleIdentifiers</key><string>dev.transfuse.app</string>")
+        assert extract_service_exe("macos", sf.body) == bundle_cli
+
+        let flat_sf = service_file("macos", "/Users/tim", "/Users/tim/.local/bin/transfuse")?
+        assert !flat_sf.body.contains("AssociatedBundleIdentifiers")
+    }
+}

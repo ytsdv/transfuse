@@ -236,6 +236,48 @@ def validate_ico_file(path: Path) -> bytes:
     return raw
 
 
+def validate_icns_file(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"Missing or invalid macOS icon file: {path}")
+    raw = path.read_bytes()
+    if len(raw) < 16 or raw[:4] != b"icns":
+        raise SystemExit(f"Invalid ICNS header in {path}")
+    total_len = struct.unpack_from(">I", raw, 4)[0]
+    if total_len != len(raw):
+        raise SystemExit(f"ICNS length mismatch in {path}: header={total_len}, actual={len(raw)}")
+    pos = 8
+    seen_tags = set()
+    while pos < len(raw):
+        if pos + 8 > len(raw):
+            raise SystemExit(f"Truncated ICNS chunk in {path}")
+        tag = raw[pos : pos + 4]
+        clen = struct.unpack_from(">I", raw, pos + 4)[0]
+        if clen < 8 or pos + clen > len(raw):
+            raise SystemExit(f"Invalid ICNS chunk {tag!r} in {path}")
+        payload = raw[pos + 8 : pos + clen]
+        if not payload.startswith(WIN_PNG_IHDR_PREFIX):
+            raise SystemExit(f"ICNS chunk {tag!r} in {path} is not a PNG image")
+        seen_tags.add(tag)
+        pos += clen
+    for req in (b"icp4", b"icp5", b"ic07", b"ic08", b"ic09", b"ic10"):
+        if req not in seen_tags:
+            raise SystemExit(f"ICNS {path} missing required chunk {req!r}")
+    return raw
+
+
+def verify_installer_asset_hashes(install_sh: Path, icon_svg: Path, icon_icns: Path):
+    if not install_sh.is_file():
+        return
+    text = install_sh.read_text(encoding="utf-8")
+    for var_name, asset_path in (("ICON_SVG_SHA256", icon_svg), ("ICON_ICNS_SHA256", icon_icns)):
+        m = re.search(rf'(?m)^{var_name}="([0-9a-f]{{64}})"', text)
+        if not m:
+            raise SystemExit(f"Missing {var_name} in {install_sh}")
+        actual = hashlib.sha256(asset_path.read_bytes()).hexdigest()
+        if m.group(1) != actual:
+            raise SystemExit(f"{var_name} in {install_sh} ({m.group(1)}) does not match {asset_path} ({actual})")
+
+
 def verify_package_manifests(manifest_paths: list[str], expected_version: str):
     seen_icon: tuple[Path, bytes] | None = None
     for raw_path in manifest_paths:
@@ -278,7 +320,9 @@ def cmd_verify_manifests(args):
         )
     manifests = args.manifests if args.manifests else list(DEFAULT_MANIFESTS)
     verify_package_manifests(manifests, expected)
-    print(f"Verified version {expected} and Windows icons across {args.version_file}, {', '.join(manifests)}.")
+    validate_icns_file(Path("assets/Transfuse.icns"))
+    verify_installer_asset_hashes(Path("scripts/install.sh"), Path("assets/icon.svg"), Path("assets/Transfuse.icns"))
+    print(f"Verified version {expected}, Windows/macOS icons, and installer asset hashes across {args.version_file}, {', '.join(manifests)}.")
 
 
 def cmd_verify_source(args):

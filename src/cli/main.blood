@@ -93,15 +93,22 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
                 print_line(status.encode())?
                 return
             },
+            "stop" => {
+                let res: Option<std.json.Value> = try local_call(root,"daemon.stop",std.json.object().finish())
+                if res is .Some(_) {
+                    let _ = wait_owner_released(root, 5000)
+                }
+                return
+            },
             "install" | "uninstall" => {
                 if args.contains("--print") {
-                    let file = service_file(flag(args,"--platform"),home,std.os.self_path()?)?
+                    let file = service_file(flag(args,"--platform"),home,resolved_self_path()?)?
                     print_line(file.body)?
                 } else { install_service(home,args[1] == "install")? }
                 return
             },
             "run" => {},
-            _ => fail bad("Use daemon run, status, install or uninstall"),
+            _ => fail bad("Use daemon run, status, stop, install or uninstall"),
         }
     }
     let .Some(owner) = std.sys.Fs.try_lock_path("$root/owner")? else {
