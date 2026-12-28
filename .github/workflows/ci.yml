@@ -69,14 +69,16 @@ jobs:
           blood check
           blood test
           blood lint
-      - name: Verify manifest versions and Windows icons
+      - name: Verify manifest versions, Windows icons, and installers
         if: matrix.package == 'headless'
         shell: bash
         run: |
           if python3 --version >/dev/null 2>&1; then
             python3 scripts/release.py verify-manifests
+            python3 tests/test_installers.py
           else
             python scripts/release.py verify-manifests
+            python tests/test_installers.py
           fi
       - name: Build headless
         if: matrix.package == 'headless'

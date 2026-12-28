@@ -11,6 +11,20 @@ Cross-machine sync for AI coding agent skills and `AGENTS.md` instructions — w
 - **Real-time self-updating**: background daemon receives push updates over SSE and re-materializes automatically.
 - **Headless CLI/TUI + Native Desktop GUI**: one Blood codebase (`pkg/tui` for headless, `pkg/ui` for desktop, `transfuse serve` for the self-hosted hub).
 
+## Install
+
+Prebuilt signed releases (macOS Apple Silicon, Linux `x86_64`, Windows `x86_64`) install `transfuse` (and `transfuse-gui` where available) as siblings so built-in self-updates upgrade both together:
+
+```sh
+# macOS / Linux (pass --cli-only on headless servers)
+curl -fsSL https://transfuse-releases.dstyv.lol/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://transfuse-releases.dstyv.lol/install.ps1 | iex
+```
+
 ## Architecture
 
 See [DESIGN.md](./DESIGN.md) for the full technical specification (sync hub, Docker Compose deployment, auth/pairing flows, SQLite schema, `AgentSpec` registry, skill interop, and phased build plan).

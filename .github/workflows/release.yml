@@ -31,8 +31,11 @@ env:
 jobs:
   preflight:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      stage_tag: ${{ steps.meta.outputs.stage_tag }}
     steps:
       - uses: actions/checkout@v6
       - name: Load signing key from 1Password
@@ -49,6 +52,8 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry_run }}
           GITHUB_REF: ${{ github.ref }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
@@ -67,11 +72,16 @@ jobs:
               fi
               ;;
           esac
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
           python3 scripts/release.py verify-source --version "$VER" --version-file gui/client/src/version.blood
+          STAGE_TAG="staging-v$VER-$RUN_ID"
+          gh release create "$STAGE_TAG" --draft --title "Staging v$VER ($RUN_ID)" --notes "Temporary build artifacts for workflow run $RUN_ID."
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "stage_tag=$STAGE_TAG" >> "$GITHUB_OUTPUT"
 
   build:
     needs: preflight
+    permissions:
+      contents: write
     strategy:
       fail-fast: true
       matrix:
@@ -199,12 +209,21 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then ldd ./transfuse-gui | grep libwgpu_native; fi
           ./transfuse-gui --version --json
           mv transfuse-gui "../release-stage/${{ matrix.target }}/transfuse-gui"
-      - name: Upload built binaries for packaging
-        uses: actions/upload-artifact@v6
-        with:
-          name: binaries-${{ matrix.target }}
-          path: release-stage/${{ matrix.target }}
-          retention-days: 1
+      - name: Upload built binaries to draft staging release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGE_TAG: ${{ needs.preflight.outputs.stage_tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          tar -czf "binaries-$TARGET.tar.gz" -C "release-stage/$TARGET" .
+          for attempt in 1 2 3; do
+            if gh release upload "$STAGE_TAG" "binaries-$TARGET.tar.gz" --clobber; then
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          exit 1
 
   publish:
     needs: [preflight, build]
@@ -213,11 +232,19 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v6
-      - name: Download all target binaries
-        uses: actions/download-artifact@v7
-        with:
-          path: staged
-          pattern: binaries-*
+      - name: Download all target binaries from draft staging release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGE_TAG: ${{ needs.preflight.outputs.stage_tag }}
+        run: |
+          mkdir -p staged-archives staged
+          gh release download "$STAGE_TAG" --pattern "binaries-*.tar.gz" --dir staged-archives
+          for arc in staged-archives/binaries-*.tar.gz; do
+            base="$(basename "$arc" .tar.gz)"
+            mkdir -p "staged/$base"
+            tar -xzf "$arc" -C "staged/$base"
+          done
+          ls -la staged staged/binaries-*
       - name: Load signing key from 1Password
         uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
         with:
@@ -288,6 +315,14 @@ jobs:
             --endpoint-url "$R2_ENDPOINT" \
             --content-type "text/plain" \
             --cache-control "public, max-age=60"
+          aws s3 cp scripts/install.sh "s3://$R2_BUCKET/install.sh" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "text/x-shellscript; charset=utf-8" \
+            --cache-control "public, max-age=300"
+          aws s3 cp scripts/install.ps1 "s3://$R2_BUCKET/install.ps1" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "text/plain; charset=utf-8" \
+            --cache-control "public, max-age=300"
       - name: Create GitHub release for release notes
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         env:
@@ -299,3 +334,17 @@ jobs:
               --title "v$VERSION" \
               --generate-notes
           fi
+
+  cleanup:
+    needs: [preflight, build, publish]
+    if: ${{ always() && needs.preflight.outputs.stage_tag != '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Delete temporary draft staging release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGE_TAG: ${{ needs.preflight.outputs.stage_tag }}
+        run: |
+          gh release delete "$STAGE_TAG" -R "$GITHUB_REPOSITORY" --yes || true
