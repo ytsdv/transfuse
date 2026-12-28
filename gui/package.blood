@@ -1,6 +1,12 @@
 Package {
     name: "transfuse-gui"
+    version: "0.1.0"
     entry: "transfuse.gui.main"
+    windows: Windows {
+        icon: "assets/icon.ico"
+        product: "transfuse"
+        description: "transfuse desktop app for AI coding agent skills and AGENTS.md"
+    }
     ffi: Ffi {}
     deps: [
         Dep { name: "transfuse-client", caps: [.Clock, .Env], allow_ffi: true }

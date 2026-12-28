@@ -85,8 +85,14 @@ source changed, compare the versions first. **Edit result** uses the same
 editor for conflict decisions. The app removes draft files on normal exit.
 See [the desktop design](UI_DESIGN.md#4-views).
 
-Blood UI 0.0.25 cannot set a window or app icon, so the desktop app shows the
-system default. Use these files in a launcher or app bundle:
+On Windows, Blood 0.0.25 embeds the multi-resolution Count Sync icon
+([`assets/icon.ico`](assets/icon.ico) for `transfuse.exe` and
+[`gui/assets/icon.ico`](gui/assets/icon.ico) for `transfuse-gui.exe`, covering
+16–256 px) and `VERSIONINFO` metadata directly from `package.blood` and
+`gui/package.blood`; `pkg/ui`'s Win32 shell automatically loads embedded
+resource ID `1` as the window icon across DPIs. On macOS and Linux, Blood UI
+0.0.25 has no cross-platform runtime window or app icon API, so use these files
+in a macOS app bundle or Linux `.desktop` launcher:
 [`icon.svg`](assets/icon.svg) or [`icon-1024.png`](assets/icon-1024.png) for 48
 pixels and up, `icon-32` and `icon-16` for smaller sizes, and
 [`icon-mono.svg`](assets/icon-mono.svg) for a single color.
@@ -327,7 +333,7 @@ To configure releases on Cloudflare R2 with 1Password:
 
 1. Generate an offline Ed25519 keypair once: `python3 scripts/release.py keygen --out release.key`
 2. Paste the printed `UPDATE_PUBKEY_HEX` into `gui/client/src/version.blood`, store the seed in 1Password (`Prod/transfuse-release` → `RELEASE_SIGNING_KEY`), and delete `release.key`.
-3. Create the `Prod/transfuse-r2` item in 1Password with `R2_ENDPOINT_URL`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`, attach the custom domain `transfuse-releases.dstyv.lol` to the bucket, add the single `OP_SERVICE_ACCOUNT_TOKEN` secret to GitHub, and push a matching `vX.Y.Z` tag to trigger `.github/workflows/release.yml`.
+3. Create the `Prod/transfuse-r2` item in 1Password with `R2_ENDPOINT_URL`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`, attach the custom domain `transfuse-releases.dstyv.lol` to the bucket, add the single `OP_SERVICE_ACCOUNT_TOKEN` secret to GitHub, keep `APP_VERSION` in `gui/client/src/version.blood` aligned with `version` in `package.blood` and `gui/package.blood` (verified by `python3 scripts/release.py verify-manifests`), and push a matching `vX.Y.Z` tag to trigger `.github/workflows/release.yml`.
 
 ### Verify
 

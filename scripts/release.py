@@ -31,11 +31,16 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tarfile
 
 SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$")
+WIN_ICO_MAX_BYTES = 4_194_304
+WIN_ICO_MAX_ENTRIES = 64
+WIN_PNG_IHDR_PREFIX = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+DEFAULT_MANIFESTS = ("package.blood", "gui/package.blood")
 
 # --- Minimal RFC 8032 Ed25519 implementation (pure Python stdlib) ---
 _B = 256
@@ -181,6 +186,86 @@ def cmd_keygen(args):
     print(f'UPDATE_PUBKEY_HEX = "{pub.hex()}"')
 
 
+def validate_ico_file(path: Path) -> bytes:
+    if path.is_symlink():
+        raise SystemExit(f"Windows icon {path} must be a regular file, not a symlink.")
+    if not path.is_file():
+        raise SystemExit(f"Missing Windows icon file: {path}")
+    raw = path.read_bytes()
+    if len(raw) > WIN_ICO_MAX_BYTES:
+        raise SystemExit(f"Windows icon {path} exceeds {WIN_ICO_MAX_BYTES} bytes ({len(raw)} bytes).")
+    if len(raw) < 6:
+        raise SystemExit(f"Windows icon {path} has truncated ICONDIR header.")
+    reserved, icon_type, count = struct.unpack_from("<HHH", raw, 0)
+    if reserved != 0 or icon_type != 1 or count == 0 or count > WIN_ICO_MAX_ENTRIES:
+        raise SystemExit(
+            f"Windows icon {path} has invalid ICONDIR header (reserved={reserved}, type={icon_type}, count={count})."
+        )
+    dir_end = 6 + count * 16
+    if len(raw) < dir_end:
+        raise SystemExit(f"Windows icon {path} has truncated ICONDIRENTRY table.")
+    total_payload = 0
+    for i in range(count):
+        _, _, _, _, _, _, size, offset = struct.unpack_from("<BBBBHHII", raw, 6 + i * 16)
+        if size == 0 or offset < dir_end or offset + size > len(raw):
+            raise SystemExit(f"Windows icon {path} entry {i} has invalid range (offset={offset}, size={size}).")
+        total_payload += size
+        if total_payload > WIN_ICO_MAX_BYTES:
+            raise SystemExit(f"Windows icon {path} total payload exceeds {WIN_ICO_MAX_BYTES} bytes.")
+        payload = raw[offset : offset + size]
+        is_png = len(payload) >= 33 and payload[:16] == WIN_PNG_IHDR_PREFIX
+        dib_hdr = struct.unpack_from("<I", payload, 0)[0] if len(payload) >= 4 else 0
+        is_dib = dib_hdr in (12, 40, 52, 56, 108, 124) and len(payload) >= dib_hdr
+        if not (is_png or is_dib):
+            raise SystemExit(f"Windows icon {path} entry {i} is neither a valid PNG nor a valid DIB.")
+    return raw
+
+
+def verify_package_manifests(manifest_paths: list[str], expected_version: str):
+    seen_icon: tuple[Path, bytes] | None = None
+    for raw_path in manifest_paths:
+        manifest_path = Path(raw_path)
+        if not manifest_path.is_file():
+            raise SystemExit(f"Missing package manifest: {manifest_path}")
+        text = manifest_path.read_text(encoding="utf-8")
+        m_ver = re.search(r'(?m)^\s*version:\s*"([^"]*)"', text)
+        if not m_ver:
+            raise SystemExit(f"Could not find version in {manifest_path}")
+        actual_ver = m_ver.group(1)
+        if actual_ver != expected_version:
+            raise SystemExit(
+                f"Package version mismatch in {manifest_path}: manifest has {actual_ver!r}, expected {expected_version!r}"
+            )
+        m_win = re.search(r'windows:\s*Windows\s*\{([^}]*)\}', text, re.DOTALL)
+        if m_win:
+            m_icon = re.search(r'icon:\s*"([^"]*)"', m_win.group(1))
+            if m_icon:
+                rel_icon = m_icon.group(1)
+                icon_path = manifest_path.parent / rel_icon
+                icon_bytes = validate_ico_file(icon_path)
+                if seen_icon is None:
+                    seen_icon = (icon_path, icon_bytes)
+                elif icon_bytes != seen_icon[1]:
+                    raise SystemExit(
+                        f"Windows icon mismatch: {icon_path} differs from {seen_icon[0]}."
+                    )
+
+
+def cmd_verify_manifests(args):
+    text = Path(args.version_file).read_text(encoding="utf-8")
+    m_ver = re.search(r'pub const APP_VERSION:\s*str\s*=\s*"([^"]*)"', text)
+    if not m_ver:
+        raise SystemExit(f"Could not find APP_VERSION in {args.version_file}")
+    expected = validate_version(args.version) if args.version else validate_version(m_ver.group(1))
+    if m_ver.group(1) != expected:
+        raise SystemExit(
+            f"APP_VERSION mismatch: {args.version_file} has {m_ver.group(1)!r}, expected {expected!r}"
+        )
+    manifests = args.manifests if args.manifests else list(DEFAULT_MANIFESTS)
+    verify_package_manifests(manifests, expected)
+    print(f"Verified version {expected} and Windows icons across {args.version_file}, {', '.join(manifests)}.")
+
+
 def cmd_verify_source(args):
     version = validate_version(args.version)
     seed = load_seed_arg(args.key)
@@ -200,7 +285,9 @@ def cmd_verify_source(args):
         raise SystemExit("UPDATE_PUBKEY_HEX is empty; paste the release public key into version.blood before releasing.")
     if actual_pub != expected_pub:
         raise SystemExit(f"UPDATE_PUBKEY_HEX ({actual_pub[:16]}...) does not match RELEASE_SIGNING_KEY ({expected_pub[:16]}...).")
-    print(f"Verified {args.version_file}: APP_VERSION={actual_ver}, UPDATE_PUBKEY_HEX={actual_pub[:16]}...")
+    manifests = args.manifests if args.manifests is not None else list(DEFAULT_MANIFESTS)
+    verify_package_manifests(manifests, version)
+    print(f"Verified {args.version_file} and {', '.join(manifests)}: APP_VERSION={actual_ver}, UPDATE_PUBKEY_HEX={actual_pub[:16]}...")
 
 
 def verify_binary_version(binary_path: Path, expected_version: str, expected_target: str, is_gui: bool):
@@ -311,10 +398,17 @@ def main():
     p_key.add_argument("--force", action="store_true", help="Overwrite existing key file")
     p_key.set_defaults(func=cmd_keygen)
 
-    p_ver = sub.add_parser("verify-source", help="Verify version.blood matches release version and signing key")
+    p_man = sub.add_parser("verify-manifests", help="Verify version.blood, package.blood manifests, and Windows .ico files match")
+    p_man.add_argument("--version", default="", help="Optional expected semver (defaults to APP_VERSION)")
+    p_man.add_argument("--version-file", default="gui/client/src/version.blood")
+    p_man.add_argument("--manifests", nargs="*", default=None, help="Package manifests to check (default: package.blood gui/package.blood)")
+    p_man.set_defaults(func=cmd_verify_manifests)
+
+    p_ver = sub.add_parser("verify-source", help="Verify version.blood and package manifests match release version and signing key")
     p_ver.add_argument("--version", required=True, help="Expected semver (e.g. 0.1.0)")
     p_ver.add_argument("--key", default="", help="Ed25519 private seed file (or omit to read RELEASE_SIGNING_KEY)")
     p_ver.add_argument("--version-file", default="gui/client/src/version.blood")
+    p_ver.add_argument("--manifests", nargs="*", default=None, help="Package manifests to check (default: package.blood gui/package.blood)")
     p_ver.set_defaults(func=cmd_verify_source)
 
     p_pkg = sub.add_parser("package", help="Package binaries and sign release manifests")

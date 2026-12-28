@@ -1,6 +1,12 @@
 Package {
     name: "transfuse"
+    version: "0.1.0"
     entry: "transfuse.main"
+    windows: Windows {
+        icon: "assets/icon.ico"
+        product: "transfuse"
+        description: "Cross-machine sync for AI coding agent skills and AGENTS.md"
+    }
     ffi: Ffi {
         symbols: ["tf_vault", "tf_private", "tf_junction"]
         common: Link { c_sources: ["src/core/credentials.c", "src/core/junction.c"] }

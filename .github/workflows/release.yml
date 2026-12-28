@@ -148,6 +148,42 @@ jobs:
           "./$OUT" version --json
           mkdir -p "release-stage/${{ matrix.target }}"
           mv "$OUT" "release-stage/${{ matrix.target }}/$OUT"
+      - name: Verify Windows PE resources
+        if: matrix.windows
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          $exe = (Resolve-Path "release-stage/${{ matrix.target }}/transfuse.exe").Path
+          $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+          if ($vi.ProductName -ne "transfuse") { throw "Unexpected ProductName: $($vi.ProductName)" }
+          if ($vi.FileVersion -ne $env:EXPECTED_VERSION) { throw "Unexpected FileVersion: $($vi.FileVersion) (expected $env:EXPECTED_VERSION)" }
+          if ($vi.ProductVersion -ne $env:EXPECTED_VERSION) { throw "Unexpected ProductVersion: $($vi.ProductVersion) (expected $env:EXPECTED_VERSION)" }
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WinResCheck {
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr LoadLibraryExW(string path, IntPtr hFile, uint flags);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern bool FreeLibrary(IntPtr hModule);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+          }
+          "@
+          $hMod = [WinResCheck]::LoadLibraryExW($exe, [IntPtr]::Zero, 0x00000002)
+          if ($hMod -eq [IntPtr]::Zero) { throw "LoadLibraryExW failed on $exe" }
+          try {
+            $res = [WinResCheck]::FindResourceW($hMod, [IntPtr]1, [IntPtr]14)
+            if ($res -eq [IntPtr]::Zero) { throw "Missing RT_GROUP_ICON resource (ID 1) in $exe" }
+            $sz = [WinResCheck]::SizeofResource($hMod, $res)
+            if ($sz -lt 20) { throw "RT_GROUP_ICON resource too small: $sz bytes" }
+            Write-Host "Verified Windows PE resources: ProductName=$($vi.ProductName), FileVersion=$($vi.FileVersion), RT_GROUP_ICON=$sz bytes"
+          } finally {
+            [void][WinResCheck]::FreeLibrary($hMod)
+          }
       - name: Test and build desktop binary
         if: matrix.desktop
         working-directory: gui
