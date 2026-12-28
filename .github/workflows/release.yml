@@ -35,10 +35,16 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v6
+      - name: Load signing key from 1Password
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
+        with:
+          export-env: true
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          RELEASE_SIGNING_KEY: op://Prod/transfuse-release/RELEASE_SIGNING_KEY
       - name: Resolve and validate version + signing key
         id: meta
         env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry_run }}
@@ -167,6 +173,8 @@ jobs:
   publish:
     needs: [preflight, build]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
       - name: Download all target binaries
@@ -174,9 +182,15 @@ jobs:
         with:
           path: staged
           pattern: binaries-*
+      - name: Load signing key from 1Password
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
+        with:
+          export-env: true
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          RELEASE_SIGNING_KEY: op://Prod/transfuse-release/RELEASE_SIGNING_KEY
       - name: Package and Ed25519-sign release feed
         env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           VERSION: ${{ needs.preflight.outputs.version }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
@@ -206,14 +220,21 @@ jobs:
           if [ "$DRY_RUN" = "true" ]; then PROMOTE_ARGS=(--allow-prerelease); fi
           python3 scripts/release.py promote --version "$VERSION" --out dist "${PROMOTE_ARGS[@]}"
           ls -la dist "dist/releases/v$VERSION"
+      - name: Load R2 credentials from 1Password
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
+        with:
+          export-env: true
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          AWS_ACCESS_KEY_ID: op://Prod/transfuse-r2/R2_ACCESS_KEY_ID
+          AWS_SECRET_ACCESS_KEY: op://Prod/transfuse-r2/R2_SECRET_ACCESS_KEY
+          R2_ENDPOINT: op://Prod/transfuse-r2/R2_ENDPOINT_URL
+          R2_BUCKET: op://Prod/transfuse-r2/R2_BUCKET
       - name: Upload to Cloudflare R2 (refuse overwrite, immutable release files first, then stable.json)
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
-          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           if aws s3api head-object --bucket "$R2_BUCKET" --key "releases/v$VERSION/manifest.json" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>&1; then
@@ -231,3 +252,14 @@ jobs:
             --endpoint-url "$R2_ENDPOINT" \
             --content-type "text/plain" \
             --cache-control "public, max-age=60"
+      - name: Create GitHub release for release notes
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          if ! gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release create "v$VERSION" "dist/releases/v$VERSION/SHA256SUMS" \
+              --title "v$VERSION" \
+              --generate-notes
+          fi

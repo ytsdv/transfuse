@@ -106,12 +106,16 @@ dependency. See [the terminal design](UI_DESIGN.md#5-terminal).
 
 ### Start a hub
 
-Set `DOMAIN` in a Compose `.env` file to a DNS name that points to the host.
-Allow inbound TCP on ports 80 and 443. Caddy handles HTTPS and flushes events
-immediately. The hub stores `sync.db` and `blobs/` on the `hub` volume.
+`compose.yaml` defines the `hub` service (port `8787`, persistent `transfuse-data`
+volume at `/data`, built-in `/healthz` check, zero runtime secrets), ready for
+reverse-proxied platforms such as **Coolify** (Docker Compose build pack with
+`/compose.yaml` and domain `http://transfuse.dstyv.lol:8787`).
+
+For a standalone host with automatic HTTPS via Caddy, layer `compose.caddy.yaml`
+and set `DOMAIN` in a Compose `.env` file (with TCP ports 80 and 443 open):
 
 ```sh
-docker compose up -d
+docker compose -f compose.yaml -f compose.caddy.yaml up -d --build
 docker compose logs hub
 docker compose exec hub transfuse serve invite
 ```
@@ -312,11 +316,11 @@ self-hosted feeds or tests, override `TRANSFUSE_UPDATE_URL` (and
 `TRANSFUSE_UPDATE_PUBKEY` alongside a custom URL). Container, Homebrew,
 system-package and read-only installs disable self-update automatically.
 
-To configure releases on Cloudflare R2:
+To configure releases on Cloudflare R2 with 1Password:
 
 1. Generate an offline Ed25519 keypair once: `python3 scripts/release.py keygen --out release.key`
-2. Paste the printed `UPDATE_PUBKEY_HEX` into `gui/client/src/version.blood` and keep `release.key` outside git.
-3. Add repository secrets `RELEASE_SIGNING_KEY`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_BUCKET`, attach the custom domain `transfuse-releases.dstyv.lol` to your R2 bucket, and push a matching `vX.Y.Z` tag to trigger `.github/workflows/release.yml`.
+2. Paste the printed `UPDATE_PUBKEY_HEX` into `gui/client/src/version.blood`, store the seed in 1Password (`Prod/transfuse-release` → `RELEASE_SIGNING_KEY`), and delete `release.key`.
+3. Create the `Prod/transfuse-r2` item in 1Password with `R2_ENDPOINT_URL`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`, attach the custom domain `transfuse-releases.dstyv.lol` to the bucket, add the single `OP_SERVICE_ACCOUNT_TOKEN` secret to GitHub, and push a matching `vX.Y.Z` tag to trigger `.github/workflows/release.yml`.
 
 ### Verify
 
@@ -325,6 +329,7 @@ blood check
 blood test
 blood lint
 docker compose config -q
+docker compose -f compose.yaml -f compose.caddy.yaml config -q
 python3 tests/e2e.py /path/to/transfuse
 ```
 

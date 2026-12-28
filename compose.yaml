@@ -2,22 +2,10 @@ services:
   hub:
     build: .
     restart: unless-stopped
+    expose:
+      - "8787"
     volumes:
-      - hub:/data
-  caddy:
-    image: caddy:2-alpine
-    restart: unless-stopped
-    depends_on: [hub]
-    environment:
-      DOMAIN: ${DOMAIN:-localhost}
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - certificates:/data
-      - config:/config
+      - transfuse-data:/data
+
 volumes:
-  hub:
-  certificates:
-  config:
+  transfuse-data:

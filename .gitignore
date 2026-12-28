@@ -11,6 +11,10 @@
 data/
 dist/
 release.key
+.env
+.env.*
+!.env.tpl
+!.env.*.tpl
 *.db
 *.db-wal
 *.db-shm
