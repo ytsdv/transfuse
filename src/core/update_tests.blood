@@ -281,3 +281,20 @@ test "extract_single_binary extracts zip archives and rejects unsafe entries" {
     let bad_trav: Option<std.bytes.Bytes> = try extract_single_binary(zip.Archive.to_bytes(evil), "transfuse.exe")
     assert bad_trav is .None
 }
+
+test "cross-platform path helpers handle Windows backslashes and extended prefixes" {
+    let win_exe = "C:\\Users\\tim\\AppData\\Local\\transfuse\\bin\\transfuse.exe"
+    assert path_parent(win_exe) == .Some("C:\\Users\\tim\\AppData\\Local\\transfuse\\bin")
+    assert path_leaf(win_exe) == .Some("transfuse.exe")
+    assert path_join("C:\\Users\\tim\\AppData\\Local\\transfuse\\bin", "transfuse-gui.exe") == "C:\\Users\\tim\\AppData\\Local\\transfuse\\bin\\transfuse-gui.exe"
+
+    assert strip_win_extended("\\\\?\\C:\\Users\\tim\\bin\\transfuse.exe") == "C:\\Users\\tim\\bin\\transfuse.exe"
+    assert strip_win_extended("\\\\?\\UNC\\srv\\share\\transfuse.exe") == "\\\\srv\\share\\transfuse.exe"
+    assert path_parent("C:\\transfuse.exe") == .Some("C:\\")
+    assert path_parent("C:\\Users\\tim\\") == .Some("C:\\Users")
+    assert path_parent("/usr/local/bin/transfuse") == .Some("/usr/local/bin")
+    assert path_parent("/transfuse") == .Some("/")
+    assert path_parent("transfuse.exe") is .None
+    assert path_leaf("/usr/local/bin/transfuse/") == .Some("transfuse")
+    assert path_leaf("C:\\") is .None
+}

@@ -271,7 +271,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         "check" | "update" => updates(c,args)?,
         "publish" | "import" => {
             let op = secret()?
-            publish_dir(c, id, flag(args, "--name", std.path.file_name(id) ?? ""), op)?
+            publish_dir(c, id, flag(args, "--name", path_leaf(id) ?? ""), op)?
             let send_err: Option<Problem> = .None
             try { send_pending(c)? } catch {
                 Problem { status, message } => send_err = .Some(Problem { status, message }),

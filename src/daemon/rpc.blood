@@ -444,7 +444,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let args = cli_args_of(j)
     let id = arg(args, 1)
     let pub_op = secret()?
-    publish_dir(d.client, id, flag(args, "--name", std.path.file_name(id) ?? ""), pub_op)?
+    publish_dir(d.client, id, flag(args, "--name", path_leaf(id) ?? ""), pub_op)?
     enqueue_sync_waiter(mut d, SyncWaiter {
         fd, request: text.clone(), method: method.clone(), op_id: pub_op, digest: "",
         entity: id, offline_ok: true, cli_output: true

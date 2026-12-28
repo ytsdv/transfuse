@@ -66,7 +66,7 @@ fn valid_hash(s: str) -> bool {
 }
 
 fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.make_dir_all(path_parent(path) ?? ".")?
     std.sys.Fs.write_durable(path, data, .Stable)?
 }
 

@@ -36,7 +36,7 @@ fn draft_pane(s: App, mut v: ui.View<Msg>, k: Skin, d: Draft, local: bool) {
 }
 
 fn drift_banner(s: App, mut v: ui.View<Msg>, k: Skin, a: transfuse.TargetRow) {
-    let name = std.path.file_name(a.path) ?? a.path.clone()
+    let name = transfuse.path_leaf(a.path) ?? a.path.clone()
     let added = 0i64
     let removed = 0i64
     let hunks = s.drift.get("hunks") ?? .Null

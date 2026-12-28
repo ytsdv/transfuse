@@ -301,41 +301,42 @@ fn gui_binary_name() -> str {
 }
 
 fn detect_install_at(exe_path: str, in_container: bool) -> InstallInfo needs { std.sys.Fs, std.sys.Random } {
-    let dir = std.path.parent(exe_path) ?? "."
-    let gui_candidate = "$dir/${gui_binary_name()}"
+    let clean_exe = strip_win_extended(exe_path)
+    let dir = path_parent(clean_exe) ?? "."
+    let gui_candidate = path_join(dir, gui_binary_name())
     let gui_path: Option<str> = if (std.sys.Fs.exists(gui_candidate) ?? false) { .Some(gui_candidate) } else { .None }
     if in_container {
         return InstallInfo {
-            method: "docker", cli_path: exe_path.clone(), gui_path, writable: false,
+            method: "docker", cli_path: clean_exe.clone(), gui_path, writable: false,
             reason: "Running inside a container. Update by pulling a new container image."
         }
     }
-    if exe_path.starts_with("/opt/homebrew/") || exe_path.starts_with("/usr/local/Cellar/") || exe_path.contains("/linuxbrew/") {
+    if clean_exe.starts_with("/opt/homebrew/") || clean_exe.starts_with("/usr/local/Cellar/") || clean_exe.contains("/linuxbrew/") {
         return InstallInfo {
-            method: "homebrew", cli_path: exe_path.clone(), gui_path, writable: false,
+            method: "homebrew", cli_path: clean_exe.clone(), gui_path, writable: false,
             reason: "Installed via Homebrew. Run: brew upgrade transfuse"
         }
     }
-    if exe_path.starts_with("/nix/store/") || exe_path.starts_with("/usr/bin/") || exe_path.starts_with("/bin/") || exe_path.starts_with("/usr/sbin/") {
+    if clean_exe.starts_with("/nix/store/") || clean_exe.starts_with("/usr/bin/") || clean_exe.starts_with("/bin/") || clean_exe.starts_with("/usr/sbin/") {
         return InstallInfo {
-            method: "system", cli_path: exe_path.clone(), gui_path, writable: false,
+            method: "system", cli_path: clean_exe.clone(), gui_path, writable: false,
             reason: "Managed by a system package manager. Upgrade using your package manager."
         }
     }
     let writable = probe_dir_writable(dir)
     if !writable {
         return InstallInfo {
-            method: "readonly", cli_path: exe_path.clone(), gui_path, writable: false,
+            method: "readonly", cli_path: clean_exe.clone(), gui_path, writable: false,
             reason: "Install directory $dir is not writable."
         }
     }
-    InstallInfo { method: "self", cli_path: exe_path.clone(), gui_path, writable: true, reason: "" }
+    InstallInfo { method: "self", cli_path: clean_exe.clone(), gui_path, writable: true, reason: "" }
 }
 
 fn probe_dir_writable(dir: str) -> bool needs { std.sys.Fs, std.sys.Random } {
     let suffix_opt: Option<str> = try secret()
     let suffix = suffix_opt ?? "probe"
-    let probe = "$dir/.transfuse-probe-$suffix"
+    let probe = path_join(dir, ".transfuse-probe-$suffix")
     try {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), .CreateNew, 384)?
         std.sys.Fs.close_quiet(move fd)
@@ -353,7 +354,7 @@ fn detect_install() -> InstallInfo needs { std.os.Libc, std.sys.Fs, std.sys.Rand
     let raw_opt: Option<str> = try std.os.self_path()
     let raw = raw_opt ?? ""
     let phys_opt: Option<str> = if raw == "" { .None } else { try std.os.physical_path(raw) }
-    let resolved = phys_opt ?? raw.clone()
+    let resolved = strip_win_extended(phys_opt ?? raw.clone())
     if resolved.ends_with(" (deleted)") {
         let stripped = resolved.strip_suffix(" (deleted)") ?? ""
         if stripped != "" && (std.sys.Fs.exists(stripped) ?? false) {
@@ -444,7 +445,7 @@ fails { Problem } {
 }
 
 fn write_executable_atomic(path: str, data: [u8]) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.make_dir_all(path_parent(path) ?? ".")?
     let f = std.sys.AtomicFile.create(path, 493)?
     try {
         f.write_all(data)?
@@ -769,7 +770,7 @@ fn rollback_binary(backup_path: str, target_path: str) -> bool needs { std.sys.F
 
 fn cleanup_old_backups(exe_path: str) needs { std.sys.Fs } {
     if exe_path == "" { return }
-    let dir = std.path.parent(exe_path) ?? ""
+    let dir = path_parent(strip_win_extended(exe_path)) ?? ""
     if dir == "" { return }
     let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return }
     for item in entries {
@@ -777,7 +778,7 @@ fn cleanup_old_backups(exe_path: str) needs { std.sys.Fs } {
         if name == "transfuse.prev" || name == "transfuse-gui.prev" ||
            name.starts_with("transfuse.exe.old-") || name.starts_with("transfuse-gui.exe.old-") ||
            name.starts_with("transfuse.exe.bad-") || name.starts_with("transfuse-gui.exe.bad-") {
-            if (try std.sys.Fs.remove("$dir/$name")) is .Err(_) {}
+            if (try std.sys.Fs.remove(path_join(dir, name))) is .Err(_) {}
         }
     }
 }

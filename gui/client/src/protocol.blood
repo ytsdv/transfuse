@@ -141,6 +141,59 @@ pub fn endpoint(root: str) -> str {
     if std.os.target() is .Windows { "\\\\.\\pipe\\transfuse-${sha(root)}" } else { "$root/daemon.sock" }
 }
 
+pub fn strip_win_extended(path: str) -> str {
+    let unc: Option<str> = try path.strip_prefix("\\\\?\\UNC\\")
+    if unc is .Some(rest) { return "\\\\$rest" }
+    let ext: Option<str> = try path.strip_prefix("\\\\?\\")
+    if ext is .Some(rest) { return rest }
+    path.clone()
+}
+
+fn is_path_sep(b: u8) -> bool { b == 47u8 || b == 92u8 }
+
+pub fn path_parent(raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    let end = bytes.len()
+    while end > 1 && is_path_sep(bytes[end - 1]) {
+        if end == 3 && bytes[1] == 58u8 { break }
+        end -= 1
+    }
+    if end == 0 { return .None }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if is_path_sep(bytes[i]) {
+            if i == 0 { return .Some(std.bytes.to_str(bytes[0..1]) ?? "/") }
+            if i == 2 && bytes[1] == 58u8 { return .Some(std.bytes.to_str(bytes[0..3]) ?? raw.clone()) }
+            return .Some(std.bytes.to_str(bytes[0..i]) ?? "")
+        }
+    }
+    .None
+}
+
+pub fn path_leaf(raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    let end = bytes.len()
+    while end > 0 && is_path_sep(bytes[end - 1]) { end -= 1 }
+    if end == 0 { return .None }
+    if end == 2 && bytes[1] == 58u8 { return .None }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if is_path_sep(bytes[i]) {
+            if i + 1 >= end { return .None }
+            return .Some(std.bytes.to_str(bytes[i + 1..end]) ?? "")
+        }
+    }
+    .Some(std.bytes.to_str(bytes[0..end]) ?? "")
+}
+
+pub fn path_join(dir: str, leaf: str) -> str {
+    if dir == "" || dir == "." { return leaf.clone() }
+    if dir.ends_with("/") || dir.ends_with("\\") { return "$dir$leaf" }
+    if dir.contains("\\") { "$dir\\$leaf" } else { "$dir/$leaf" }
+}
+
 pub struct PendingOp { pub id: str, pub entity: str }
 
 pub struct Peer {

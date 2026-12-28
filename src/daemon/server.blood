@@ -603,7 +603,7 @@ fn watch_docs(c: Client, mut watcher: watch.Watch, mut parents: Vec<str>) -> Vec
         for shadow in a.shadow_paths { docs.push(shadow.clone()) }
     }
     for path in docs {
-        let dir = std.path.parent(path) ?? ""
+        let dir = path_parent(path) ?? ""
         if dir != "" && !parents.contains(dir) && watcher.attach(dir) is .Some(_) { parents.push(dir.clone()) }
     }
     docs

@@ -73,7 +73,7 @@ fails { std.os.Errno, std.sys.IoError, transfuse.Problem } {
     if pane == "base" { edit_draft(mut s.base,s.root,command)? }
     if pane == "local" { edit_draft(mut s.local,s.root,command)? }
     if pane == "shadow" {
-        let dir = std.path.parent(s.conn.view.targets[s.target].path) ?? ""
+        let dir = transfuse.path_parent(s.conn.view.targets[s.target].path) ?? ""
         launch(file_args("$dir/AGENTS.override.md",false,""))?
     }
     if pane == "part" {
@@ -200,7 +200,7 @@ fn env_autoupdate_disabled() -> bool needs { std.sys.Env } {
 fn run(root: str) -> u8
 needs { ui.WindowHost, transfuse.Transport, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc }
 fails { std.os.Errno, std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.parent(root) ?? ".")?
+    std.sys.Fs.make_dir_all(transfuse.path_parent(root) ?? ".")?
     if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root,448)? }
     let s = App { root: root.clone(), started: std.sys.Clock.now(), clock: std.sys.Clock.now(),
         gui_pid: std.sys.Process.pid().to_i64(),
@@ -249,7 +249,8 @@ fails { std.os.Errno, std.sys.IoError } {
             s.mismatch = false
             s.started = s.clock
             let exe = if std.os.target() is .Windows { "transfuse.exe" } else { "transfuse" }
-            let sibling = "${std.path.parent(std.os.self_path()?) ?? "."}/$exe"
+            let self_p = transfuse.strip_win_extended(std.os.self_path()?)
+            let sibling = transfuse.path_join(transfuse.path_parent(self_p) ?? ".", exe)
             let path = if std.sys.Fs.exists(sibling)? { sibling } else { exe }
             let started: Option<()> = try launch([path,"daemon","run"],"$root/daemon.log")
             if started is .None { report(mut s,"Cannot start transfuse. Check PATH.") }
