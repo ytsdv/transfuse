@@ -7,7 +7,11 @@ Package {
         product: "transfuse"
         description: "transfuse desktop app for AI coding agent skills and AGENTS.md"
     }
-    ffi: Ffi {}
+    ffi: Ffi {
+        windows: Link {
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
     deps: [
         Dep { name: "transfuse-client", caps: [.Clock, .Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }

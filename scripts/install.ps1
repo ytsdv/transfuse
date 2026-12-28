@@ -13,7 +13,8 @@ param(
     [string]$InstallDir = $env:TRANSFUSE_INSTALL_DIR,
     [string]$BaseUrl = $env:TRANSFUSE_UPDATE_URL,
     [switch]$CliOnly,
-    [switch]$NoModifyPath
+    [switch]$NoModifyPath,
+    [switch]$NoShortcut
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +33,9 @@ if (-not $CliOnly -and $env:TRANSFUSE_CLI_ONLY -eq '1') {
 }
 if (-not $NoModifyPath -and $env:TRANSFUSE_NO_MODIFY_PATH -eq '1') {
     $NoModifyPath = $true
+}
+if (-not $NoShortcut -and $env:TRANSFUSE_NO_SHORTCUT -eq '1') {
+    $NoShortcut = $true
 }
 
 $arch = $env:PROCESSOR_ARCHITECTURE
@@ -107,7 +111,26 @@ try {
     Write-Host "Installed transfuse v$resolvedVersion ($target) to $InstallDir"
     Write-Host "  - $(Join-Path $InstallDir 'transfuse.exe')"
     if ($installedGui) {
-        Write-Host "  - $(Join-Path $InstallDir 'transfuse-gui.exe')"
+        $guiExe = Join-Path $InstallDir 'transfuse-gui.exe'
+        Write-Host "  - $guiExe"
+        if (-not $NoShortcut -and $env:APPDATA) {
+            try {
+                $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+                if (Test-Path $programsDir) {
+                    $lnkPath = Join-Path $programsDir 'Transfuse.lnk'
+                    $wsh = New-Object -ComObject WScript.Shell
+                    $sc = $wsh.CreateShortcut($lnkPath)
+                    $sc.TargetPath = $guiExe
+                    $sc.WorkingDirectory = $InstallDir
+                    $sc.IconLocation = "$guiExe,0"
+                    $sc.Description = 'Cross-machine sync for AI coding agent skills and AGENTS.md'
+                    $sc.Save()
+                    Write-Host "  - Start Menu shortcut: $lnkPath"
+                }
+            } catch {
+                Write-Warning "Could not create Start Menu shortcut: $_"
+            }
+        }
     }
 
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

@@ -18,9 +18,6 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2025]
         package: [headless, desktop]
-        exclude:
-          - os: windows-2025
-            package: desktop
     runs-on: ${{ matrix.os }}
     steps:
       - if: runner.os == 'Windows'
@@ -135,9 +132,50 @@ jobs:
       - name: Build desktop
         if: matrix.package == 'desktop'
         working-directory: gui
+        shell: bash
         run: |
-          blood build --release transfuse.gui.main -o transfuse-gui
+          OUT="transfuse-gui${{ runner.os == 'Windows' && '.exe' || '' }}"
+          blood build --release transfuse.gui.main -o "$OUT"
           if [ "$RUNNER_OS" = Linux ]; then ldd ./transfuse-gui | grep libwgpu_native; fi
+          "./$OUT" --version --json
+      - name: Verify Windows desktop PE resources
+        if: runner.os == 'Windows' && matrix.package == 'desktop'
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path ".\gui\transfuse-gui.exe").Path
+          $pkg = Get-Content -Raw "gui\package.blood"
+          if ($pkg -notmatch '(?m)^\s*version:\s*"([^"]+)"') { throw "Missing version in gui/package.blood" }
+          $expectedVersion = $Matches[1]
+          $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+          if ($vi.ProductName -ne "transfuse") { throw "Unexpected ProductName: $($vi.ProductName)" }
+          if ($vi.FileDescription -ne "transfuse desktop app for AI coding agent skills and AGENTS.md") { throw "Unexpected FileDescription: $($vi.FileDescription)" }
+          if ($vi.FileVersion -ne $expectedVersion) { throw "Unexpected FileVersion: $($vi.FileVersion) (expected $expectedVersion)" }
+          if ($vi.ProductVersion -ne $expectedVersion) { throw "Unexpected ProductVersion: $($vi.ProductVersion) (expected $expectedVersion)" }
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WinGuiResCheck {
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr LoadLibraryExW(string path, IntPtr hFile, uint flags);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern bool FreeLibrary(IntPtr hModule);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+          }
+          "@
+          $hMod = [WinGuiResCheck]::LoadLibraryExW($exe, [IntPtr]::Zero, 0x00000002)
+          if ($hMod -eq [IntPtr]::Zero) { throw "LoadLibraryExW failed on $exe" }
+          try {
+            $res = [WinGuiResCheck]::FindResourceW($hMod, [IntPtr]1, [IntPtr]14)
+            if ($res -eq [IntPtr]::Zero) { throw "Missing RT_GROUP_ICON resource (ID 1) in $exe" }
+            $sz = [WinGuiResCheck]::SizeofResource($hMod, $res)
+            if ($sz -lt 20) { throw "RT_GROUP_ICON resource too small: $sz bytes" }
+            Write-Host "Verified Windows desktop PE resources: ProductName=$($vi.ProductName), FileVersion=$($vi.FileVersion), RT_GROUP_ICON=$sz bytes"
+          } finally {
+            [void][WinGuiResCheck]::FreeLibrary($hMod)
+          }
 
   docker:
     runs-on: ubuntu-24.04

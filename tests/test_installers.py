@@ -67,10 +67,10 @@ def build_fixture(work: Path, target: str) -> tuple[Path, Path]:
         target,
         "--cli",
         str(cli),
+        "--gui",
+        str(gui),
         "--publish-stable",
     ]
-    if not is_win:
-        cmd += ["--gui", str(gui)]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
     return feed_dir, key_path
 
@@ -198,11 +198,37 @@ def test_windows(work: Path, base_url: str, feed_dir: Path, target: str):
             "-InstallDir",
             str(install_dir),
             "-NoModifyPath",
+            "-NoShortcut",
         ],
         stdout=subprocess.DEVNULL,
     )
     exe = install_dir / "transfuse.exe"
+    gui_exe = install_dir / "transfuse-gui.exe"
     assert exe.is_file() and exe.read_bytes() == b"MZfake-transfuse-cli-0.1.0\n"
+    assert gui_exe.is_file() and gui_exe.read_bytes() == b"MZfake-transfuse-gui-0.1.0\n"
+
+    # -CliOnly skips transfuse-gui.exe
+    cli_only_dir = work / "win-cli-only"
+    subprocess.check_call(
+        [
+            shell,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(install_ps1),
+            "-BaseUrl",
+            base_url,
+            "-InstallDir",
+            str(cli_only_dir),
+            "-CliOnly",
+            "-NoModifyPath",
+            "-NoShortcut",
+        ],
+        stdout=subprocess.DEVNULL,
+    )
+    assert (cli_only_dir / "transfuse.exe").is_file()
+    assert not (cli_only_dir / "transfuse-gui.exe").exists()
 
     # Tampered archive must fail SHA-256 check
     bad_dir = work / "win-bad"
@@ -223,6 +249,7 @@ def test_windows(work: Path, base_url: str, feed_dir: Path, target: str):
                 "-InstallDir",
                 str(bad_dir),
                 "-NoModifyPath",
+                "-NoShortcut",
             ],
             capture_output=True,
             text=True,

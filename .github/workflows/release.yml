@@ -97,7 +97,7 @@ jobs:
           #   windows: false
           - os: windows-2025
             target: windows-x86_64
-            desktop: false
+            desktop: true
             windows: true
     runs-on: ${{ matrix.os }}
     steps:
@@ -200,16 +200,53 @@ jobs:
         working-directory: gui
         shell: bash
         env:
-          BLOOD_CPU: ${{ runner.os == 'Linux' && 'generic' || '' }}
+          BLOOD_CPU: ${{ (runner.os == 'Linux' || runner.os == 'Windows') && 'generic' || '' }}
         run: |
           blood pkg fetch
           blood check
           blood test
           blood lint
-          blood build --release transfuse.gui.main -o transfuse-gui
+          OUT="transfuse-gui${{ matrix.windows && '.exe' || '' }}"
+          blood build --release transfuse.gui.main -o "$OUT"
           if [ "$RUNNER_OS" = Linux ]; then ldd ./transfuse-gui | grep libwgpu_native; fi
-          ./transfuse-gui --version --json
-          mv transfuse-gui "../release-stage/${{ matrix.target }}/transfuse-gui"
+          "./$OUT" --version --json
+          mv "$OUT" "../release-stage/${{ matrix.target }}/$OUT"
+      - name: Verify Windows desktop PE resources
+        if: matrix.windows && matrix.desktop
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          $exe = (Resolve-Path "release-stage/${{ matrix.target }}/transfuse-gui.exe").Path
+          $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+          if ($vi.ProductName -ne "transfuse") { throw "Unexpected ProductName: $($vi.ProductName)" }
+          if ($vi.FileVersion -ne $env:EXPECTED_VERSION) { throw "Unexpected FileVersion: $($vi.FileVersion) (expected $env:EXPECTED_VERSION)" }
+          if ($vi.ProductVersion -ne $env:EXPECTED_VERSION) { throw "Unexpected ProductVersion: $($vi.ProductVersion) (expected $env:EXPECTED_VERSION)" }
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WinGuiResCheck {
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr LoadLibraryExW(string path, IntPtr hFile, uint flags);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern bool FreeLibrary(IntPtr hModule);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+          }
+          "@
+          $hMod = [WinGuiResCheck]::LoadLibraryExW($exe, [IntPtr]::Zero, 0x00000002)
+          if ($hMod -eq [IntPtr]::Zero) { throw "LoadLibraryExW failed on $exe" }
+          try {
+            $res = [WinGuiResCheck]::FindResourceW($hMod, [IntPtr]1, [IntPtr]14)
+            if ($res -eq [IntPtr]::Zero) { throw "Missing RT_GROUP_ICON resource (ID 1) in $exe" }
+            $sz = [WinGuiResCheck]::SizeofResource($hMod, $res)
+            if ($sz -lt 20) { throw "RT_GROUP_ICON resource too small: $sz bytes" }
+            Write-Host "Verified Windows desktop PE resources: ProductName=$($vi.ProductName), FileVersion=$($vi.FileVersion), RT_GROUP_ICON=$sz bytes"
+          } finally {
+            [void][WinGuiResCheck]::FreeLibrary($hMod)
+          }
       - name: Upload built binaries to draft staging release
         shell: bash
         env:
@@ -263,6 +300,9 @@ jobs:
             if [[ "$target" == windows-* ]]; then
               cli="$dir/transfuse.exe"
               gui_args=()
+              if [ -f "$dir/transfuse-gui.exe" ]; then
+                gui_args=(--gui "$dir/transfuse-gui.exe")
+              fi
             else
               cli="$dir/transfuse"
               chmod +x "$cli"
