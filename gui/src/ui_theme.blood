@@ -153,14 +153,14 @@ priv fn switch_track<Msg>(mut v: ui.View<Msg>, owner: ui.Id, on: bool, k: Skin, 
         corners: .Capsule
         bg: .Some(if on { hue } else { k.base.subtle.with_alpha(0.40) })
         pad: ui.Insets { left: if on { 14.0 } else { 2.0 }, top: 2.0, right: if on { 2.0 } else { 14.0 }, bottom: 2.0 }
-        transition: .Curve(ui.motion.SNAP.enter)
+        transition: .Curve(motion.SNAP.enter)
         focus_for: owner
         opacity: if disabled { 0.45 } else { 1.0 }
     })
     v.row("track",ui.Box { w: .Fixed(30.0), h: .Fixed(18.0), style: track }) { mut v =>
         v.decorative()
         let thumb = v.style(ui.Style {
-            corners: .Circle, bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), transition: .Curve(ui.motion.SNAP.enter)
+            corners: .Circle, bg: .Some(ui.Color.from_rgb(0xffffff,1.0)), transition: .Curve(motion.SNAP.enter)
         })
         v.rect("thumb",ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: thumb })
     }
@@ -194,48 +194,30 @@ pub fn line<Msg>(mut v: ui.View<Msg>, key: str, link: transfuse.client.Link, k: 
 
 // ---- Contrast gate ----
 
-pub const TOK_MACHINE_INK: ui.tokens.TokColor = ui.tokens.TokColor { ix: 256 }
-pub const TOK_COMMIT: ui.tokens.TokColor = ui.tokens.TokColor { ix: 257 }
-pub const TOK_ON_COMMIT: ui.tokens.TokColor = ui.tokens.TokColor { ix: 258 }
-pub const TOK_MACHINE: ui.tokens.TokColor = ui.tokens.TokColor { ix: 259 }
-pub const TOK_REMOTE: ui.tokens.TokColor = ui.tokens.TokColor { ix: 260 }
+@derive(Copy, Eq, Show)
+pub enum ContrastError { BelowFloor }
 
-/// Blood's neutral ramp as a `ThemeSpec`, so `ThemeDraft.bake` can check our inks against it.
-pub fn spec(mode: ui.tokens.Theme) -> ui.tokens.ThemeSpec {
-    if mode is .Dark {
-        return ui.tokens.ThemeSpec {
-            tones: [0x0c0c0e,0x111113,0x18181b,0x18181b,0x212123]
-            inks: [0xf4f4f5,0xa1a1aa,0x71717a,0xfb8a4c,0x93baed,0x7ccd8e,0xe0ae57,0xfb9890]
-            is_dark: true, border_rgb: 0x27272a, border_alpha: 1.0, focus_rgb: 0xf4f4f5
-        }
-    }
-    ui.tokens.ThemeSpec {
-        tones: [0xfafafa,0xffffff,0xf4f4f5,0xf4f4f5,0xefefef]
-        inks: [0x18181b,0x52525b,0x71717a,0xb03c05,0x215da5,0x206b38,0x7e4f04,0x8e3e3a]
-        is_dark: false, border_rgb: 0xe4e4e7, border_alpha: 1.0, focus_rgb: 0x18181b
-    }
-}
-
-pub fn bake(mode: ui.tokens.Theme) -> ui.tokens.ThemeTable fails { ui.tokens.ThemeError } {
-    let s = spec(mode)
-    let d = ui.tokens.ThemeDraft.from_spec(ui.tokens.ThemeKey.from_theme(mode),s)
-    let _ = d.set_color_rgb(TOK_MACHINE_INK,s.ink_rgb(.Accent))
-    let _ = d.set_color_rgb(TOK_COMMIT,COMMIT_RGB)
-    let _ = d.set_color_rgb(TOK_ON_COMMIT,0xffffff)
-    let _ = d.set_color_rgb(TOK_MACHINE,MACHINE_RGB)
-    let _ = d.set_color_rgb(TOK_REMOTE,if mode is .Dark { 0x3b82f6 } else { 0x2563eb })
-    let ns = [ui.tokens.TokNs { name: "transfuse", color_base: 256, color_len: 5, dim_base: 64, dim_len: 0 }]
-    let checks = [
-        ui.tokens.ContrastCheck.aa(TOK_MACHINE_INK,ui.tokens.TOK_SURFACE_BASE,.Canvas),
-        ui.tokens.ContrastCheck.aa(TOK_MACHINE_INK,ui.tokens.TOK_SURFACE_RAISED,.Canvas),
-        ui.tokens.ContrastCheck.aa(TOK_MACHINE_INK,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
-        ui.tokens.ContrastCheck.aa(TOK_ON_COMMIT,TOK_COMMIT,.Canvas),
-        ui.tokens.ContrastCheck.aa_large(TOK_MACHINE,ui.tokens.TOK_SURFACE_BASE,.Canvas),
-        ui.tokens.ContrastCheck.aa_large(TOK_REMOTE,ui.tokens.TOK_SURFACE_BASE,.Canvas),
-        ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_QUIET,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
-        ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_LINK,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
-        ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_WARN,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
-        ui.tokens.ContrastCheck.aa(ui.tokens.TOK_INK_DANGER,ui.tokens.TOK_SURFACE_SELECTED,.Canvas),
-    ]
-    d.bake(ns,checks)?
+/// Verify our custom hues and Blood's semantic inks against the neutral surfaces in both themes.
+pub fn bake(mode: ui.tokens.Theme) -> () fails { ContrastError } {
+    let dark = mode is .Dark
+    let surface_base = if dark { 0x111113u32 } else { 0xffffffu32 }
+    let surface_raised = if dark { 0x18181bu32 } else { 0xf4f4f5u32 }
+    let surface_selected = if dark { 0x212123u32 } else { 0xefefefu32 }
+    let machine_ink = if dark { 0xfb8a4cu32 } else { 0xb03c05u32 }
+    let remote = if dark { 0x3b82f6u32 } else { 0x2563ebu32 }
+    let ink_quiet = if dark { 0xa1a1aau32 } else { 0x52525bu32 }
+    let ink_link = if dark { 0x93baedu32 } else { 0x215da5u32 }
+    let ink_warn = if dark { 0xe0ae57u32 } else { 0x7e4f04u32 }
+    let ink_danger = if dark { 0xfb9890u32 } else { 0x8e3e3au32 }
+    let ok = ui.tokens.meets_aa(machine_ink,surface_base)
+        && ui.tokens.meets_aa(machine_ink,surface_raised)
+        && ui.tokens.meets_aa(machine_ink,surface_selected)
+        && ui.tokens.meets_aa(0xffffffu32,COMMIT_RGB)
+        && ui.tokens.meets_aa_large(MACHINE_RGB,surface_base)
+        && ui.tokens.meets_aa_large(remote,surface_base)
+        && ui.tokens.meets_aa(ink_quiet,surface_selected)
+        && ui.tokens.meets_aa(ink_link,surface_selected)
+        && ui.tokens.meets_aa(ink_warn,surface_selected)
+        && ui.tokens.meets_aa(ink_danger,surface_selected)
+    if !ok { fail ContrastError.BelowFloor }
 }

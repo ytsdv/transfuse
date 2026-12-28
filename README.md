@@ -17,7 +17,7 @@ See [DESIGN.md](./DESIGN.md) for the full technical specification (sync hub, Doc
 
 ## Phase 3
 
-The headless `transfuse` package uses Blood 0.0.23. The workspace pins the
+The headless `transfuse` package uses Blood 0.0.25. The workspace pins the
 toolchain and the lockfile pins its first-party dependencies. The modules in
 `src/core` handle local state, files and sync. The modules in `src/hub` handle
 HTTP, SSE and the hub database. The entry point is in `src/cli`.
@@ -27,7 +27,7 @@ unaudited.
 
 ### Build and run the desktop app
 
-Install Blood 0.0.23 and Git. On macOS, install the Xcode command line tools.
+Install Blood 0.0.25 and Git. On macOS, install the Xcode command line tools.
 On Ubuntu 24.04, run `sudo sh .github/linux-ui.sh` from the repository root.
 The script installs Clang 19, Wayland, XCB, xkbcommon, FreeType, HarfBuzz,
 Fontconfig, Vulkan and wgpu-native 29.0.1.1. It checks the wgpu download
@@ -44,7 +44,7 @@ blood pkg fetch
 blood build --release transfuse.main -o "$HOME/.local/bin/transfuse"
 (
   cd gui
-  if [ "$(uname -s)" = Linux ]; then export BLOOD_CC="$PWD/clang-linux"; fi
+  if [ "$(uname -s)" = Linux ] && command -v clang-19 >/dev/null 2>&1; then export BLOOD_CC=clang-19; fi
   blood pkg fetch
   blood check
   blood test
@@ -54,8 +54,9 @@ blood build --release transfuse.main -o "$HOME/.local/bin/transfuse"
 "$HOME/.local/bin/transfuse-gui"
 ```
 
-On Linux the compiler wrapper selects explicit library links for Blood UI
-0.0.23. Use it for all desktop checks and builds. Run the app in a graphical
+On Ubuntu 24.04, set `BLOOD_CC=clang-19` if the system default `clang` is older
+than 19 (`pkg/ui` links Linux desktop libraries automatically via `.blood.deplibs`
+in Blood 0.0.24+). Run the app in a graphical
 session. Keep the two executables together or put `transfuse` on `PATH`.
 If the daemon is offline, click **Start it**. Check
 `~/.config/transfuse/daemon.log` if startup fails.
@@ -84,7 +85,7 @@ source changed, compare the versions first. **Edit result** uses the same
 editor for conflict decisions. The app removes draft files on normal exit.
 See [the desktop design](UI_DESIGN.md#4-views).
 
-Blood UI 0.0.23 cannot set a window or app icon, so the desktop app shows the
+Blood UI 0.0.25 cannot set a window or app icon, so the desktop app shows the
 system default. Use these files in a launcher or app bundle:
 [`icon.svg`](assets/icon.svg) or [`icon-1024.png`](assets/icon-1024.png) for 48
 pixels and up, `icon-32` and `icon-16` for smaller sizes, and

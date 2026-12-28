@@ -1,7 +1,0 @@
-#!/bin/sh
-# UI 0.0.23 uses inline assembly for ELF autolinking. External packages
-# cannot use assembly. Select the non-autolink branch and link in package.blood.
-case "$*" in
-  *"/linux/"*.c) exec clang-19 -U__ELF__ "$@" ;;
-  *) exec clang-19 "$@" ;;
-esac

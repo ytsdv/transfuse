@@ -6,7 +6,7 @@ permissions:
 
 env:
   TRANSFUSE_CREDENTIAL_STORE: file
-  BLOOD_VERSION: 0.0.23
+  BLOOD_VERSION: 0.0.25
 
 jobs:
   verify:
@@ -59,7 +59,7 @@ jobs:
         if: runner.os == 'Linux' && matrix.package == 'desktop'
         run: |
           sudo sh .github/linux-ui.sh
-          echo "BLOOD_CC=$GITHUB_WORKSPACE/gui/clang-linux" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
       - name: Check, test and lint
         working-directory: ${{ matrix.package == 'desktop' && 'gui' || '.' }}
         shell: bash
