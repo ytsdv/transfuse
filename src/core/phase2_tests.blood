@@ -35,30 +35,70 @@ test "any peer updates plugin metadata and publishes directly" {
     }
 }
 
-test "lock update preserves foreign data and rejects corrupt JSON" {
+test "lock update preserves foreign data, handles contention and rejects corrupt JSON" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let root = tmp.path()
         let path = "$root/.agents/.skill-lock.json"
+        let sentinel = "$path.lock"
         let original = r#"{"version":3,"notes":["keep"],"skills":{"foreign":{"unknown":true}}}"#
         write_file(path,original)?
         let s = parse_source("team/repo","skills/demo")?
         s.skill_id = "demo"
         s.upstream_folder_hash = "abc"
-        write_file("$path.lock","")?
-        std.sys.Fs.set_times("$path.lock",.Omit,.At { value: std.time.Timestamp { ns: 1000000000 } })?
+        // A pre-existing unlocked sentinel file on disk must not block Fs.Lock even when fresh.
+        write_file(sentinel,"")?
         update_lock(root,s,true)?
-        assert !std.sys.Fs.exists("$path.lock")?
+        assert std.sys.Fs.exists(sentinel)?
+        assert !std.sys.Fs.exists("$root/.agents/..skill-lock.json.lock")?
+        let .Some(probe) = std.sys.Fs.try_lock_path(skill_lock_target(root))? else {
+            fail bad("Lock should be released after update_lock")
+        }
+        probe.release()
         let before = read_text(path)?
         update_lock(root,s,true)?
         assert read_text(path)? == before
+
+        // Active lock contention times out with "Skill lockfile is busy".
+        let held = std.sys.Fs.lock_path(skill_lock_target(root))?
+        defer held.release()
+        let busy_msg = try {
+            update_lock_within(root,s,false,std.time.millis(50))?
+            ""
+        } catch {
+            Problem { message, .. } => message,
+            _ => ?,
+        }
+        assert busy_msg == "Skill lockfile is busy"
+    }
+}
+
+test "lock update disables cleanly and releases lock on corrupt JSON" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let path = "$root/.agents/.skill-lock.json"
+        let sentinel = "$path.lock"
+        let original = r#"{"version":3,"notes":["keep"],"skills":{"foreign":{"unknown":true}}}"#
+        write_file(path,original)?
+        let s = parse_source("team/repo","skills/demo")?
+        s.skill_id = "demo"
+        s.upstream_folder_hash = "abc"
+        update_lock(root,s,true)?
         update_lock(root,s,false)?
         assert skill_lock(root)? == decode<std.json.Value>(original)?
+
+        // Corrupt JSON fails without overwriting the file and releases the lock (sentinel remains).
         write_file(path,"broken")?
         let result: Option<()> = try update_lock(root,s,true)
         assert result is .None && read_text(path)? == "broken"
-        assert !std.sys.Fs.exists("$path.lock")?
+        assert std.sys.Fs.exists(sentinel)?
+        let .Some(after_err) = std.sys.Fs.try_lock_path(skill_lock_target(root))? else {
+            fail bad("Lock should be released after corrupt JSON error")
+        }
+        after_err.release()
     }
 }
 

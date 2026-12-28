@@ -231,3 +231,31 @@ test "re-checks and errors preserve staged updates and unsupported install reaso
         assert d.app_update.error == .Some("Installed via Homebrew. Run: brew upgrade transfuse")
     }
 }
+
+test "wait_owner_released observes lock contention and release" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // Uncontended owner lock succeeds immediately and is released.
+        assert wait_owner_released(root, 50)
+        let .Some(probe) = std.sys.Fs.try_lock_path("$root/owner")? else {
+            fail bad("Owner lock should be released after wait_owner_released")
+        }
+        probe.release()
+
+        // Contended owner lock times out and returns false; after release it succeeds again.
+        let held = std.sys.Fs.lock_path("$root/owner")?
+        assert !wait_owner_released(root, 50)
+        held.release()
+        assert wait_owner_released(root, 50)
+        let .Some(after) = std.sys.Fs.try_lock_path("$root/owner")? else {
+            fail bad("Owner lock should remain unlocked after wait_owner_released")
+        }
+        after.release()
+
+        // Missing directory returns false cleanly instead of failing.
+        assert !wait_owner_released("$root/nonexistent", 50)
+    }
+}

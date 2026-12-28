@@ -294,6 +294,7 @@ test "watchers skip session trees and attach newly detected instruction director
         assert !watcher.is_ignored(id,"skills",true)
         assert !watcher.is_ignored(id,"plugins",true)
         assert !watcher.is_ignored(id,"AGENTS.md",false)
+        assert watcher.is_ignored(id,".skill-lock.json.lock",false)
     }
 }
 

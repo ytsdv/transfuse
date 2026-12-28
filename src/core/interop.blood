@@ -21,30 +21,24 @@ fn skill_lock(home: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.
     decode<std.json.Value>(read_text(path)?)?
 }
 
-fn update_lock(home: str, s: Source, enabled: bool)
+fn skill_lock_target(home: str) -> str {
+    // Fs.Lock derives sibling "<dir>/.<leaf>.lock"; omitting the leading dot
+    // yields "$home/.agents/.skill-lock.json.lock", matching watch_config().
+    "$home/.agents/skill-lock.json"
+}
+
+fn update_lock_within(home: str, s: Source, enabled: bool, timeout: std.time.Duration)
 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
-    let path = "$home/.agents/.skill-lock.json"
-    let mutex = "$path.lock"
-    let until = std.sys.Clock.now() + 3000000000
-    loop {
-        try {
-            let fd = std.sys.Fs.open(mutex, .CreateNew)?
-            std.sys.Fs.close_quiet(move fd)
-            break
-        } catch {
-            std.sys.IoError { kind: .Exists, .. } => {
-                let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(mutex)
-                if info is .Some(stat) && stat.kind is .File && stat.modified.ns < std.sys.Clock.wall().ns - 60000000000 {
-                    try { std.sys.Fs.remove(mutex)? } catch { std.sys.IoError { kind: .NotFound, .. } => continue, _ => ? }
-                    continue
-                }
-                if std.sys.Clock.now() >= until { fail bad("Skill lockfile is busy") }
-                std.sys.Clock.sleep(std.time.millis(40))
-            },
-            _ => ?,
-        }
+    let dir = "$home/.agents"
+    let path = "$dir/.skill-lock.json"
+    std.sys.Fs.make_dir_all(dir)?
+    let guard = try {
+        std.sys.Fs.lock_path_within(skill_lock_target(home), timeout)?
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail bad("Skill lockfile is busy"),
+        _ => ?,
     }
-    defer std.sys.Fs.remove(mutex)?
+    defer guard.release()
     let lock = skill_lock(home)?
     let skills = lock.get("skills") ?? std.json.object().finish()
     let old = skills.get(s.skill_id) ?? .Null
@@ -61,6 +55,11 @@ needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
             ref: s.track_ref.clone(), commit: s.resolved_commit.clone() }))?
     }
     write_file(path, std.json.encode_pretty(replace_field(lock,"skills",replace_field(skills,s.skill_id,entry)?)?))?
+}
+
+fn update_lock(home: str, s: Source, enabled: bool)
+needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    update_lock_within(home, s, enabled, std.time.seconds(3))?
 }
 
 service PluginAdapter {

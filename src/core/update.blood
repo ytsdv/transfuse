@@ -817,18 +817,12 @@ fn wait_pid_exit(pid: i64, timeout_ms: u64) needs { std.sys.Fs, std.sys.Clock, s
 }
 
 fn wait_owner_released(root: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
-    while std.sys.Clock.now() < deadline {
-        let acquired = try {
-            if std.sys.Fs.try_lock_path("$root/owner")? is .Some(lock) {
-                lock.release()
-                true
-            } else { false }
-        } catch { std.sys.IoError { .. } => false }
-        if acquired { return true }
-        std.sys.Clock.sleep(std.time.millis(50))
-    }
-    false
+    let ms = if timeout_ms > 9223372036854u64 { 9223372036854i64 } else { timeout_ms.to_i64() }
+    try {
+        let lock = std.sys.Fs.lock_path_within("$root/owner", std.time.millis(ms))?
+        lock.release()
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
 fn spawn_detached_exec(args: Vec<str>, log: str = "") needs { std.sys.Process } fails { std.sys.IoError, Problem } {
