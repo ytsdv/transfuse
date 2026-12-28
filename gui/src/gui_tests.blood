@@ -1113,8 +1113,8 @@ test "found on this machine drawer scrolls and preserves long names and paths" {
     let w = ui.Scene.open<Msg>(256,1120.0,720.0)
     w.prefer(.Instant)
     let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
-    let panel = ui.Id.root().child("root").child("review").child("anchor").child("panel")
-    assert node_text(w,panel.child("title")) == "Found on this machine (10)"
+    let panel = ui.Id.root().child("root").child("review").child("center").child("panel")
+    assert node_text(w,panel.child("header").child("title")) == "Found on this machine (10)"
     let found = panel.child("found")
     assert w.rect_of(found) is .Some(_)
     let first = found.child("d0")
@@ -1122,6 +1122,9 @@ test "found on this machine drawer scrolls and preserves long names and paths" {
     assert node_text(w,first.child("head").child("kind")) == "claude-plugin"
     assert node_text(w,first.child("path")) == "C:\\Users\\tim\\.agents\\skills\\grill-with-docs"
     assert w.rect_of(panel.child("footer").child("cancel")) is .Some(_)
+    // Centered modal: equal margins on left and right.
+    let .Some(pr) = w.rect_of(panel) else { assert false; return }
+    assert pr.x > 200.0 && pr.x + pr.w < 920.0
 }
 
 test "machines table columns align with headers and fit full system labels" {
@@ -1151,4 +1154,34 @@ test "machines table columns align with headers and fit full system labels" {
             assert node_text(w,row0.child("name")) == "DESKTOP-SGH4O35 · This machine"
         }
     }
+}
+
+test "app update dialog prompts to restart older daemon and strip has no inline hover tooltip" {
+    let s = sample()
+    s.daemon_version = "0.1.1"
+    s.conn.view.app_update = transfuse.AppUpdateRow {
+        state: "available", policy: "notify", install_on_quit: false,
+        current_version: "0.1.1", latest_version: .Some(transfuse.APP_VERSION),
+        install_method: "readonly"
+    }
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256,1120.0,720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let strip = ui.Id.root().child("root").child("shell").child("strip")
+    assert node_text(w,strip.child("app-update")) == "Restart service"
+    let .Some(host_r) = w.rect_of(strip.child("host")) else { assert false; return }
+    let .Some(state_before) = w.rect_of(strip.child("state")) else { assert false; return }
+    w.input_with(mut s,.Move { x: host_r.x + 8.0, y: host_r.y + 4.0 },scene_draw,scene_update)
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    assert w.rect_of(strip.child("url")) is .None
+    let .Some(state_after) = w.rect_of(strip.child("state")) else { assert false; return }
+    assert state_before.x == state_after.x
+
+    show(mut s,"app_update")
+    w.invalidate()
+    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    let panel = ui.Id.root().child("root").child("dialog").child("center").child("middle").child("panel")
+    assert node_text(w,panel.child("versions")) == "App v${transfuse.APP_VERSION} · Daemon v0.1.1"
+    assert w.rect_of(panel.child("update-actions").child("restart-daemon")) is .Some(_)
 }

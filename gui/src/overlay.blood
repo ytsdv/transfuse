@@ -76,12 +76,33 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
     if s.panel == "review" {
         let count = s.conn.view.discoveries.len()
         let title = if count > 0 { "Found on this machine ($count)" } else { "Found on this machine" }
-        ui.kit.drawer(mut v,"review",true,title,k.mode,.{ size: 540.0 },.Close) { mut v =>
-            review_dialog(s,mut v,k)
-            if s.error && s.message != "" { body(mut v,s.message,k.danger,.Small) }
-            v.row("footer",row()) { mut v =>
-                space(mut v)
-                btn(mut v,"cancel","Close",k,.Close)
+        let scrim_alpha: f32 = if k.mode is .Dark { 0.56 } else { 0.36 }
+        let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8,0u8,0u8,scrim_alpha)) })
+        let panel_st = v.style(ui.Style {
+            overlay: true, blocks_input: true, bg: .Some(k.base.surface),
+            border_w: 1.0, border: .Some(k.base.subtle.with_alpha(0.35)),
+            radius: 10.0, pad: ui.Insets.all(20.0)
+        })
+        v.stack("review",ui.Box { style: shade, w: .Fill, h: .Fill }) { mut v =>
+            v.rect("backdrop",ui.Box.fill())
+            v.on_click(.Close)
+            v.decorative()
+            v.col("center",ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(32.0) }) { mut v =>
+                v.col("panel",ui.Box { w: .Fixed(580.0), h: .Fill, max_h: 600.0, style: panel_st, gap: 12.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape,.{},.Close)
+                    v.row("header",row(26.0)) { mut v =>
+                        ink(mut v,"title",title,.Title,k.base.text)
+                        space(mut v)
+                        if count > 4 { ink(mut v,"hint","Scroll to browse",.Small,k.base.muted) }
+                    }
+                    review_dialog(s,mut v,k)
+                    if s.error && s.message != "" { body(mut v,s.message,k.danger,.Small) }
+                    v.row("footer",row()) { mut v =>
+                        space(mut v)
+                        btn(mut v,"cancel","Close",k,.Close)
+                    }
+                }
             }
         }
         return
@@ -142,13 +163,28 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
 fn app_update_dialog(s: App, mut v: ui.View<Msg>, k: Skin) {
     let u = s.conn.view.app_update
     let target = u.staged_version ?? u.latest_version ?? ""
-    ink(mut v,"versions","Current v${transfuse.APP_VERSION}  →  Latest v$target",.Heading,k.base.text)
+    let daemon_behind = s.daemon_version != "" && s.daemon_version != transfuse.APP_VERSION
+    if daemon_behind && u.state == "available" && target == transfuse.APP_VERSION {
+        ink(mut v,"versions","App v${transfuse.APP_VERSION} · Daemon v${s.daemon_version}",.Heading,k.base.text)
+        body(mut v,"The sync service is still running v${s.daemon_version}. Restart it to match the app version before checking for updates.",k.base.text)
+        v.row("update-actions",row()) { mut v =>
+            space(mut v)
+            commit_button(mut v,"restart-daemon","Restart service",k,.Restart)
+        }
+        return
+    }
+    let heading = if daemon_behind {
+        "App v${transfuse.APP_VERSION} (daemon v${s.daemon_version})  →  Latest v$target"
+    } else {
+        "Current v${transfuse.APP_VERSION}  →  Latest v$target"
+    }
+    ink(mut v,"versions",heading,.Heading,k.base.text)
     if u.state == "staged" {
         body(mut v,"Version v$target is downloaded and verified. Restart transfuse and the sync daemon to finish updating.",k.base.text)
     } else if u.state == "downloading" {
         body(mut v,"Downloading and verifying v$target… ${app_update_pct(u)}%",k.base.muted)
     } else if u.install_method != "self" {
-        body(mut v,u.error ?? "This installation is managed externally (${u.install_method}).",k.base.muted)
+        body(mut v,u.error ?? "This installation cannot self-update (${u.install_method}).",k.base.muted)
     } else {
         body(mut v,"Version v$target is available. Transfuse will verify the signed release and update both transfuse and transfuse-gui together.",k.base.text)
     }

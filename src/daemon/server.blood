@@ -751,7 +751,9 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Env } {
             if ev.latest is .Some(v) { d.app_update.latest_version = .Some(v) }
             d.app_update.progress_bytes = ev.progress_bytes
             d.app_update.total_bytes = ev.total_bytes
-            d.app_update.error = ev.error
+            d.app_update.error = if ev.error is .None && d.app_update.install_method != "self" && d.app_update.state == "available" {
+                optional_text(d.update_reason)
+            } else { ev.error }
         }
         dirty = true
     }

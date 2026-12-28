@@ -221,13 +221,18 @@ test "re-checks and errors preserve staged updates and unsupported install reaso
         assert app_update_tick(mut d, jobs, events)
         assert d.app_update.state == "staged" && d.app_update.staged_version == .Some("0.2.0")
 
-        // Unsupported install preserves its explanation after up-to-date check.
+        // Unsupported install preserves its explanation after up-to-date and available checks.
         d.app_update.install_method = "homebrew"
         d.app_update.staged_version = .None
         d.update_reason = "Installed via Homebrew. Run: brew upgrade transfuse"
         assert events.try_send(AppUpdateEvent { state: "idle", latest: .Some("0.1.0"), done: true }) is .Ok(_)
         assert app_update_tick(mut d, jobs, events)
         assert d.app_update.state == "unsupported"
+        assert d.app_update.error == .Some("Installed via Homebrew. Run: brew upgrade transfuse")
+
+        assert events.try_send(AppUpdateEvent { state: "available", latest: .Some("0.2.0"), done: true }) is .Ok(_)
+        assert app_update_tick(mut d, jobs, events)
+        assert d.app_update.state == "available"
         assert d.app_update.error == .Some("Installed via Homebrew. Run: brew upgrade transfuse")
     }
 }

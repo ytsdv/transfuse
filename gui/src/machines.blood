@@ -90,10 +90,10 @@ fn more_btn(mut v: ui.View<Msg>, w: f32, k: Skin, id: str) {
     v.button_box("more","More…",.Fixed(w),.Fixed(26.0),st,.More(id.clone()))
 }
 
-fn fit_machine_name(mut v: ui.View<Msg>, name: str, suffix: str, avail: f32) -> (str, str) {
+fn fit_machine_name(mut v: ui.View<Msg>, name: str, suffix: str, avail: f32) -> str {
     let font = Type.Strong.font()
     let full = if suffix == "" { name.clone() } else { "$name$suffix" }
-    if avail <= 0.0 || v.measure_text(full,font) <= avail { return (name.clone(), full) }
+    if avail <= 0.0 || v.measure_text(full,font) <= avail { return full }
     let lo = 4u64
     let hi = name.len()
     let best = fit(name,lo)
@@ -109,8 +109,7 @@ fn fit_machine_name(mut v: ui.View<Msg>, name: str, suffix: str, avail: f32) -> 
             hi = mid - 1
         }
     }
-    let label = if suffix == "" { best.clone() } else { "$best$suffix" }
-    (best, label)
+    if suffix == "" { best } else { "$best$suffix" }
 }
 
 fn machine_row(s: App, mut v: ui.View<Msg>, k: Skin, m: transfuse.Presence, cols: MachineCols, has_inspector: bool) {
@@ -123,12 +122,8 @@ fn machine_row(s: App, mut v: ui.View<Msg>, k: Skin, m: transfuse.Presence, cols
     let name_avail = pane_w - 48.0 - 40.0 - trailing - 2.0
     v.row(m.id,ui.Box { style: st, ..row() }) { mut v =>
         let suffix = if local { " · This machine" } else { "" }
-        let (shown_name, label) = fit_machine_name(mut v,m.name,suffix,name_avail)
-        let name_id = v.scope_id().child("name")
+        let label = fit_machine_name(mut v,m.name,suffix,name_avail)
         v.text_box("name",label,.Fill,.Hug,v.style(text_style(.Strong,if local { k.machine_ink } else { k.base.text })))
-        if shown_name != m.name {
-            ui.kit.tooltip_with(mut v,"name-tip",v.is_hovered(name_id),m.name,k.mode,.{ side: .Bottom })
-        }
         cell(mut v,"system",fit("${m.os} ${m.arch}",18),cols.system,k.base.muted)
         if active {
             let total = s.conn.view.skills.len()

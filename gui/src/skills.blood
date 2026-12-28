@@ -26,12 +26,7 @@ fn skill_row(s: App, mut v: ui.View<Msg>, k: Skin, r: transfuse.SkillRow) {
     v.row(r.id,ui.Box { style: st, ..row() }) { mut v =>
         machine_switch(mut v,"enabled",r.slug,s.conn.enabled(r),k,.Toggle(r.id.clone()))
         let label = v.style(text_style(.Code,k.base.text))
-        let slug_id = v.scope_id().child("slug")
-        let shown_slug = fit(r.slug,slug_limit)
-        v.text_box("slug",shown_slug.clone(),.Fixed(slug_w),.Hug,label)
-        if shown_slug != r.slug {
-            ui.kit.tooltip_with(mut v,"slug-tip",v.is_hovered(slug_id),r.slug,k.mode,.{ side: .Bottom })
-        }
+        v.text_box("slug",fit(r.slug,slug_limit),.Fixed(slug_w),.Hug,label)
         let src = v.style(text_style(.Small,k.base.muted))
         v.text_box("source",fit(source(r),17),.Fill,.Hug,src)
         if fleet_total > 0 {

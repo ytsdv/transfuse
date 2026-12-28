@@ -36,10 +36,8 @@ fn strip(s: App, mut v: ui.View<Msg>, k: Skin) {
     v.row("strip",ui.Box { pad: ui.Insets { left, right: 16.0 }, ..row(STRIP_H) }) { mut v =>
         ink(mut v,"machine",fit(local_name(s),18),.Heading,k.machine_ink)
         line(mut v,"line",link(s),k)
-        let id = v.scope_id().child("host")
         ink(mut v,"host",fit(host(session.hub),24),.Body,k.base.text)
         v.on_click(.Copy(session.hub.clone()))
-        ui.kit.tooltip_with(mut v,"url",v.is_hovered(id),session.hub,k.mode,.{ side: .Bottom })
         ink(mut v,"state",transport(s),.Small,k.base.muted)
         space(mut v)
         let u = s.conn.view.app_update
@@ -49,6 +47,8 @@ fn strip(s: App, mut v: ui.View<Msg>, k: Skin) {
                 else { commit_button(mut v,"app-update","Restart to update",k,.AppApplyUpdate) }
             } else if u.state == "downloading" {
                 btn(mut v,"app-update","Updating… ${app_update_pct(u)}%",k,.Show("app_update"),true)
+            } else if s.daemon_version != "" && s.daemon_version != transfuse.APP_VERSION && (u.latest_version ?? "") == transfuse.APP_VERSION {
+                btn(mut v,"app-update","Restart service",k,.Show("app_update"))
             } else {
                 btn(mut v,"app-update","Update v${u.latest_version ?? ""}",k,.Show("app_update"))
             }
