@@ -150,7 +150,9 @@ def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
         assert subprocess.check_output([str(install_dir1 / "transfuse")], text=True).strip() == "transfuse-0.1.0"
         assert subprocess.check_output([str(bundle / "Contents/MacOS/transfuse-gui")], text=True).strip() == "transfuse-gui-0.1.0"
     else:
-        # Linux default is CLI-only (avoids broken libwgpu_native.so on servers/minimal desktops)
+        # Headless Linux (no DISPLAY/WAYLAND_DISPLAY/XDG_CURRENT_DESKTOP) defaults to CLI-only
+        for var in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"):
+            env1.pop(var, None)
         out = subprocess.check_output(
             ["sh", str(install_sh), "--base-url", base_url, "--dir", str(install_dir1)],
             env=env1,
@@ -162,10 +164,11 @@ def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
         assert not (xdg1 / "applications/transfuse.desktop").exists()
         assert subprocess.check_output([str(install_dir1 / "transfuse")], text=True).strip() == "transfuse-0.1.0"
 
-        # Passing --gui installs transfuse-gui + .desktop + hicolor icon.svg
+        # Linux desktop session (WAYLAND_DISPLAY set) installs CLI + GUI + .desktop + icon by default
+        env_desktop = dict(env1, WAYLAND_DISPLAY="wayland-0")
         out_gui = subprocess.check_output(
-            ["sh", str(install_sh), "--base-url", base_url, "--dir", str(install_dir1), "--gui"],
-            env=env1,
+            ["sh", str(install_sh), "--base-url", base_url, "--dir", str(install_dir1)],
+            env=env_desktop,
             text=True,
         )
         assert "transfuse.desktop" in out_gui, out_gui

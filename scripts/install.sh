@@ -41,8 +41,9 @@ Options:
   -h, --help          Show this help message
 
 Defaults:
-  macOS: installs CLI + GUI in ~/Applications/Transfuse.app (with ~/.local/bin/transfuse symlink)
-  Linux: installs CLI only by default; pass --gui for transfuse-gui + .desktop launcher
+  macOS:         installs CLI + GUI in ~/Applications/Transfuse.app (with ~/.local/bin/transfuse symlink)
+  Linux desktop: installs CLI + GUI + .desktop launcher (when DISPLAY/WAYLAND_DISPLAY/XDG_CURRENT_DESKTOP is set)
+  Linux server:  installs CLI only; pass --gui to also install transfuse-gui and a desktop launcher
 EOF
 }
 
@@ -442,7 +443,7 @@ need_cmd awk
 
 TARGET="$(detect_target)"
 if [ -z "$GUI_MODE" ]; then
-    if [ "$TARGET" = "macos-arm64" ]; then
+    if [ "$TARGET" = "macos-arm64" ] || [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${XDG_CURRENT_DESKTOP:-}" ]; then
         GUI_MODE="gui"
     else
         GUI_MODE="cli"
@@ -503,7 +504,7 @@ elif [ "$WANT_GUI" = "1" ]; then
 else
     printf '  - %s/transfuse\n' "$INSTALL_DIR"
     if [ "$TARGET" = "linux-x86_64" ] && [ -n "$GUI_PATH" ]; then
-        printf 'Tip: pass --gui to also install transfuse-gui and a desktop launcher (requires wgpu-native).\n'
+        printf 'Tip: pass --gui to also install transfuse-gui and a desktop launcher.\n'
     fi
 fi
 
