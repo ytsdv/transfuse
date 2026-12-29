@@ -16,5 +16,6 @@ curl -fsSL --retry 3 "https://github.com/gfx-rs/wgpu-native/releases/download/v2
 echo "$sha  $tmp/wgpu.zip" | sha256sum -c -
 unzip -q "$tmp/wgpu.zip" -d "$tmp"
 cp -R "$tmp/include/webgpu" /usr/local/include/
-install -m 755 "$tmp/lib/libwgpu_native.so" /usr/local/lib/
+install -Dm644 "$tmp/lib/libwgpu_native.a" /usr/local/lib/libwgpu_native.a
+rm -f /usr/local/lib/libwgpu_native.so*
 ldconfig

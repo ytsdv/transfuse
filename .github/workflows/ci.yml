@@ -73,6 +73,12 @@ jobs:
         if: matrix.package == 'headless'
         shell: bash
         run: |
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            sh -n scripts/install.sh
+            sh -n .github/linux-ui.sh
+            bash -n scripts/package-linux.sh
+            bash -n scripts/snap-all.sh
+          fi
           if python3 --version >/dev/null 2>&1; then
             python3 scripts/release.py verify-manifests
             python3 tests/test_installers.py
@@ -136,8 +142,28 @@ jobs:
         run: |
           OUT="transfuse-gui${{ runner.os == 'Windows' && '.exe' || '' }}"
           blood build --release transfuse.gui.main -o "$OUT"
-          if [ "$RUNNER_OS" = Linux ]; then ldd ./transfuse-gui | grep libwgpu_native; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            if ldd ./transfuse-gui | grep -i libwgpu_native; then
+              echo "transfuse-gui should link libwgpu_native statically" >&2
+              exit 1
+            fi
+          fi
           "./$OUT" --version --json
+          echo "Scenes:"
+          "./$OUT" --list-scenes
+          if [ "$RUNNER_OS" = Linux ]; then
+            "./$OUT" --snap "$RUNNER_TEMP/smoke.png" --scene skills --theme dark --scale 1
+            if [ ! -s "$RUNNER_TEMP/smoke.png" ]; then
+              echo "Smoke snapshot missing or empty: $RUNNER_TEMP/smoke.png" >&2
+              exit 1
+            fi
+            magic="$(od -An -tx1 -N8 "$RUNNER_TEMP/smoke.png" | tr -d ' \n')"
+            if [ "$magic" != "89504e470d0a1a0a" ]; then
+              echo "Smoke snapshot is not a valid PNG (magic: $magic)" >&2
+              exit 1
+            fi
+            echo "Verified smoke snapshot: $RUNNER_TEMP/smoke.png"
+          fi
       - name: Verify Windows desktop PE resources
         if: runner.os == 'Windows' && matrix.package == 'desktop'
         shell: pwsh

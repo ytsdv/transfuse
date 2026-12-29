@@ -152,6 +152,8 @@ jobs:
           blood lint
           OUT="transfuse${{ matrix.windows && '.exe' || '' }}"
           blood build --release transfuse.main -o "$OUT"
+          rm -f "$OUT.publish.lock"
+          if [ "$RUNNER_OS" = Linux ]; then strip "$OUT"; fi
           if [ "$RUNNER_OS" = Linux ]; then
             ldd ./transfuse | tee "$RUNNER_TEMP/dependencies"
             if grep -Ei 'wgpu|vulkan|wayland|harfbuzz|libxcb|libGL\.' "$RUNNER_TEMP/dependencies"; then exit 1; fi
@@ -208,9 +210,50 @@ jobs:
           blood lint
           OUT="transfuse-gui${{ matrix.windows && '.exe' || '' }}"
           blood build --release transfuse.gui.main -o "$OUT"
-          if [ "$RUNNER_OS" = Linux ]; then ldd ./transfuse-gui | grep libwgpu_native; fi
+          rm -f "$OUT.publish.lock"
+          if [ "$RUNNER_OS" = Linux ]; then strip "$OUT"; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            if ldd ./transfuse-gui | grep -i libwgpu_native; then
+              echo "transfuse-gui should link libwgpu_native statically" >&2
+              exit 1
+            fi
+          fi
           "./$OUT" --version --json
           mv "$OUT" "../release-stage/${{ matrix.target }}/$OUT"
+      - name: Bundle app-local vcruntime140.dll
+        if: matrix.windows
+        shell: pwsh
+        run: |
+          $dest = "release-stage/${{ matrix.target }}/vcruntime140.dll"
+          $candidates = @()
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsRoots = & $vswhere -all -products * -property installationPath 2>$null
+            foreach ($root in $vsRoots) {
+              if (-not $root) { continue }
+              $redist = Join-Path $root "VC\Redist\MSVC"
+              if (Test-Path $redist) {
+                $candidates += Get-ChildItem -Path $redist -Recurse -Filter "vcruntime140.dll" -File -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match '\\x64\\' } |
+                  Sort-Object FullName -Descending |
+                  ForEach-Object { $_.FullName }
+              }
+            }
+          }
+          $candidates += "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll"
+          $candidates += "$env:WINDIR\System32\vcruntime140.dll"
+          $src = $null
+          foreach ($candidate in $candidates) {
+            $items = @(Get-Item -Path $candidate -ErrorAction SilentlyContinue)
+            if ($items.Count -gt 0) {
+              $src = $items[0].FullName
+              break
+            }
+          }
+          if (-not $src) { throw "Could not locate x64 vcruntime140.dll" }
+          Copy-Item -Force $src $dest
+          if (!(Test-Path $dest)) { throw "Failed to copy vcruntime140.dll to $dest" }
+          Write-Host "Bundled vcruntime140.dll from $src -> $dest"
       - name: Verify Windows desktop PE resources
         if: matrix.windows && matrix.desktop
         shell: pwsh
@@ -255,8 +298,13 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           tar -czf "binaries-$TARGET.tar.gz" -C "release-stage/$TARGET" .
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "binaries-$TARGET.tar.gz" > "binaries-$TARGET.tar.gz.sha256"
+          else
+            shasum -a 256 "binaries-$TARGET.tar.gz" > "binaries-$TARGET.tar.gz.sha256"
+          fi
           for attempt in 1 2 3; do
-            if gh release upload "$STAGE_TAG" "binaries-$TARGET.tar.gz" --clobber; then
+            if gh release upload "$STAGE_TAG" "binaries-$TARGET.tar.gz" "binaries-$TARGET.tar.gz.sha256" --clobber; then
               exit 0
             fi
             sleep $((attempt * 5))
@@ -276,12 +324,25 @@ jobs:
           STAGE_TAG: ${{ needs.preflight.outputs.stage_tag }}
         run: |
           mkdir -p staged-archives staged
-          gh release download "$STAGE_TAG" --pattern "binaries-*.tar.gz" --dir staged-archives
+          gh release download "$STAGE_TAG" --pattern "binaries-*.tar.gz*" --dir staged-archives
+          verified=0
           for arc in staged-archives/binaries-*.tar.gz; do
+            [ -f "$arc" ] || continue
+            verified=1
+            sum="$arc.sha256"
+            if [ ! -f "$sum" ]; then
+              echo "Missing checksum file $sum for $(basename "$arc")" >&2
+              exit 1
+            fi
+            (cd staged-archives && sha256sum -c "$(basename "$sum")")
             base="$(basename "$arc" .tar.gz)"
             mkdir -p "staged/$base"
             tar -xzf "$arc" -C "staged/$base"
           done
+          if [ "$verified" -ne 1 ]; then
+            echo "No target binary archives downloaded from $STAGE_TAG" >&2
+            exit 1
+          fi
           ls -la staged staged/binaries-*
       - name: Load signing key from 1Password
         uses: 1password/load-secrets-action@55bb48c218ea7595f76ba4566718d9d09d9ab9c8 # v5.0.2
@@ -297,11 +358,15 @@ jobs:
         run: |
           for dir in staged/binaries-*; do
             target="${dir#staged/binaries-}"
+            extra_args=()
             if [[ "$target" == windows-* ]]; then
               cli="$dir/transfuse.exe"
               gui_args=()
               if [ -f "$dir/transfuse-gui.exe" ]; then
                 gui_args=(--gui "$dir/transfuse-gui.exe")
+              fi
+              if [ -f "$dir/vcruntime140.dll" ]; then
+                extra_args=(--extra-file "$dir/vcruntime140.dll")
               fi
             else
               cli="$dir/transfuse"
@@ -318,6 +383,7 @@ jobs:
               --target "$target" \
               --cli "$cli" \
               "${gui_args[@]}" \
+              "${extra_args[@]}" \
               --base-url "$UPDATE_BASE_URL"
           done
           PROMOTE_ARGS=()

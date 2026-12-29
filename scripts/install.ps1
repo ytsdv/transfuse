@@ -71,6 +71,49 @@ $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("transfuse-install-" + [
 New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
+function Install-VcRuntime {
+    param(
+        [string]$SourceDir
+    )
+    $vcSrc = Join-Path $SourceDir 'vcruntime140.dll'
+    if (-not (Test-Path $vcSrc)) {
+        return
+    }
+    $vcDest = Join-Path $InstallDir 'vcruntime140.dll'
+    $suffix = [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $vcStaging = Join-Path $InstallDir ".vcruntime140.dll.new.$PID.$suffix"
+    $vcBackup = "$vcDest.old-$PID-$suffix"
+    try {
+        if (Test-Path $vcDest) {
+            $srcHash = (Get-FileHash -Path $vcSrc -Algorithm SHA256).Hash
+            $dstHash = (Get-FileHash -Path $vcDest -Algorithm SHA256).Hash
+            if ($srcHash -eq $dstHash) {
+                return
+            }
+        }
+        Copy-Item -Path $vcSrc -Destination $vcStaging -Force
+        $hadExisting = Test-Path $vcDest
+        if ($hadExisting) {
+            Move-Item -Path $vcDest -Destination $vcBackup -Force
+        }
+        try {
+            Move-Item -Path $vcStaging -Destination $vcDest -Force
+        } catch {
+            Remove-Item -Path $vcStaging -Force -ErrorAction SilentlyContinue
+            if ($hadExisting -and (Test-Path $vcBackup) -and -not (Test-Path $vcDest)) {
+                Move-Item -Path $vcBackup -Destination $vcDest -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+        if ($hadExisting) {
+            Remove-Item -Path $vcBackup -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        Remove-Item -Path $vcStaging -Force -ErrorAction SilentlyContinue
+        Write-Warning "Could not update vcruntime140.dll (it may be in use by a running process): $_"
+    }
+}
+
 function Install-Archive {
     param(
         [string]$RelPath,
@@ -126,6 +169,8 @@ function Install-Archive {
     if ($hadExisting) {
         Remove-Item -Path $backup -Force -ErrorAction SilentlyContinue
     }
+
+    Install-VcRuntime -SourceDir $extractDir
 }
 
 function Write-UninstallRegistration {
@@ -169,7 +214,9 @@ Start-Sleep -Milliseconds 500
 
 if (Test-Path `$installDir) {
     Get-ChildItem -Path `$installDir -Force -ErrorAction SilentlyContinue | Where-Object {
-        `$_.Name -like 'transfuse*.exe*' -or `$_.Name -like '.transfuse*'
+        `$_.Name -like 'transfuse*.exe*' -or `$_.Name -like '.transfuse*' -or
+        `$_.Name -like 'vcruntime140.dll' -or `$_.Name -like 'vcruntime140.dll.old-*' -or
+        `$_.Name -like '.vcruntime*' -or `$_.Name -like '*.old-*'
     } | Remove-Item -Force -ErrorAction SilentlyContinue
     if (-not (Get-ChildItem -Path `$installDir -Force -ErrorAction SilentlyContinue)) {
         Remove-Item -Path `$installDir -Force -ErrorAction SilentlyContinue

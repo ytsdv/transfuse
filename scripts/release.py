@@ -170,7 +170,12 @@ def make_tar_gz(binary_path: Path, archive_name: str, out_path: Path) -> tuple[i
     return len(archive_bytes), hashlib.sha256(archive_bytes).hexdigest()
 
 
-def make_zip(binary_path: Path, archive_name: str, out_path: Path) -> tuple[int, str]:
+def make_zip(
+    binary_path: Path,
+    archive_name: str,
+    out_path: Path,
+    extra_files: list[Path] | None = None,
+) -> tuple[int, str]:
     data = binary_path.read_bytes()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -178,6 +183,22 @@ def make_zip(binary_path: Path, archive_name: str, out_path: Path) -> tuple[int,
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o100755 << 16
         zf.writestr(info, data)
+        seen_names = {archive_name}
+        for extra_path in extra_files or ():
+            extra_path = Path(extra_path)
+            if extra_path.is_symlink() or not extra_path.is_file():
+                raise SystemExit(f"Missing or invalid extra file: {extra_path}")
+            extra_name = extra_path.name
+            if not extra_name:
+                raise SystemExit(f"Invalid extra file path: {extra_path}")
+            if extra_name in seen_names:
+                raise SystemExit(f"Duplicate archive entry name: {extra_name}")
+            seen_names.add(extra_name)
+            extra_info = zipfile.ZipInfo(filename=extra_name, date_time=(1980, 1, 1, 0, 0, 0))
+            extra_info.compress_type = zipfile.ZIP_DEFLATED
+            extra_mode = 0o100755 if extra_name.lower().endswith(".exe") else 0o100644
+            extra_info.external_attr = extra_mode << 16
+            zf.writestr(extra_info, extra_path.read_bytes())
     archive_bytes = buf.getvalue()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(archive_bytes)
@@ -325,6 +346,81 @@ def cmd_verify_manifests(args):
     print(f"Verified version {expected}, Windows/macOS icons, and installer asset hashes across {args.version_file}, {', '.join(manifests)}.")
 
 
+def bump_version(version: str, bump: str) -> str:
+    core = version.split("-", 1)[0]
+    parts = core.split(".")
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        raise SystemExit(f"Cannot bump non-numeric semver version: {version!r}")
+    major, minor, patch = (int(part) for part in parts)
+    if bump == "major":
+        return f"{major + 1}.0.0"
+    if bump == "minor":
+        return f"{major}.{minor + 1}.0"
+    if bump == "patch":
+        return f"{major}.{minor}.{patch + 1}"
+    raise SystemExit(f"Unsupported bump level: {bump!r}")
+
+
+def update_version_file(path: Path, version: str):
+    if not path.is_file():
+        raise SystemExit(f"Missing version file: {path}")
+    text = path.read_text(encoding="utf-8")
+    updated, count = re.subn(
+        r'(?m)(pub const APP_VERSION:\s*str\s*=\s*")([^"]*)(")',
+        lambda m: f"{m.group(1)}{version}{m.group(3)}",
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise SystemExit(f"Could not find APP_VERSION in {path}")
+    path.write_text(updated, encoding="utf-8")
+
+
+def update_package_manifest(path: Path, version: str):
+    if not path.is_file():
+        raise SystemExit(f"Missing package manifest: {path}")
+    text = path.read_text(encoding="utf-8")
+    updated, count = re.subn(
+        r'(?m)^(\s*version:\s*")([^"]*)(")',
+        lambda m: f"{m.group(1)}{version}{m.group(3)}",
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise SystemExit(f"Could not find version in {path}")
+    path.write_text(updated, encoding="utf-8")
+
+
+def cmd_set_version(args):
+    version_file = Path(args.version_file)
+    manifests = args.manifests if args.manifests else list(DEFAULT_MANIFESTS)
+    if args.bump and args.version:
+        raise SystemExit("Pass either an explicit version or --bump, not both.")
+    if args.bump:
+        if not version_file.is_file():
+            raise SystemExit(f"Missing version file: {version_file}")
+        text = version_file.read_text(encoding="utf-8")
+        m_ver = re.search(r'pub const APP_VERSION:\s*str\s*=\s*"([^"]*)"', text)
+        if not m_ver:
+            raise SystemExit(f"Could not find APP_VERSION in {version_file}")
+        version = bump_version(validate_version(m_ver.group(1)), args.bump)
+    elif args.version:
+        version = validate_version(args.version)
+    else:
+        raise SystemExit("Provide a version (X.Y.Z) or --bump patch|minor|major.")
+
+    update_version_file(version_file, version)
+    for raw_path in manifests:
+        update_package_manifest(Path(raw_path), version)
+    verify_package_manifests(manifests, version)
+
+    text = version_file.read_text(encoding="utf-8")
+    m_ver = re.search(r'pub const APP_VERSION:\s*str\s*=\s*"([^"]*)"', text)
+    if not m_ver or m_ver.group(1) != version:
+        raise SystemExit(f"APP_VERSION mismatch after update in {version_file}")
+    print(f"Updated version to {version} in {version_file}, {', '.join(manifests)}.")
+
+
 def cmd_verify_source(args):
     version = validate_version(args.version)
     seed = load_seed_arg(args.key)
@@ -375,11 +471,18 @@ def cmd_package(args):
     if args.verify_binary:
         verify_binary_version(cli_path, version, args.target, is_gui=False)
 
+    extra_files = [Path(p) for p in (getattr(args, "extra_file", None) or [])]
+    if extra_files and not is_win:
+        raise SystemExit("--extra-file is only supported for windows-* (zip) targets.")
+
     ext = "zip" if is_win else "tar.gz"
     pack = make_zip if is_win else make_tar_gz
 
     cli_rel = f"releases/v{version}/transfuse-{args.target}.{ext}"
-    cli_size, cli_sha = pack(cli_path, cli_bin, out_root / cli_rel)
+    if is_win:
+        cli_size, cli_sha = make_zip(cli_path, cli_bin, out_root / cli_rel, extra_files)
+    else:
+        cli_size, cli_sha = make_tar_gz(cli_path, cli_bin, out_root / cli_rel)
     target_entry = {
         "cli": {"path": cli_rel, "size": cli_size, "sha256": cli_sha}
     }
@@ -473,6 +576,13 @@ def main():
     p_ver.add_argument("--manifests", nargs="*", default=None, help="Package manifests to check (default: package.blood gui/package.blood)")
     p_ver.set_defaults(func=cmd_verify_source)
 
+    p_set = sub.add_parser("set-version", help="Update version.blood and package manifests in lockstep")
+    p_set.add_argument("version", nargs="?", default="", help="New semver version (e.g. 0.1.5)")
+    p_set.add_argument("--bump", choices=("patch", "minor", "major"), default="", help="Increment current version from version.blood")
+    p_set.add_argument("--version-file", default="gui/client/src/version.blood")
+    p_set.add_argument("--manifests", nargs="*", default=None, help="Package manifests to update (default: package.blood gui/package.blood)")
+    p_set.set_defaults(func=cmd_set_version)
+
     p_pkg = sub.add_parser("package", help="Package binaries and sign release manifests")
     p_pkg.add_argument("--version", required=True, help="Release semver (e.g. 0.1.0)")
     p_pkg.add_argument("--key", default="", help="Ed25519 private seed file (or omit to read RELEASE_SIGNING_KEY)")
@@ -480,6 +590,13 @@ def main():
     p_pkg.add_argument("--target", required=True, help="Target triple (e.g. linux-x86_64, macos-arm64)")
     p_pkg.add_argument("--cli", required=True, help="Path to built transfuse binary")
     p_pkg.add_argument("--gui", default="", help="Optional path to built transfuse-gui binary")
+    p_pkg.add_argument(
+        "--extra-file",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Extra file to place at the root of the CLI .zip (Windows targets only; repeatable, e.g. vcruntime140.dll)",
+    )
     p_pkg.add_argument("--base-url", default="https://transfuse-releases.dstyv.lol")
     p_pkg.add_argument("--notes-url", default="")
     p_pkg.add_argument("--verify-binary", action="store_true", help="Run the built binary to verify version and target")

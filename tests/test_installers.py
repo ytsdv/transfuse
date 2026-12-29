@@ -95,6 +95,25 @@ def start_server(directory: Path):
     return httpd, f"http://127.0.0.1:{port}"
 
 
+def test_packaging_scripts():
+    for shell, script in (
+        ("sh", ROOT / "scripts/install.sh"),
+        ("bash", ROOT / "scripts/package-linux.sh"),
+        ("sh", ROOT / ".github/linux-ui.sh"),
+    ):
+        subprocess.run([shell, "-n", str(script)], check=True)
+
+    package_script = ROOT / "scripts/package-linux.sh"
+    assert os.access(package_script, os.X_OK), "scripts/package-linux.sh must be executable"
+    if os.name == "nt":
+        help_cmd = ["bash", str(package_script), "--help"]
+    else:
+        help_cmd = [str(package_script), "--help"]
+    help_out = subprocess.check_output(help_cmd, text=True)
+    assert "Usage:" in help_out and "--formats" in help_out, help_out
+    print("ok: packaging scripts syntax and help passed")
+
+
 def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
     install_sh = ROOT / "scripts/install.sh"
 
@@ -154,7 +173,7 @@ def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
         assert (install_dir1 / "transfuse-gui").is_file()
         assert subprocess.check_output([str(install_dir1 / "transfuse-gui")], text=True).strip() == "transfuse-gui-0.1.0"
         desktop = (xdg1 / "applications/transfuse.desktop").read_text(encoding="utf-8")
-        assert "StartupWMClass=Transfuse-gui" in desktop and "Icon=transfuse" in desktop
+        assert "StartupWMClass=transfuse" in desktop and "Icon=transfuse" in desktop
         assert (xdg1 / "icons/hicolor/scalable/apps/transfuse.svg").is_file()
 
     zshrc = (home1 / ".zshrc").read_text(encoding="utf-8")
@@ -323,6 +342,7 @@ def test_windows(work: Path, base_url: str, feed_dir: Path, target: str):
 
 
 def main():
+    test_packaging_scripts()
     target = detect_target()
     with tempfile.TemporaryDirectory(prefix="transfuse-inst-test-") as td:
         work = Path(td)
