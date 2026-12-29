@@ -1,0 +1,405 @@
+/// Self-contained headless screenshot module (`--snap`, `--scene`, `--theme`, `--list-scenes`).
+/// Removable as a single file (+ one hook line in `main.blood`) once Blood's `ui` package ships
+/// native snapshot CLI flags.
+namespace transfuse.gui
+
+const SNAP_SCENES: [str; 11] = [
+    "skills",
+    "agents",
+    "agents-drift",
+    "machines",
+    "sync",
+    "settings",
+    "review",
+    "app-update",
+    "app-update-mismatch",
+    "palette",
+    "onboarding",
+]
+
+struct SnapOpts {
+    list: bool = false,
+    out: str = "",
+    scene: str = "skills",
+    theme: ui.tokens.Theme = .Dark,
+    width: f32 = 1120.0,
+    height: f32 = 720.0,
+    scale: ui.BackingScale = .Retina2x,
+}
+
+fn parse_pos_f32(raw: str) -> Option<f32> {
+    let n = 0u64
+    let trimmed = raw.trim()
+    if trimmed == "" || trimmed.len() > 5 { return .None }
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n < 320 || n > 4096 { return .None }
+    .Some(n.to_f32())
+}
+
+fn snap_next_arg(args: Vec<str>, i: u64, flag: str) -> (Option<str>, u64) {
+    let cur = args[i]
+    let eq = "$flag="
+    if cur.starts_with(eq) {
+        return (.Some(cur.strip_prefix(eq) ?? ""), i)
+    }
+    if cur == flag && i + 1 < args.len() {
+        return (.Some(args[i + 1].clone()), i + 1)
+    }
+    (.None, i)
+}
+
+fn parse_snap_args(args: Vec<str>) -> Result<Option<SnapOpts>, str> {
+    let opts = SnapOpts {}
+    let active = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--list-scenes" {
+            opts.list = true
+            active = true
+        } else if a == "--snap" || a.starts_with("--snap=") {
+            let (val, next) = snap_next_arg(args, i, "--snap")
+            let .Some(path) = val else { return .Err("Missing path for --snap.") }
+            if path.trim() == "" { return .Err("Missing path for --snap.") }
+            opts.out = path
+            i = next
+            active = true
+        } else if a == "--scene" || a.starts_with("--scene=") {
+            let (val, next) = snap_next_arg(args, i, "--scene")
+            let .Some(name) = val else { return .Err("Missing value for --scene.") }
+            opts.scene = name
+            i = next
+            active = true
+        } else if a == "--theme" || a.starts_with("--theme=") {
+            let (val, next) = snap_next_arg(args, i, "--theme")
+            let .Some(mode) = val else { return .Err("Missing value for --theme.") }
+            let low = mode.lower()
+            if low == "dark" { opts.theme = .Dark }
+            else if low == "light" { opts.theme = .Light }
+            else { return .Err("Unknown --theme '$mode' (expected dark or light).") }
+            i = next
+        } else if a == "--width" || a.starts_with("--width=") {
+            let (val, next) = snap_next_arg(args, i, "--width")
+            let .Some(raw) = val else { return .Err("Missing value for --width.") }
+            let .Some(w) = parse_pos_f32(raw) else { return .Err("Invalid --width '$raw' (expected 320..4096).") }
+            opts.width = w
+            i = next
+        } else if a == "--height" || a.starts_with("--height=") {
+            let (val, next) = snap_next_arg(args, i, "--height")
+            let .Some(raw) = val else { return .Err("Missing value for --height.") }
+            let .Some(h) = parse_pos_f32(raw) else { return .Err("Invalid --height '$raw' (expected 320..4096).") }
+            opts.height = h
+            i = next
+        } else if a == "--scale" || a.starts_with("--scale=") {
+            let (val, next) = snap_next_arg(args, i, "--scale")
+            let .Some(raw) = val else { return .Err("Missing value for --scale.") }
+            if raw == "1" || raw == "1x" { opts.scale = .Scale1x }
+            else if raw == "2" || raw == "2x" { opts.scale = .Retina2x }
+            else { return .Err("Invalid --scale '$raw' (expected 1 or 2).") }
+            i = next
+        }
+        i += 1
+    }
+    if !active { return .Ok(.None) }
+    if !opts.list && opts.out == "" {
+        return .Err("Pass --snap <path.png> (or --list-scenes).")
+    }
+    if !opts.list && !snap_scene_known(opts.scene) {
+        return .Err("Unknown scene '${opts.scene}'. Run --list-scenes to see valid names.")
+    }
+    .Ok(.Some(opts))
+}
+
+fn snap_scene_known(name: str) -> bool {
+    for s in SNAP_SCENES { if s == name { return true } }
+    false
+}
+
+fn snap_base_app(theme: ui.tokens.Theme, width: f32) -> App {
+    let c = transfuse.client.Connection { prefix: "snap" }
+    c.wire.fd = 1
+    c.view.session = transfuse.SessionRow {
+        state: "ready",
+        hub: "https://transfuse.dstyv.lol",
+        machine_id: "m-win",
+        name: .Some("DESKTOP-SGH4O35"),
+    }
+    c.view.sync.transport = "sse"
+    c.view.sync.seq = 42
+    c.view.skills.push(transfuse.SkillRow {
+        id: "code-review", slug: "code-review", kind: "upstream", title: "Code Review",
+        description: .Some("Structured PR review checklist for correctness and regressions."),
+        source_kind: .Some("git"), source: .Some("https://github.com/team/agent-skills"),
+        version: .Some("a41b9c2"), rev: 3, applied: true, enabled: true,
+        update: .Some("f09c31d"), error: .None,
+    })
+    c.view.skills.push(transfuse.SkillRow {
+        id: "grill-me", slug: "grill-me", kind: "custom", title: "Grill Me",
+        description: .Some("Interactive design interview before implementation."),
+        source_kind: .None, source: .None, version: .None,
+        rev: 2, applied: true, enabled: true, update: .None, error: .None,
+    })
+    c.view.skills.push(transfuse.SkillRow {
+        id: "cc-plugin-you-should-know", slug: "cc-plugin-you-should-know", kind: "claude_plugin",
+        title: "You Should Know",
+        description: .Some("Long-named Claude plugin skill for verifying truncation and layout."),
+        source_kind: .Some("claude-plugin"), source: .Some("marketplace"),
+        version: .Some("1.4.0"), rev: 1, applied: false, enabled: false, update: .None, error: .None,
+    })
+    c.view.targets.push(transfuse.TargetRow {
+        id: "codex", name: "Codex CLI", path: "C:\\Users\\tim\\.codex\\AGENTS.md",
+        detected: true, format: "markdown", max_bytes: 32768, bytes: 1842,
+        shadow: false, drift: false, disk_hash: "disk-1", backup: .None,
+    })
+    c.view.targets.push(transfuse.TargetRow {
+        id: "claude", name: "Claude Code", path: "C:\\Users\\tim\\.claude\\CLAUDE.md",
+        detected: true, format: "markdown", max_bytes: 32768, bytes: 1842,
+        shadow: false, drift: false, disk_hash: "disk-2", backup: .None,
+    })
+    c.view.machines.push(transfuse.Presence {
+        id: "m-win", name: "DESKTOP-SGH4O35", os: "windows", arch: "x86_64",
+        last_seen: 1000, last_seq: 42, online: true, revoked_at: .None,
+    })
+    c.view.machines.push(transfuse.Presence {
+        id: "m-mac", name: "macbook-pro", os: "macos", arch: "arm64",
+        last_seen: 940, last_seq: 42, online: true, revoked_at: .None,
+    })
+    c.view.machines.push(transfuse.Presence {
+        id: "m-srv", name: "homelab-vps", os: "linux", arch: "x86_64",
+        last_seen: 640, last_seq: 40, online: false, revoked_at: .None,
+    })
+    c.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "m-win", skill_id: "code-review", enabled: true })
+    c.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "m-mac", skill_id: "code-review", enabled: true })
+    c.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "m-srv", skill_id: "code-review", enabled: false })
+    c.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "m-win", skill_id: "grill-me", enabled: true })
+    c.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "m-mac", skill_id: "grill-me", enabled: true })
+    c.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "m-srv", skill_id: "grill-me", enabled: true })
+    c.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "m-win", skill_id: "cc-plugin-you-should-know", enabled: false })
+    c.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "m-mac", skill_id: "cc-plugin-you-should-know", enabled: true })
+    c.view.machine_toggles.push(transfuse.MachineSwitch { machine_id: "m-srv", skill_id: "cc-plugin-you-should-know", enabled: false })
+    let s = App {
+        conn: c,
+        skin: Skin.of(theme),
+        width,
+        reduced: true,
+        root: "C:\\Users\\tim\\.config\\transfuse",
+        name: "DESKTOP-SGH4O35",
+        now: 1000,
+        storage: "OS Keychain",
+        default_editor: "code --wait",
+        daemon_version: transfuse.APP_VERSION,
+        selected: "code-review",
+        machine: "m-win",
+        base: Draft { text: "# Shared instructions\n\nPrefer concise responses.\n", saved: "# Shared instructions\n\nPrefer concise responses.\n", stamp: "4" },
+        local: Draft { text: "# Local notes\n\nWindows workstation paths.\n", saved: "# Local notes\n\nWindows workstation paths.\n", stamp: "local-1" },
+    }
+    s.preview = std.json.Value.parse(
+        r##"{"target":"codex","text":"# Shared instructions\n\nPrefer concise responses.\n\n# Local notes\n\nWindows workstation paths.\n","segments":{"header_lines":0,"base_lines":3,"local_lines":3}}"##
+    ) ?? .Null
+    s
+}
+
+fn snap_build_scene(scene: str, theme: ui.tokens.Theme, width: f32) -> App {
+    let s = snap_base_app(theme, width)
+    match scene {
+        "skills" => {
+            s.tab = .Skills
+        },
+        "agents" => {
+            s.tab = .Agents
+        },
+        "agents-drift" => {
+            s.tab = .Agents
+            s.conn.view.targets[0].drift = true
+            s.drift = std.json.Value.parse(r#"{"hunks":[{"a_len":1,"b_len":2}]}"#) ?? .Null
+        },
+        "machines" => {
+            s.tab = .Machines
+            s.conn.view.approvals.push(transfuse.Approval {
+                id: "pair-1", code: "K7M4-9P2X", name: "work-laptop",
+                os: "macos", arch: "arm64", expires_at: 1245,
+            })
+        },
+        "sync" => {
+            s.tab = .Sync
+            s.conn.view.conflicts.push(transfuse.ConflictRow {
+                id: "c-1", kind: "doc", entity_id: "agents-base",
+                base_rev: 3, head_rev_at_detect: 4, author: "m-mac", created_seq: 42,
+            })
+            s.conn.view.outbox.push(transfuse.OutboxRow {
+                op_id: "op-1", subject: "/skills/code-review", action: "skills.setEnabled",
+                state: "failed", attempts: .Some(1), next_retry: .None, error: .Some("503 Service Unavailable"),
+            })
+        },
+        "settings" => {
+            s.tab = .Settings
+            s.conn.view.app_update = transfuse.AppUpdateRow {
+                state: "available", policy: "notify", install_on_quit: false,
+                current_version: transfuse.APP_VERSION, latest_version: .Some("0.2.0"),
+                notes_url: .Some("https://github.com/ytsdv/transfuse/releases/tag/v0.2.0"),
+                install_method: "self",
+            }
+        },
+        "review" => {
+            s.tab = .Skills
+            let items: [(str, str, str); 8] = [
+                ("cc-plugin-verbs", "claude-plugin", ""),
+                ("cc-plugin-you-should-know-extra-long-name", "claude-plugin", ""),
+                ("code-review", "vercel-skills", "C:\\Users\\tim/.agents/skills/code-review"),
+                ("codebase-design", "vercel-skills", "C:\\Users\\tim/.agents/skills/codebase-design"),
+                ("diagnosing-bugs", "vercel-skills", "C:\\Users\\tim/.agents/skills/diagnosing-bugs"),
+                ("find-skills", "vercel-skills", "C:\\Users\\tim/.agents/skills/find-skills"),
+                ("grill-me", "vercel-skills", "C:\\Users\\tim/.agents/skills/grill-me"),
+                ("grill-with-docs", "vercel-skills", "C:\\Users\\tim/.agents/skills/grill-with-docs"),
+            ]
+            for i in 0..items.len() {
+                let (slug, kind, path) = items[i]
+                s.conn.view.discoveries.push(transfuse.Discovery {
+                    id: "d$i", slug: slug.clone(), source_kind: kind.clone(),
+                    source: "", plugin_id: "", path: path.clone(), fingerprint: "fp-$i",
+                })
+            }
+            s.panel = "review"
+        },
+        "app-update" => {
+            s.tab = .Skills
+            s.conn.view.app_update = transfuse.AppUpdateRow {
+                state: "available", policy: "notify", install_on_quit: false,
+                current_version: transfuse.APP_VERSION, latest_version: .Some("0.2.0"),
+                notes_url: .Some("https://github.com/ytsdv/transfuse/releases/tag/v0.2.0"),
+                install_method: "self",
+            }
+            s.panel = "app_update"
+        },
+        "app-update-mismatch" => {
+            s.tab = .Skills
+            s.daemon_version = "0.1.1"
+            s.conn.view.app_update = transfuse.AppUpdateRow {
+                state: "available", policy: "notify", install_on_quit: false,
+                current_version: "0.1.1", latest_version: .Some(transfuse.APP_VERSION),
+                install_method: "readonly",
+            }
+            s.panel = "app_update"
+        },
+        "palette" => {
+            s.tab = .Skills
+            s.panel = "palette"
+            s.search.set("rev")
+        },
+        "onboarding" => {
+            s.conn.view.session.state = "signed_out"
+            s.step = "hub"
+            s.hub.set("https://transfuse.dstyv.lol")
+        },
+        _ => {},
+    }
+    s
+}
+
+fn snap_window(s: App, mut sh: ui.app.Shell<WinId, Msg>, w: f32, h: f32) {
+    sh.window_with(.Main, "transfuse", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(w, h),
+            min: .Some(ui.app.Size.new(w, h)),
+            close: .Close,
+            toolbar: .None,
+        },
+        theme: s.skin.mode,
+        motion: .Instant,
+    })
+}
+
+fn snap_render(opts: SnapOpts) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let runner = ui.app.Runner.open_headless<WinId, Msg>(opts.scale)
+    defer runner.close()
+    runner.set_idle_wait_ms(0)
+    let s = snap_build_scene(opts.scene, opts.theme, opts.width)
+    let w = opts.width
+    let h = opts.height
+    if !runner.next(mut s, { app, mut sh => snap_window(app, mut sh, w, h) }, draw, update) {
+        std.sys.Stdio.eprintln("Failed to open headless render surface (native UI host unavailable on this machine).")
+        return 1
+    }
+    runner.invalidate(.Main)
+    let _ = runner.next(mut s, { app, mut sh => snap_window(app, mut sh, w, h) }, draw, update)
+    let saved = false
+    let _ = runner.with_window(.Main) { mut win => saved = win.screenshot(opts.out) }
+    if !saved {
+        std.sys.Stdio.eprintln("Failed to write screenshot to ${opts.out}.")
+        return 1
+    }
+    if (try std.sys.Stdio.write_out("${opts.out}\n")) is .Err(_) {}
+    0
+}
+
+/// Entry point called from `main.blood`. Returns `.Some(exit_code)` when a snapshot CLI flag
+/// was handled, or `.None` to continue normal desktop startup.
+fn snap_cli(args: Vec<str>) -> Option<u8> needs { ui.WindowHost, std.sys.Stdio } {
+    match parse_snap_args(args) {
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            .Some(2)
+        },
+        .Ok(.None) => .None,
+        .Ok(.Some(opts)) => {
+            if opts.list {
+                for name in SNAP_SCENES {
+                    if (try std.sys.Stdio.write_out("$name\n")) is .Err(_) {}
+                }
+                return .Some(0)
+            }
+            .Some(snap_render(opts))
+        },
+    }
+}
+
+test "snap argument parsing handles flags and rejects invalid inputs" {
+    assert parse_snap_args([]) is .Ok(.None)
+    assert parse_snap_args(["--list-scenes"]) is .Ok(.Some(_))
+    let .Ok(.Some(opts)) = parse_snap_args([
+        "--snap", "out.png", "--scene=review", "--theme", "light", "--width", "1240", "--height=800", "--scale", "1"
+    ]) else { assert false; return }
+    assert !opts.list && opts.out == "out.png" && opts.scene == "review"
+    assert opts.theme is .Light && opts.width == 1240.0 && opts.height == 800.0 && opts.scale is .Scale1x
+    assert parse_snap_args(["--snap", "out.png", "--scene", "bogus"]) is .Err(_)
+    assert parse_snap_args(["--snap", "out.png", "--theme", "sepia"]) is .Err(_)
+    assert parse_snap_args(["--scene", "skills"]) is .Err(_)
+}
+
+test "all snap scenes pass layout lint in both themes" {
+    provide { std.sys.Host } {
+        let sh = ui.FakeShell {}
+        let errors = 0u64
+        for mode in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+            for name in SNAP_SCENES {
+                let s = snap_build_scene(name, mode, 1120.0)
+                let w = ui.Scene.open<Msg>(256, 1120.0, 720.0)
+                w.prefer(.Instant)
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, scene_draw)
+                let root = ui.Id.root().child("root")
+                let frame = root.child("shell").child("body")
+                let hits: Vec<ui.Id> = []
+                for r in s.conn.view.skills {
+                    hits.push(frame.child("skills").child("rows").child(r.id).child("enabled").child("hit"))
+                    hits.push(frame.child("machine_inspector").child("detail").child("skill-${r.id}").child("toggle").child("hit"))
+                }
+                hits.push(frame.child("inspector").child("detail").child("header").child("toggle").child("hit"))
+                for m in s.conn.view.machines {
+                    hits.push(frame.child("inspector").child("detail").child("machine-${m.id}").child("toggle").child("hit"))
+                }
+                for f in ui.lint_layout(w, .{ theme: mode, check_viewport_read: true }) {
+                    let node = w.slab.v.decl.id[f.node.to_u64()]
+                    if f.rule is .ContentOverflow && hits.contains(node) { continue }
+                    let text = node_text(w, node)
+                    std.sys.Stdio.eprintln("snap $name ${f.rule.slug()} ${f.node}: ${f.detail} [$text]")
+                    errors += 1
+                }
+            }
+        }
+        assert errors == 0
+    }
+}

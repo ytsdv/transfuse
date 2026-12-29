@@ -311,6 +311,7 @@ pub fn main() -> u8 {
             if (try std.sys.Stdio.write_out("$line\n")) is .Err(_) {}
             return 0
         }
+        if snap_cli(args) is .Some(code) { return code }
         let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
         if home == "" { std.sys.Stdio.eprintln("Missing home directory."); return 1 }
         try { run("$home/.config/transfuse")? } catch { _ => { std.sys.Stdio.eprintln("Cannot open the local configuration."); 1 } }
