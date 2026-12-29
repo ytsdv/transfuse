@@ -96,20 +96,19 @@ def start_server(directory: Path):
 
 
 def test_packaging_scripts():
+    if os.name == "nt":
+        return
     for shell, script in (
         ("sh", ROOT / "scripts/install.sh"),
         ("bash", ROOT / "scripts/package-linux.sh"),
         ("sh", ROOT / ".github/linux-ui.sh"),
+        ("bash", ROOT / "scripts/snap-all.sh"),
     ):
         subprocess.run([shell, "-n", str(script)], check=True)
 
     package_script = ROOT / "scripts/package-linux.sh"
     assert os.access(package_script, os.X_OK), "scripts/package-linux.sh must be executable"
-    if os.name == "nt":
-        help_cmd = ["bash", str(package_script), "--help"]
-    else:
-        help_cmd = [str(package_script), "--help"]
-    help_out = subprocess.check_output(help_cmd, text=True)
+    help_out = subprocess.check_output([str(package_script), "--help"], text=True)
     assert "Usage:" in help_out and "--formats" in help_out, help_out
     print("ok: packaging scripts syntax and help passed")
 

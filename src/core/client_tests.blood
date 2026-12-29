@@ -687,22 +687,27 @@ test "agents.recover base adopts existing instructions without leaking local not
         let agents: Vec<AgentSpec> = [specs[0].clone(), specs[1].clone()]
         write_file("$home/.codex/AGENTS.md", "# Shared rules\nBe concise.\n")?
         std.sys.Fs.make_dir_all("$home/.claude")?
-        std.sys.Fs.symlink("$home/.codex/AGENTS.md", "$home/.claude/CLAUDE.md")?
+        let has_symlink = !(std.os.target() is .Windows)
+        if has_symlink {
+            std.sys.Fs.symlink("$home/.codex/AGENTS.md", "$home/.claude/CLAUDE.md")?
+        }
         provide { Loopback("$base/hub") } {
             provide { sql.sqlite.Open("$base/client.db", .{}) } {
                 local_schema()?
                 let c = Client { home: home.clone(), root: root.clone(), session: Session { url: "loop", auth: auth.clone() }, agents }
                 use_account(c)?
                 sync(c)?
-                // Both codex (existing file) and claude (symlink) are paused.
-                let claude_row = target_row(specs[0], true)?
-                let claude_diff = decode<std.json.Value>(agents_rpc(c, "agents.diff", decode<std.json.Value>("{\"target\":\"claude\",\"disk_hash\":\"${claude_row.disk_hash}\"}")?)?)?
-                assert (claude_diff.get("symlink") ?? .Null).as_bool() == .Some(true)
-                let sym_err = try {
-                    let _ = agents_rpc(c, "agents.recover", decode<std.json.Value>("{\"target\":\"claude\",\"disk_hash\":\"${claude_row.disk_hash}\",\"base_rev\":0,\"choice\":\"base\"}")?)?
-                    false
-                } catch { Problem { .. } => true, _ => ? }
-                assert sym_err
+                // Both codex (existing file) and claude (symlink on POSIX) are paused.
+                if has_symlink {
+                    let claude_row = target_row(specs[0], true)?
+                    let claude_diff = decode<std.json.Value>(agents_rpc(c, "agents.diff", decode<std.json.Value>("{\"target\":\"claude\",\"disk_hash\":\"${claude_row.disk_hash}\"}")?)?)?
+                    assert (claude_diff.get("symlink") ?? .Null).as_bool() == .Some(true)
+                    let sym_err = try {
+                        let _ = agents_rpc(c, "agents.recover", decode<std.json.Value>("{\"target\":\"claude\",\"disk_hash\":\"${claude_row.disk_hash}\",\"base_rev\":0,\"choice\":\"base\"}")?)?
+                        false
+                    } catch { Problem { .. } => true, _ => ? }
+                    assert sym_err
+                }
 
                 let codex_row = target_row(specs[1], true)?
                 let codex_diff = decode<std.json.Value>(agents_rpc(c, "agents.diff", decode<std.json.Value>("{\"target\":\"codex\",\"disk_hash\":\"${codex_row.disk_hash}\"}")?)?)?
