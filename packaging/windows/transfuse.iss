@@ -47,6 +47,7 @@ Name: "{userprograms}\Transfuse"; Filename: "{app}\transfuse-gui.exe"; WorkingDi
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:GetPathWithApp}"; Check: NeedsAddPath('{app}')
 
 [Run]
+Filename: "{app}\transfuse.exe"; Parameters: "daemon install"; Flags: runhidden waituntilterminated ignoreerrors
 Filename: "{app}\transfuse-gui.exe"; Description: "{cm:LaunchProgram,Transfuse}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

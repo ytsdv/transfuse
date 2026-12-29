@@ -15,7 +15,8 @@ param(
     [switch]$CliOnly,
     [switch]$NoModifyPath,
     [switch]$NoShortcut,
-    [switch]$NoRegister
+    [switch]$NoRegister,
+    [switch]$NoDaemon
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,6 +41,9 @@ if (-not $NoShortcut -and $env:TRANSFUSE_NO_SHORTCUT -eq '1') {
 }
 if (-not $NoRegister -and $env:TRANSFUSE_NO_REGISTER -eq '1') {
     $NoRegister = $true
+}
+if (-not $NoDaemon -and $env:TRANSFUSE_NO_DAEMON -eq '1') {
+    $NoDaemon = $true
 }
 
 $arch = $env:PROCESSOR_ARCHITECTURE
@@ -330,10 +334,32 @@ try {
         }
     }
 
+    $daemonInstalled = $false
+    if (-not $NoDaemon) {
+        $cliExe = Join-Path $InstallDir 'transfuse.exe'
+        try {
+            & $cliExe daemon install 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $daemonInstalled = $true
+                Write-Host "  - Sync daemon installed and started"
+            } else {
+                Write-Warning "Could not register the background daemon automatically (run 'transfuse daemon install' manually if needed)."
+            }
+        } catch {
+            Write-Warning "Could not register the background daemon automatically (run 'transfuse daemon install' manually if needed)."
+        }
+    }
+
     Write-Host ""
     Write-Host "Next steps:"
-    Write-Host "  transfuse login https://transfuse.dstyv.lol"
-    Write-Host "  transfuse daemon install"
+    if ($installedGui) {
+        Write-Host "  Launch Transfuse from Start Menu, or run: transfuse login https://transfuse.dstyv.lol"
+    } else {
+        Write-Host "  transfuse login https://transfuse.dstyv.lol"
+    }
+    if (-not $daemonInstalled -and -not $NoDaemon) {
+        Write-Host "  transfuse daemon install"
+    }
 } finally {
     Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

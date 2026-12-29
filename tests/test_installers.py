@@ -43,7 +43,15 @@ def build_fixture(work: Path, target: str) -> tuple[Path, Path]:
     else:
         cli = bins_dir / "transfuse"
         gui = bins_dir / "transfuse-gui"
-        cli.write_text("#!/bin/sh\necho transfuse-0.1.0\n", encoding="utf-8")
+        cli.write_text(
+            "#!/bin/sh\n"
+            "if [ \"${1:-}\" = \"daemon\" ] && [ \"${2:-}\" = \"install\" ]; then\n"
+            "  : > \"${HOME}/.transfuse-daemon-installed\"\n"
+            "  exit 0\n"
+            "fi\n"
+            "echo transfuse-0.1.0\n",
+            encoding="utf-8",
+        )
         gui.write_text("#!/bin/sh\necho transfuse-gui-0.1.0\n", encoding="utf-8")
         cli.chmod(0o755)
         gui.chmod(0o755)
@@ -138,6 +146,8 @@ def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
             text=True,
         )
         assert "Installed transfuse v0.1.0" in out, out
+        assert "Sync daemon installed and started" in out, out
+        assert (home1 / ".transfuse-daemon-installed").is_file()
         bundle = app_dir1 / "Transfuse.app"
         assert (bundle / "Contents/MacOS/transfuse").is_file()
         assert (bundle / "Contents/MacOS/transfuse-gui").is_file()
@@ -159,6 +169,8 @@ def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
             text=True,
         )
         assert "Installed transfuse v0.1.0" in out, out
+        assert "Sync daemon installed and started" in out, out
+        assert (home1 / ".transfuse-daemon-installed").is_file()
         assert (install_dir1 / "transfuse").is_file()
         assert not (install_dir1 / "transfuse-gui").exists()
         assert not (xdg1 / "applications/transfuse.desktop").exists()
@@ -220,12 +232,14 @@ def test_unix(work: Path, base_url: str, feed_dir: Path, target: str):
             "--app-dir",
             str(home2 / "Applications"),
             "--cli-only",
+            "--no-daemon",
             "--no-modify-path",
         ],
         env=env2,
         stdout=subprocess.DEVNULL,
     )
     assert (install_dir2 / "transfuse").is_file() and not (install_dir2 / "transfuse").is_symlink()
+    assert not (home2 / ".transfuse-daemon-installed").exists()
     assert not (install_dir2 / "transfuse-gui").exists()
     assert not (home2 / "Applications/Transfuse.app").exists()
     assert not (home2 / ".bashrc").exists()
@@ -276,6 +290,7 @@ def test_windows(work: Path, base_url: str, feed_dir: Path, target: str):
                     "-NoModifyPath",
                     "-NoShortcut",
                     "-NoRegister",
+                    "-NoDaemon",
                 ],
                 stdout=subprocess.DEVNULL,
             )

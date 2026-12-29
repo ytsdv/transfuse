@@ -12,6 +12,7 @@ VERSION="${TRANSFUSE_VERSION:-}"
 GUI_MODE=""
 NO_MODIFY_PATH="${TRANSFUSE_NO_MODIFY_PATH:-0}"
 NO_DESKTOP="${TRANSFUSE_NO_DESKTOP:-0}"
+NO_DAEMON="${TRANSFUSE_NO_DAEMON:-0}"
 
 if [ "${TRANSFUSE_CLI_ONLY:-0}" = "1" ]; then
     GUI_MODE="cli"
@@ -37,6 +38,7 @@ Options:
   --gui               Also install transfuse-gui and desktop integration
   --cli-only          Install only the headless transfuse CLI/daemon/TUI binary
   --no-desktop        Skip macOS .app bundle / Linux .desktop launcher creation
+  --no-daemon         Skip automatic background daemon registration and startup
   --no-modify-path    Do not edit shell profile files to add the install directory
   -h, --help          Show this help message
 
@@ -104,6 +106,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-desktop)
             NO_DESKTOP=1
+            shift
+            ;;
+        --no-daemon)
+            NO_DAEMON=1
             shift
             ;;
         --no-modify-path)
@@ -493,6 +499,18 @@ else
     fi
 fi
 
+DAEMON_INSTALLED=0
+if [ "$NO_DAEMON" != "1" ]; then
+    if [ "$INSTALLED_BUNDLE" = "1" ]; then
+        DAEMON_CLI="$APP_DIR/Transfuse.app/Contents/MacOS/transfuse"
+    else
+        DAEMON_CLI="$INSTALL_DIR/transfuse"
+    fi
+    if PATH="$INSTALL_DIR:$PATH" "$DAEMON_CLI" daemon install >/dev/null 2>&1; then
+        DAEMON_INSTALLED=1
+    fi
+fi
+
 printf '\nInstalled transfuse v%s (%s)\n' "$RESOLVED_VERSION" "$TARGET"
 if [ "$INSTALLED_BUNDLE" = "1" ]; then
     printf '  - %s/Transfuse.app\n  - %s/transfuse -> %s/Transfuse.app/Contents/MacOS/transfuse\n' "$APP_DIR" "$INSTALL_DIR" "$APP_DIR"
@@ -507,9 +525,20 @@ else
         printf 'Tip: pass --gui to also install transfuse-gui and a desktop launcher.\n'
     fi
 fi
+if [ "$DAEMON_INSTALLED" = "1" ]; then
+    printf '  - Sync daemon installed and started\n'
+elif [ "$NO_DAEMON" != "1" ]; then
+    printf 'Note: could not register the background daemon automatically (run `transfuse daemon install` manually if needed).\n'
+fi
 
 ensure_path
 
 printf '\nNext steps:\n'
-printf '  transfuse login https://transfuse.dstyv.lol\n'
-printf '  transfuse daemon install\n'
+if [ "$WANT_GUI" = "1" ]; then
+    printf '  Launch Transfuse, or run: transfuse login https://transfuse.dstyv.lol\n'
+else
+    printf '  transfuse login https://transfuse.dstyv.lol\n'
+fi
+if [ "$DAEMON_INSTALLED" != "1" ] && [ "$NO_DAEMON" != "1" ]; then
+    printf '  transfuse daemon install\n'
+fi
