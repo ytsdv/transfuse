@@ -17,6 +17,7 @@ enum Msg {
     SelectMachine { id: str },
     Find, Pick { index: u64 }, Add, Publish, Discovery { id: str, ignore: bool },
     Compare { pane: str }, UseNewer, Merge, Target { index: u64 }, Edit { pane: str }, Save { pane: str }, Recover { choice: str },
+    ToggleLocal, PreviewMode { mode: str }, ToggleUndetected,
     Ttl { index: u64 }, Invite, Decide { id: str, decision: str },
     More { id: str }, Revoke { id: str }, Confirm, Retry { id: str },
     Resolve { id: str }, Part { next: bool }, Choose { side: str }, File { index: u64 }
@@ -48,6 +49,7 @@ struct App {
     hub: ui.TextField = .{}, code: ui.TextField = .{}, step: str = "", attempt: str = "",
     pair: str = "", expires: i64 = 0, invite: str = "", ttl: u64 = 0,
     confirm: str = "", confirmed_ids: Vec<str> = [], target: u64 = 0, picker: bool = false,
+    local_open: bool = false, preview_mode: str = "", show_undetected: bool = false,
     base: Draft = .{}, local: Draft = .{}, active: str = "local", editing: str = "", cleanup: Vec<str> = [],
     generation: i64 = 0, due: u64 = 0, preview: std.json.Value = .Null, drift: std.json.Value = .Null,
     difference: str = "", resolver: transfuse.client.Resolver = .{}, author: str = "", ancestor: i64 = 0,
@@ -168,8 +170,20 @@ fn schedule_preview(mut s: App) {
     s.due = s.clock + 150000000
 }
 
-fn load_target(mut s: App) {
+fn ensure_target(mut s: App) {
+    if s.conn.view.targets.len() == 0 { s.target = 0; return }
+    if s.target < s.conn.view.targets.len() && s.conn.view.targets[s.target].detected { return }
+    for i in 0..s.conn.view.targets.len() {
+        if s.conn.view.targets[i].detected && s.conn.view.targets[i].drift { s.target = i; return }
+    }
+    for i in 0..s.conn.view.targets.len() {
+        if s.conn.view.targets[i].detected { s.target = i; return }
+    }
     if s.target >= s.conn.view.targets.len() { s.target = 0 }
+}
+
+fn load_target(mut s: App) {
+    ensure_target(mut s)
     if s.conn.view.targets.len() == 0 { return }
     let a = s.conn.view.targets[s.target]
     if a.drift {
@@ -285,6 +299,9 @@ fn reply(mut s: App, e: transfuse.client.Event) {
             s.details = .Null
             s.drift = .Null
             s.difference = ""
+            s.local_open = false
+            s.preview_mode = ""
+            s.show_undetected = false
             s.code = ui.TextField {}
             s.step = ""
             s.attempt = ""
@@ -366,6 +383,7 @@ fn reply(mut s: App, e: transfuse.client.Event) {
         },
         "conflicts.resolve" | "conflicts.abandon" => { clear_edit(mut s); report(mut s,"Decision saved.",false) },
         "agents.saveBase" | "agents.saveLocal" | "agents.recover" => {
+            if e.method == "agents.recover" { s.preview_mode = "" }
             send(mut s,"agents.read")
             report(mut s,"Saved.",false)
         },

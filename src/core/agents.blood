@@ -112,6 +112,22 @@ fn import_diff(root: str, row: Applied) needs { std.sys.Fs } fails { std.sys.IoE
     write_file("$root/AGENTS.local.md", local)?
 }
 
+fn import_base_text(a: AgentSpec, row: Applied, base: str, local: str) -> str
+needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if file_kind(row.path)? is .Some(.Symlink) { fail bad("Cannot import a symbolic link. Use --regenerate") }
+    let changed = read_text(row.path)?
+    let text = changed.clone()
+    if a.instruction_format is .MdcAlwaysApply {
+        text = text.strip_prefix("---\nalwaysApply: true\n---\n") ?? text
+    }
+    if local == "" { return text }
+    if text == local { return "" }
+    if text.ends_with("\n$local") {
+        return text[0..text.len() - local.len() - 1].clone()
+    }
+    import_lines(row.content, changed, base)
+}
+
 fn import_lines(original: str, changed: str, initial: str) -> str {
     let local = initial.clone()
     let lines = changed.split("\n")

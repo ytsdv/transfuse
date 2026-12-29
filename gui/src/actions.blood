@@ -71,7 +71,13 @@ fn jump(mut s: App, item: Item, mut cmds: ui.Cmds<Msg>) {
             if !s.wide() { s.panel = "inspector" }
         },
         .Agents => {
-            for i in 0..s.conn.view.targets.len() { if s.conn.view.targets[i].id == item.id { s.target = i } }
+            for i in 0..s.conn.view.targets.len() {
+                if s.conn.view.targets[i].id == item.id {
+                    if s.target != i { s.drift = .Null; s.preview_mode = "" }
+                    s.target = i
+                    if !s.conn.view.targets[i].detected { s.show_undetected = true }
+                }
+            }
             navigate(mut s,.Agents)
         },
         .Machines => { s.machine = item.id.clone(); navigate(mut s,.Machines) },
@@ -341,16 +347,27 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .UseNewer => compare_choice(mut s,false),
         .Merge => compare_choice(mut s,true),
         .Target { index } => {
-            if s.target != index { s.drift = .Null }
+            if s.target != index { s.drift = .Null; s.preview_mode = "" }
             s.target = index
             s.picker = false
             load_target(mut s)
         },
-        .Edit { pane } => { s.active = pane.clone(); s.editing = move pane },
+        .ToggleLocal => s.local_open = !s.local_open,
+        .PreviewMode { mode } => s.preview_mode = move mode,
+        .ToggleUndetected => s.show_undetected = !s.show_undetected,
+        .Edit { pane } => {
+            if pane == "local" { s.local_open = true }
+            s.active = pane.clone()
+            s.editing = move pane
+        },
         .Save { pane } => save(mut s,pane),
         .Recover { choice } => {
             let a = s.conn.view.targets[s.target]
-            send(mut s,"agents.recover","{\"target\":${q(a.id)},\"disk_hash\":${q(a.disk_hash)},\"local_hash\":${q(s.local.stamp)},\"choice\":${q(choice)}}",true)
+            if choice == "base" {
+                send(mut s,"agents.recover","{\"target\":${q(a.id)},\"disk_hash\":${q(a.disk_hash)},\"local_hash\":${q(s.local.stamp)},\"base_rev\":${s.base.stamp},\"choice\":\"base\"}",true)
+            } else {
+                send(mut s,"agents.recover","{\"target\":${q(a.id)},\"disk_hash\":${q(a.disk_hash)},\"local_hash\":${q(s.local.stamp)},\"choice\":${q(choice)}}",true)
+            }
         },
         .Ttl { index } => s.ttl = index,
         .Invite => {

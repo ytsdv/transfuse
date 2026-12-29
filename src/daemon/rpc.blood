@@ -344,11 +344,13 @@ fn should_defer_while_syncing(d: Daemon, method: str, j: std.json.Value) -> bool
         let args = cli_args_of(j)
         let cmd = arg(args, 0)
         if args == ["sync"] { return false }
+        if cmd == "agents" && args.contains("--import-base") { return true }
         return match cmd {
             "sync" | "check" | "enable" | "disable" | "publish" | "import" | "update" | "add" | "adopt" | "dismiss" | "resolve" | "machines" => true,
             _ => false,
         }
     }
+    if method == "agents.recover" { return field(j, "choice") == "base" }
     if method == "skills.setEnabled" {
         let machine_id = field(j, "machine_id")
         return machine_id != "" && machine_id != d.client.session.auth.machine_id
@@ -380,8 +382,9 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         let machine_id = field(j, "machine_id")
         machine_id == "" || machine_id == d.client.session.auth.machine_id
     }
+    let is_recover_base = method == "agents.recover" && field(j, "choice") == "base"
     let handled = method == "sync.run" || method == "outbox.retry" || is_local_toggle ||
-        method == "agents.saveBase" || method == "skills.publish" || is_cli_sync || is_cli_publish
+        method == "agents.saveBase" || is_recover_base || method == "skills.publish" || is_cli_sync || is_cli_publish
     if !handled { return .None }
     let op = field(j, "op_id")
     let digest = sha("$method:${j.encode()}")
@@ -424,6 +427,14 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         if base < 0 || base > rev { fail stale() }
         queue_base(base, required(j, "text")?, op)?
         apply_docs(d.client)?
+        enqueue_sync_waiter(mut d, SyncWaiter {
+            fd, request: text.clone(), method: method.clone(), op_id: op, digest,
+            entity: "agents-base", offline_ok: true, cli_output: false
+        })
+        return .Some(SyncRpcResult { deferred: true })
+    }
+    if is_recover_base {
+        let _ = recover_base_local(d.client, j, op)?
         enqueue_sync_waiter(mut d, SyncWaiter {
             fd, request: text.clone(), method: method.clone(), op_id: op, digest,
             entity: "agents-base", offline_ok: true, cli_output: false

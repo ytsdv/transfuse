@@ -26,7 +26,7 @@ fn effective(s: App, mut v: tui.View<u8>, target: transfuse.TargetRow, left: u64
         let mark = transfuse.client.Status.Drifted.mark(s.ascii)
         cell(mut v," $mark Edited outside transfuse. Updates are paused.",0,v.theme().warn)
         cell(mut v," Backup ${target.backup ?? ""}",s.width-left-1,v.theme().quiet,true)
-        cell(mut v,if s.width < 70 { " m move  v diff  R replace" } else { " m move to Local  v diff  R replace" })
+        cell(mut v,if s.width < 90 { " u base m local v diff R replace" } else { " u use as Shared  m move to Local  v diff  R replace" })
         v.divider()
         cap -= 4
     }

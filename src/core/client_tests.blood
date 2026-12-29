@@ -674,3 +674,56 @@ test "publish conflicts fail and surface the conflict ID directly and through th
         }
     }
 }
+
+test "agents.recover base adopts existing instructions without leaking local notes and flags symlinks" {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let auth = first()?
+        let home = "$base/home"
+        let root = "$home/config"
+        let specs = registry(home, "", "")
+        let agents: Vec<AgentSpec> = [specs[0].clone(), specs[1].clone()]
+        write_file("$home/.codex/AGENTS.md", "# Shared rules\nBe concise.\n")?
+        std.sys.Fs.make_dir_all("$home/.claude")?
+        std.sys.Fs.symlink("$home/.codex/AGENTS.md", "$home/.claude/CLAUDE.md")?
+        provide { Loopback("$base/hub") } {
+            provide { sql.sqlite.Open("$base/client.db", .{}) } {
+                local_schema()?
+                let c = Client { home: home.clone(), root: root.clone(), session: Session { url: "loop", auth: auth.clone() }, agents }
+                use_account(c)?
+                sync(c)?
+                // Both codex (existing file) and claude (symlink) are paused.
+                let claude_row = target_row(specs[0], true)?
+                let claude_diff = decode<std.json.Value>(agents_rpc(c, "agents.diff", decode<std.json.Value>("{\"target\":\"claude\",\"disk_hash\":\"${claude_row.disk_hash}\"}")?)?)?
+                assert (claude_diff.get("symlink") ?? .Null).as_bool() == .Some(true)
+                let sym_err = try {
+                    let _ = agents_rpc(c, "agents.recover", decode<std.json.Value>("{\"target\":\"claude\",\"disk_hash\":\"${claude_row.disk_hash}\",\"base_rev\":0,\"choice\":\"base\"}")?)?
+                    false
+                } catch { Problem { .. } => true, _ => ? }
+                assert sym_err
+
+                let codex_row = target_row(specs[1], true)?
+                let codex_diff = decode<std.json.Value>(agents_rpc(c, "agents.diff", decode<std.json.Value>("{\"target\":\"codex\",\"disk_hash\":\"${codex_row.disk_hash}\"}")?)?)?
+                assert (codex_diff.get("symlink") ?? .Null).as_bool() == .Some(false)
+                let _ = agents_rpc(c, "agents.recover", decode<std.json.Value>("{\"target\":\"codex\",\"disk_hash\":\"${codex_row.disk_hash}\",\"local_hash\":\"${sha("")}\",\"base_rev\":0,\"choice\":\"base\"}")?)?
+                assert base_text()? == "# Shared rules\nBe concise.\n"
+                assert !target_row(specs[1], true)?.drift
+
+                // Now add local notes, edit the base portion externally, and apply to Base without leaking local notes.
+                write_file("$root/AGENTS.local.md", "Local machine path")?
+                apply_docs(c)?
+                write_file("$home/.codex/AGENTS.md", "# Shared rules\nUpdated.\n\nLocal machine path")?
+                apply_docs(c)?
+                let drifted = target_row(specs[1], true)?
+                assert drifted.drift
+                let rev = cached_snapshot()?.rev
+                let _ = agents_rpc(c, "agents.recover", decode<std.json.Value>("{\"target\":\"codex\",\"disk_hash\":\"${drifted.disk_hash}\",\"local_hash\":\"${sha("Local machine path")}\",\"base_rev\":$rev,\"choice\":\"base\"}")?)?
+                assert base_text()? == "# Shared rules\nUpdated.\n"
+                assert !base_text()?.contains("Local machine path")
+                assert read_text("$home/.codex/AGENTS.md")?.contains("Local machine path")
+            }
+        }
+    }
+}

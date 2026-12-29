@@ -50,17 +50,53 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
         if required(j,"disk_hash")? != row.disk_hash { fail stale() }
         let old = sql"SELECT * FROM applied WHERE path=${a.instruction_path} AND backup!=''".query_one<Applied>()?
         if method == "agents.diff" {
-            let changed = if file_kind(old.path)? is .Some(.Symlink) { std.sys.Fs.read_link(old.path)? } else { read_text(old.path)? }
-            let additions = import_lines(old.content,changed,"")
-            return "{\"backup\":${std.json.encode(old.backup)},\"hunks\":${std.json.encode(hunks(old.content,changed))},\"additions\":${std.json.encode(additions)},\"before\":${std.json.encode(old.content)},\"after\":${std.json.encode(changed)}}"
+            let is_symlink = file_kind(old.path)? is .Some(.Symlink)
+            let changed = if is_symlink { std.sys.Fs.read_link(old.path)? } else { read_text(old.path)? }
+            let additions = if is_symlink { "" } else { import_lines(old.content,changed,"") }
+            return "{\"backup\":${std.json.encode(old.backup)},\"symlink\":$is_symlink,\"hunks\":${std.json.encode(hunks(old.content,changed))},\"additions\":${std.json.encode(additions)},\"before\":${std.json.encode(old.content)},\"after\":${std.json.encode(changed)}}"
         }
         if method != "agents.recover" { fail bad("Unknown operation") }
-        if required(j,"local_hash")? != hash { fail stale() }
         let choice = required(j,"choice")?
+        if choice == "base" {
+            let req_local = field(j,"local_hash")
+            if req_local != "" && req_local != hash { fail stale() }
+            let base = number(j,"base_rev",rev)
+            if base < 0 || base > rev { fail stale() }
+            let next = import_base_text(a,old,base_text()?,local)?
+            queue_base(base,next,field(j,"op_id"))?
+            apply_docs(c,id)?
+            send_pending(c)?
+            return ""
+        }
+        if required(j,"local_hash")? != hash { fail stale() }
         if choice == "import" { import_diff(c.root,old)? }
         else if choice != "regenerate" { fail bad("Invalid recovery choice") }
         apply_docs(c,id)?
         return ""
+    }
+    fail bad("Unknown target")
+}
+
+fn recover_base_local(c: Client, j: std.json.Value, op: str) -> str
+needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env }
+fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
+    let id = required(j,"target")?
+    let local = read_text("${c.root}/AGENTS.local.md")?
+    let hash = sha(local)
+    let req_local = field(j,"local_hash")
+    if req_local != "" && req_local != hash { fail stale() }
+    let rev = cached_snapshot()?.rev
+    let base = number(j,"base_rev",rev)
+    if base < 0 || base > rev { fail stale() }
+    for a in registry(c.home,claude_home(c.home),std.sys.Env.var("CODEX_HOME") ?? "") {
+        if a.id != id { continue }
+        let row = target_row(a,true)?
+        if required(j,"disk_hash")? != row.disk_hash { fail stale() }
+        let old = sql"SELECT * FROM applied WHERE path=${a.instruction_path} AND backup!=''".query_one<Applied>()?
+        let next = import_base_text(a,old,base_text()?,local)?
+        queue_base(base,next,op)?
+        apply_docs(c,id)?
+        return id
     }
     fail bad("Unknown target")
 }

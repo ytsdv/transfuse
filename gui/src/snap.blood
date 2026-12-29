@@ -3,10 +3,12 @@
 /// native snapshot CLI flags.
 namespace transfuse.gui
 
-const SNAP_SCENES: [str; 11] = [
+const SNAP_SCENES: [str; 13] = [
     "skills",
     "agents",
     "agents-drift",
+    "agents-local",
+    "agents-symlink",
     "machines",
     "sync",
     "settings",
@@ -211,11 +213,44 @@ fn snap_build_scene(scene: str, theme: ui.tokens.Theme, width: f32) -> App {
         },
         "agents" => {
             s.tab = .Agents
+            s.local = Draft { stamp: "local-empty" }
+            s.preview = std.json.Value.parse(
+                r##"{"target":"codex","bytes":48,"text":"# Shared instructions\n\nPrefer concise responses.\n","segments":{"header_lines":0,"base_lines":3,"local_lines":0}}"##
+            ) ?? .Null
         },
         "agents-drift" => {
             s.tab = .Agents
+            s.base = Draft { stamp: "0" }
+            s.local = Draft { stamp: "local-empty" }
             s.conn.view.targets[0].drift = true
-            s.drift = std.json.Value.parse(r#"{"hunks":[{"a_len":1,"b_len":2}]}"#) ?? .Null
+            s.conn.view.targets[0].backup = .Some("C:\\Users\\tim\\.config\\transfuse\\backups\\codex-9ESixMBR6ZsK7ozx")
+            s.conn.view.targets[1].drift = true
+            s.conn.view.targets[1].backup = .Some("C:\\Users\\tim\\.config\\transfuse\\backups\\claude-3UqmoxtnQaDr0RRw")
+            s.preview = std.json.Value.parse(
+                r#"{"target":"codex","bytes":0,"text":"","segments":{"header_lines":0,"base_lines":0,"local_lines":0}}"#
+            ) ?? .Null
+            s.drift = std.json.Value.parse(
+                r##"{"symlink":false,"before":"","after":"# Global Agent Rules\n\n- Keep answers concise and direct.\n- Always run tests before finishing.\n- Prefer small, focused diffs over rewrites.\n- Never commit secrets or local env files.\n","hunks":[{"a_len":0,"b_len":6}]}"##
+            ) ?? .Null
+        },
+        "agents-local" => {
+            s.tab = .Agents
+            s.preview = std.json.Value.parse(
+                r##"{"target":"codex","bytes":90,"text":"# Shared instructions\n\nPrefer concise responses.\n\n# Local notes\n\nWindows workstation paths.\n","segments":{"header_lines":0,"base_lines":3,"local_lines":3}}"##
+            ) ?? .Null
+        },
+        "agents-symlink" => {
+            s.tab = .Agents
+            s.target = 1
+            s.local = Draft { stamp: "local-empty" }
+            s.conn.view.targets[1].drift = true
+            s.conn.view.targets[1].backup = .Some("C:\\Users\\tim\\.config\\transfuse\\backups\\claude-3UqmoxtnQaDr0RRw")
+            s.preview = std.json.Value.parse(
+                r##"{"target":"claude","bytes":48,"text":"# Shared instructions\n\nPrefer concise responses.\n","segments":{"header_lines":0,"base_lines":3,"local_lines":0}}"##
+            ) ?? .Null
+            s.drift = std.json.Value.parse(
+                r#"{"symlink":true,"before":"","after":"C:\\Users\\tim\\.codex\\AGENTS.md","hunks":[{"a_len":0,"b_len":1}]}"#
+            ) ?? .Null
         },
         "machines" => {
             s.tab = .Machines
@@ -379,7 +414,7 @@ test "all snap scenes pass layout lint in both themes" {
                 let s = snap_build_scene(name, mode, 1120.0)
                 let w = ui.Scene.open<Msg>(256, 1120.0, 720.0)
                 w.prefer(.Instant)
-                let _ = w.step_with(s, mut sh, ui.OutlineText {}, scene_draw)
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, { app, mut v => draw(.Main, app, mut v) })
                 let root = ui.Id.root().child("root")
                 let frame = root.child("shell").child("body")
                 let hits: Vec<ui.Id> = []
@@ -394,7 +429,16 @@ test "all snap scenes pass layout lint in both themes" {
                 for f in ui.lint_layout(w, .{ theme: mode, check_viewport_read: true }) {
                     let node = w.slab.v.decl.id[f.node.to_u64()]
                     if f.rule is .ContentOverflow && hits.contains(node) { continue }
-                    let text = node_text(w, node)
+                    let text = ""
+                    let d = w.slab.v.decl
+                    for i in 0..d.id.len() {
+                        if d.id[i] == node {
+                            let at = d.text_at[i].to_u64()
+                            let len = d.text_len[i].to_u64()
+                            text = std.bytes.to_str(d.bytes[at..(at+len)]) ?? ""
+                            break
+                        }
+                    }
                     std.sys.Stdio.eprintln("snap $name ${f.rule.slug()} ${f.node}: ${f.detail} [$text]")
                     errors += 1
                 }

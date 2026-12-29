@@ -1,10 +1,34 @@
 namespace transfuse.gui
 
-fn well(mut v: ui.View<Msg>, key: str, text: str, k: Skin, header: u64 = 0, local: u64 = std.u64.MAX) {
-    let st = v.style(ui.Style { bg: .Some(k.well), pad: ui.Insets.all(8.0), radius: 6.0 })
-    let rule = v.style(ui.Style { bg: .Some(k.machine) })
+fn note(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, role: Type = .Body) {
+    let st = v.style(ui.Style { font: role.font(), color: .Some(color) })
+    v.text_box(key,text,.Fill,.Hug,st)
+}
+
+fn line_count(text: str) -> u64 {
+    if text == "" { return 0 }
     let lines = text.split("\n")
-    v.scroll(key,ui.Box { style: st, h: .Fill }) { mut v =>
+    if text.ends_with("\n") && lines.len() > 0 { lines.len() - 1 } else { lines.len() }
+}
+
+fn pill_tab(mut v: ui.View<Msg>, key: str, title: str, active: bool, k: Skin, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: Type.Small.font(),
+        color: .Some(if active { k.base.text } else { k.base.muted }),
+        ..row_style(k,active)
+    })
+    v.button_box(key,title,.Hug,.Fixed(24.0),st,move msg)
+}
+
+fn well(mut v: ui.View<Msg>, key: str, text: str, k: Skin, header: u64 = 0, local: u64 = std.u64.MAX, empty: str = "", fixed_h: f32 = 0.0) {
+    let st = v.style(ui.Style { bg: .Some(k.well), pad: ui.Insets.all(10.0), radius: 6.0 })
+    let rule = v.style(ui.Style { bg: .Some(k.machine) })
+    v.scroll(key,ui.Box { style: st, h: if fixed_h > 0.0 { .Fixed(fixed_h) } else { .Fill } }) { mut v =>
+        if text == "" {
+            if empty != "" { note(mut v,"empty",empty,k.base.muted,.Body) }
+            return
+        }
+        let lines = text.split("\n")
         for i in 0..lines.len() {
             v.row("line$i",ui.Box { gap: 8.0, min_h: 18.0 }) { mut v =>
                 if i >= local { v.rect("rule",ui.Box { style: rule, w: .Fixed(2.0), h: .Fill }) }
@@ -15,28 +39,92 @@ fn well(mut v: ui.View<Msg>, key: str, text: str, k: Skin, header: u64 = 0, loca
     }
 }
 
-fn draft_pane(s: App, mut v: ui.View<Msg>, k: Skin, d: Draft, local: bool) {
-    let pane = if local { "local" } else { "base" }
-    v.col(pane,ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
-        v.row("heading",row()) { mut v =>
-            ink(mut v,"name",if local { "Local" } else { "Base" },.Heading,if local { k.machine_ink } else { k.base.text })
+fn has_paused_target(s: App) -> bool {
+    for target in s.conn.view.targets { if target.drift { return true } }
+    false
+}
+
+fn local_expanded(s: App) -> bool {
+    s.local_open || s.local.text != "" || dirty(s.local) || s.local.newer != ""
+}
+
+fn base_pane(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let d = s.base
+    let empty = if has_paused_target(s) {
+        "No shared instructions yet. Adopt an existing file from an agent on the right, or click Edit to start writing."
+    } else {
+        "No shared instructions yet. Click Edit to write instructions synced to all your machines."
+    }
+    v.col("base",ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        v.row("heading",row(28.0)) { mut v =>
+            ink(mut v,"name","Shared AGENTS.md",.Heading,k.base.text)
             space(mut v)
-            let scope = if local { "stays on ${fit(local_name(s),18)}" } else { "r${d.stamp} · every machine" }
-            ink(mut v,"scope",scope,.Small,k.base.muted)
+            ink(mut v,"scope","r${d.stamp} · synced to all machines",.Small,k.base.muted)
         }
-        well(mut v,"draft",d.text,k,0,if local { 0 } else { std.u64.MAX })
-        v.row("actions",row()) { mut v =>
-            btn(mut v,"edit","Edit",k,.Edit(pane.clone()),d.stamp == "")
+        well(mut v,"draft",d.text,k,0,std.u64.MAX,empty)
+        v.row("actions",row(30.0)) { mut v =>
+            btn(mut v,"edit","Edit",k,.Edit("base"),d.stamp == "")
             space(mut v)
             ink(mut v,"state",if dirty(d) { "Unsaved" } else { "Saved" },.Small,k.base.muted)
-            if d.newer != "" { btn(mut v,"compare","Compare",k,.Compare(pane.clone())) }
-            else if dirty(d) { btn(mut v,"save","Save",k,.Save(pane.clone()),d.submitting is .Some(_)) }
+            if d.newer != "" { btn(mut v,"compare","Compare",k,.Compare("base")) }
+            else if dirty(d) {
+                if d.submitting is .Some(_) { btn(mut v,"save","Saving…",k,.Save("base"),true) }
+                else { commit_button(mut v,"save","Save",k,.Save("base")) }
+            }
+        }
+    }
+}
+
+fn local_section(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let d = s.local
+    let machine = fit(local_name(s),20)
+    if !local_expanded(s) {
+        let card = v.style(ui.Style {
+            bg: .Some(k.base.surface),
+            border_w: 1.0,
+            border: .Some(k.hairline),
+            radius: 6.0,
+            pad: ui.Insets.all(10.0)
+        })
+        let mark = v.style(ui.Style { bg: .Some(k.machine), radius: 2.0 })
+        v.col("local",ui.Box { style: card, gap: 4.0 }) { mut v =>
+            v.row("header",row(26.0)) { mut v =>
+                v.rect("mark",ui.Box { style: mark, w: .Fixed(3.0), h: .Fixed(14.0) })
+                ink(mut v,"name","This machine only",.Strong,k.machine_ink)
+                space(mut v)
+                btn(mut v,"expand","Add local notes",k,.ToggleLocal)
+            }
+            note(mut v,"summary","Optional addendum appended after Shared on $machine (AGENTS.local.md). Never synced.",k.base.muted,.Small)
+        }
+        return
+    }
+    let can_hide = d.text == "" && !dirty(d) && d.newer == ""
+    let empty = "Appended after Shared AGENTS.md on $machine only (AGENTS.local.md). Useful for machine paths or private notes."
+    v.col("local",ui.Box { gap: 6.0 }) { mut v =>
+        v.row("heading",row(26.0)) { mut v =>
+            ink(mut v,"name","This machine only",.Heading,k.machine_ink)
+            space(mut v)
+            ink(mut v,"scope","stays on $machine",.Small,k.base.muted)
+            if can_hide { pill_tab(mut v,"hide","Hide",false,k,.ToggleLocal) }
+        }
+        note(mut v,"hint","AGENTS.local.md · appended after Shared, never synced to other machines.",k.base.muted,.Small)
+        well(mut v,"draft",d.text,k,0,0,empty,156.0)
+        v.row("actions",row(30.0)) { mut v =>
+            btn(mut v,"edit","Edit",k,.Edit("local"),d.stamp == "")
+            space(mut v)
+            ink(mut v,"state",if dirty(d) { "Unsaved" } else { "Saved" },.Small,k.base.muted)
+            if d.newer != "" { btn(mut v,"compare","Compare",k,.Compare("local")) }
+            else if dirty(d) {
+                if d.submitting is .Some(_) { btn(mut v,"save","Saving…",k,.Save("local"),true) }
+                else { commit_button(mut v,"save","Save",k,.Save("local")) }
+            }
         }
     }
 }
 
 fn drift_banner(s: App, mut v: ui.View<Msg>, k: Skin, a: transfuse.TargetRow) {
     let name = transfuse.path_leaf(a.path) ?? a.path.clone()
+    let is_symlink = (s.drift.get("symlink") ?? .Null).as_bool() == .Some(true)
     let added = 0i64
     let removed = 0i64
     let hunks = s.drift.get("hunks") ?? .Null
@@ -45,69 +133,189 @@ fn drift_banner(s: App, mut v: ui.View<Msg>, k: Skin, a: transfuse.TargetRow) {
         added += num(h,"b_len")
         removed += num(h,"a_len")
     }
-    v.col("drift",ui.Box { gap: 5.0 }) { mut v =>
-        body(mut v,"≠ $name was edited outside transfuse. Updates are paused.",k.warn,.Strong)
-        copy_line(mut v,"backup",a.backup ?? "",k)
+    let card = v.style(ui.Style {
+        bg: .Some(k.base.surface),
+        border_w: 1.0,
+        border: .Some(k.warn.with_alpha(0.38)),
+        radius: 6.0,
+        pad: ui.Insets.all(10.0)
+    })
+    v.col("drift",ui.Box { style: card, gap: 6.0 }) { mut v =>
+        if s.drift.is_null() {
+            note(mut v,"title","≠ $name was edited outside transfuse. Syncing is paused.",k.warn,.Strong)
+            copy_line(mut v,"backup",display_path(a.backup ?? ""),k,44)
+            ink(mut v,"loading","Loading on-disk changes…",.Small,k.base.muted)
+            return
+        }
+        if is_symlink {
+            note(mut v,"title","≠ $name is a symlink. Syncing is paused.",k.warn,.Strong)
+            note(mut v,"target","Points to ${display_path(val(s.drift,"after"))}",k.base.muted,.CodeSmall)
+            copy_line(mut v,"backup",display_path(a.backup ?? ""),k,44)
+            v.row("actions",row(30.0)) { mut v =>
+                commit_button(mut v,"replace","Replace symlink with synced file",k,.Recover("regenerate"))
+            }
+            return
+        }
+        let disk_lines = line_count(val(s.drift,"after"))
+        let first_time = s.base.text == "" && val(s.drift,"before") == ""
+        if first_time {
+            let noun = if disk_lines == 1 { "line" } else { "lines" }
+            note(mut v,"title","≠ Existing $name found ($disk_lines $noun). Syncing is paused.",k.warn,.Strong)
+            note(mut v,"guide","Adopt into Shared AGENTS.md to sync everywhere, move to Local for this machine only, or replace.",k.base.muted,.Small)
+        } else {
+            note(mut v,"title","≠ $name was edited outside transfuse. Syncing is paused.",k.warn,.Strong)
+        }
+        copy_line(mut v,"backup",display_path(a.backup ?? ""),k,44)
         if removed > 0 {
             let noun = if removed == 1 { "line" } else { "lines" }
             ink(mut v,"removed","$removed removed $noun will come back.",.Small,k.warn)
         }
-        if !s.drift.is_null() {
-            let noun = if added == 1 { "line" } else { "lines" }
-            v.row("import",row()) { mut v =>
-                btn(mut v,"local","Move $added $noun to Local",k,.Recover("import"),dirty(s.local) || added == 0)
-                btn(mut v,"diff","View diff",k,.Show("diff"))
+        let noun = if added == 1 { "line" } else { "lines" }
+        let base_disabled = dirty(s.base) || s.base.stamp == "" || (added == 0 && removed == 0)
+        let base_label = if s.base.text == "" { "Use as Shared" } else { "Apply to Shared" }
+        v.row("import",row(30.0)) { mut v =>
+            if s.base.text == "" && !base_disabled {
+                commit_button(mut v,"base",base_label,k,.Recover("base"))
+            } else {
+                btn(mut v,"base",base_label,k,.Recover("base"),base_disabled)
             }
-            btn(mut v,"replace","Replace the file",k,.Recover("regenerate"))
+            btn(mut v,"local","Move $added $noun to Local",k,.Recover("import"),dirty(s.local) || added == 0)
+        }
+        v.row("secondary",row(28.0)) { mut v =>
+            btn(mut v,"replace","Replace file",k,.Recover("regenerate"))
+            btn(mut v,"diff","View diff",k,.Show("diff"))
         }
     }
 }
 
 fn size_label(n: u64) -> str { "${n/1024}.${(n%1024)*10/1024} KB" }
 
+fn target_list(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let detected_count = 0u64
+    let paused_count = 0u64
+    for t in s.conn.view.targets {
+        if t.detected { detected_count += 1 }
+        if t.drift { paused_count += 1 }
+    }
+    let undetected_count = s.conn.view.targets.len() - detected_count
+    let show_all = s.show_undetected || detected_count == 0
+    v.row("heading",row(28.0)) { mut v =>
+        ink(mut v,"label","Agent files",.Heading,k.base.text)
+        space(mut v)
+        if paused_count > 0 {
+            ink(mut v,"summary","$paused_count paused",.Small,k.warn)
+        } else if detected_count > 0 {
+            ink(mut v,"summary","$detected_count synced",.Small,k.ok)
+        }
+        if undetected_count > 0 && detected_count > 0 {
+            let toggle = if show_all { "Detected ($detected_count)" } else { "All (${s.conn.view.targets.len()})" }
+            pill_tab(mut v,"toggle-undetected",toggle,show_all,k,.ToggleUndetected)
+        }
+    }
+    v.col("targets",ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..s.conn.view.targets.len() {
+            let t = s.conn.view.targets[i]
+            if !show_all && !t.detected && i != s.target { continue }
+            let selected = i == s.target
+            let st = v.style(row_style(k,selected))
+            let leaf = transfuse.path_leaf(t.path) ?? t.path.clone()
+            v.row(t.id,ui.Box { style: st, ..row(28.0) }) { mut v =>
+                ink(mut v,"name",t.name,if selected { .Strong } else { .Body },if t.detected { k.base.text } else { k.base.muted })
+                ink(mut v,"file",leaf,.CodeSmall,k.base.muted)
+                space(mut v)
+                if t.drift {
+                    ink(mut v,"status","≠ Paused",.Small,k.warn)
+                } else if t.error is .Some(_) {
+                    ink(mut v,"status","× Error",.Small,k.danger)
+                } else if !t.detected {
+                    ink(mut v,"status","not found",.Small,k.base.muted)
+                } else {
+                    let over = t.max_bytes > 0 && t.bytes > t.max_bytes
+                    let warn = t.max_bytes > 0 && t.bytes*5 >= t.max_bytes*4
+                    let col = if over { k.danger } else if warn { k.warn } else { k.base.muted }
+                    ink(mut v,"status",size_label(t.bytes),.Small,col)
+                }
+            }
+            v.on_click(.Target(i))
+        }
+    }
+}
+
 fn result(s: App, mut v: ui.View<Msg>, k: Skin) {
-    if s.target >= s.conn.view.targets.len() { return }
-    let a = s.conn.view.targets[s.target]
-    let options: Vec<str> = []
-    for target in s.conn.view.targets {
-        let mark = if target.drift { "≠ " } else { "" }
-        let state = if target.detected { "" } else { " · not found" }
-        options.push("$mark${target.name}$state")
+    if s.conn.view.targets.len() == 0 {
+        ink(mut v,"empty","No agent targets configured.",.Body,k.base.muted)
+        return
     }
-    v.row("heading",ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-        ink(mut v,"label","Result",.Heading,k.base.text)
-        ui.kit.select(mut v,"target","Agent",options,.Some(s.target),s.picker,k.mode,.More("targets")) { i => .Target(i) }
-    }
+    let idx = if s.target < s.conn.view.targets.len() { s.target } else { 0u64 }
+    let a = s.conn.view.targets[idx]
+    target_list(s,mut v,k)
+    divider(mut v,"targets-edge",k)
+    copy_line(mut v,"path",display_path(a.path),k,54)
     let bytes = num(s.preview,"bytes").to_u64()
     let max = a.max_bytes
     if max > 0 {
         let ratio = bytes.to_f32()/max.to_f32()
         let color = if ratio >= 1.0 { k.danger } else if ratio >= 0.8 { k.warn } else { k.base.muted }
-        v.row("budget",row(24.0)) { mut v =>
+        v.row("budget",row(22.0)) { mut v =>
             ink(mut v,"size","${size_label(bytes)} of ${size_label(max)}",.Small,color)
             ui.kit.meter(mut v,"meter",ratio,0.8,1.0,120.0,k.mode)
         }
-        if bytes > max { v.col("over",.{}) { mut v => body(mut v,"${size_label(bytes-max)} over. ${a.name} will cut the end, which is Local.",k.danger) } }
-    } else { ink(mut v,"size",size_label(bytes),.Small,k.base.muted) }
+        if bytes > max { note(mut v,"over","${size_label(bytes-max)} over. ${a.name} will cut the end, which is Local.",k.danger,.Small) }
+    } else {
+        ink(mut v,"size","Synced size: ${size_label(bytes)}",.Small,k.base.muted)
+    }
     if a.shadow {
         v.col("shadow",ui.Box { gap: 4.0 }) { mut v =>
-            body(mut v,"${a.name} is reading AGENTS.override.md instead of this file.",k.warn)
+            note(mut v,"warn","${a.name} is reading AGENTS.override.md instead of this file.",k.warn,.Small)
             btn(mut v,"show","Show the file",k,.Edit("shadow"))
         }
     }
     if a.drift { drift_banner(s,mut v,k,a) }
     let segments = s.preview.get("segments") ?? .Null
     let header = num(segments,"header_lines").to_u64()
-    let start = if num(segments,"local_lines") > 0 { header+num(segments,"base_lines").to_u64() } else { std.u64.MAX }
-    well(mut v,"preview",val(s.preview,"text"),k,header,start)
+    let local_lines = num(segments,"local_lines").to_u64()
+    let start = if local_lines > 0 { header+num(segments,"base_lines").to_u64() } else { std.u64.MAX }
+    let preview_text = val(s.preview,"text")
+    let is_symlink = (s.drift.get("symlink") ?? .Null).as_bool() == .Some(true)
+    if a.drift && !s.drift.is_null() && !is_symlink {
+        let disk_text = val(s.drift,"after")
+        let disk_lines = line_count(disk_text)
+        let disk_noun = if disk_lines == 1 { "line" } else { "lines" }
+        let show_disk = if s.preview_mode == "disk" { true } else if s.preview_mode == "output" { false } else { preview_text == "" && disk_text != "" }
+        v.row("preview-tabs",row(26.0)) { mut v =>
+            pill_tab(mut v,"tab-disk","On disk ($disk_lines $disk_noun)",show_disk,k,.PreviewMode("disk"))
+            pill_tab(mut v,"tab-output","Synced output (${size_label(bytes)})",!show_disk,k,.PreviewMode("output"))
+        }
+        if show_disk {
+            well(mut v,"preview",disk_text,k,0,std.u64.MAX,"The file on disk is empty.")
+        } else {
+            let name = transfuse.path_leaf(a.path) ?? a.path.clone()
+            let empty_out = "Synced output is empty. Clicking Replace file will clear $name — click Use as Shared or Move to Local to keep it."
+            well(mut v,"preview",preview_text,k,header,start,empty_out)
+        }
+    } else {
+        v.row("preview-heading",row(22.0)) { mut v =>
+            ink(mut v,"label","Synced output",.Small,k.base.muted)
+            space(mut v)
+            if local_lines > 0 { ink(mut v,"source","Shared + Local",.Small,k.machine_ink) }
+            else if a.format == "mdc" { ink(mut v,"source","Cursor .mdc",.Small,k.base.muted) }
+            else if preview_text != "" { ink(mut v,"source","Shared",.Small,k.base.muted) }
+        }
+        let empty_out = if is_symlink {
+            "Synced output is empty. Adopt instructions from a real file into Shared AGENTS.md first, or replace the symlink now."
+        } else {
+            "Output is empty. Add instructions in Shared AGENTS.md to sync to ${a.name}."
+        }
+        well(mut v,"preview",preview_text,k,header,start,empty_out)
+    }
 }
 
 fn composer(s: App, mut v: ui.View<Msg>, k: Skin) {
     v.row("composer",ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 16.0 }) { mut v =>
-        v.col("inputs",ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-            draft_pane(s,mut v,k,s.base,false)
-            divider(mut v,"edge",k)
-            draft_pane(s,mut v,k,s.local,true)
+        v.col("inputs",ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            base_pane(s,mut v,k)
+            if local_expanded(s) { divider(mut v,"edge",k) }
+            local_section(s,mut v,k)
         }
         v.col("result",ui.Box { h: .Fill, gap: 8.0 }) { mut v => result(s,mut v,k) }
     }

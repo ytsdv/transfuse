@@ -241,6 +241,10 @@ fn agents_key(mut s: App, code: u32) {
         if s.difference != "" { s.difference = ""; s.preview = .Null; preview(mut s) }
         else { send(mut s,"agents.diff","{$args}") }
     }
+    if code == 'u' {
+        let rev = num(s.docs,"base_rev")
+        action(mut s,"agents.recover","{$args,\"local_hash\":${quoted(value(s.docs,"local_hash"))},\"base_rev\":$rev,\"choice\":\"base\"}")
+    }
     if code == 'm' || code == 'R' {
         let choice = if code == 'm' { "import" } else { "regenerate" }
         action(mut s,"agents.recover","{$args,\"local_hash\":${quoted(value(s.docs,"local_hash"))},\"choice\":\"$choice\"}")

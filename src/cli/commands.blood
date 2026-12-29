@@ -30,7 +30,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 struct Drift { path: str, backup: str }
 
 fn agents_command(c: Client, args: Vec<str>)
-needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+needs { Junction, sql.Db, SyncBackend, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let base = base_text()?
     let path = "${c.root}/AGENTS.local.md"
@@ -61,8 +61,15 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             for a in c.agents {
                 if a.id != id { continue }
                 let row = sql"SELECT * FROM applied WHERE path=${a.instruction_path} AND backup!=''".query_one<Applied>()?
+                if args.contains("--import-base") {
+                    let next = import_base_text(a, row, base_text()?, read_text("${c.root}/AGENTS.local.md")?)?
+                    queue_base(cached_snapshot()?.rev, next)?
+                    apply_docs(c, id)?
+                    send_pending(c)?
+                    return
+                }
                 if args.contains("--import") { import_diff(c.root, row)? }
-                else if !args.contains("--regenerate") { fail bad("Select --import or --regenerate") }
+                else if !args.contains("--regenerate") { fail bad("Select --import, --import-base or --regenerate") }
                 apply_docs(c, id)?
                 return
             }
