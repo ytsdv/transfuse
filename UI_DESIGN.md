@@ -662,66 +662,57 @@ per agent from `skills.get.placements`. A failed placement shows its error under
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ desk  ●━━━━━● sync.example.com  Live                                       Search  Ctrl+K    [Sync now] │
-├─────────────────┬────────────────────────────────────────────────────────────────────────────────────────┤
-│                 │                                                                                        │
-│  Skills      18 │ Base                 r14 · every machine │ Result              [Claude Code ▾]  9.8 KB │
-│▐ AGENTS.md      │──────────────────────────────────────────│─────────────────────────────────────────────│
-│  Machines 1 new │  ## Commits                              │    ## Commits                               │
-│  Sync       2 ◆ │                                          │                                             │
-│                 │  One change per commit. Say why          │                                             │
-│                 │  in the body, not what.                  │    One change per commit. Say why           │
-│                 │                                          │    in the body, not what.                   │
-│                 │ [Edit]                             Saved │                                             │
-│                 │──────────────────────────────────────────│  ▌ # This machine                           │
-│                 │ Local                      stays on desk │  ▌                                          │
-│                 │ ▌ # This machine                         │  ▌ Containers run under podman,             │
-│                 │ ▌                                        │  ▌ not docker.                              │
-│                 │ ▌ Containers run under podman,           │                                             │
-│                 │ ▌ not docker.                            │                                             │
-│                 │ [Edit]                  Unsaved   [Save] │                                             │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+├─────────────────┬──────────────────────────────────────────────────────────────┬─────────────────────────┤
+│  Skills      18 │ [All machines] Only this machine                      [Edit] │ Agents                  │
+│▐ AGENTS.md    ≠ │                                                              │ Claude Code    [Review] │
+│  Machines 1 new │ Commits                                                      │ Codex CLI        Synced │
+│  Sync       2 ◆ │ One change per commit. Say why in the body, not what.        │ OpenCode         Synced │
+│                 │                                                              │ Show 2 not installed    │
+└─────────────────┴──────────────────────────────────────────────────────────────┴─────────────────────────┘
 ```
 
-The left pane holds what you write. The right pane is the file the agent reads.
+The view shows one document and one list. Everything about a single agent opens in a dialog.
 
-- **Base** goes to every machine and is editable by any peer. There is no read-only mode.
-- **Local** stays here. An orange rule runs down its left edge.
-- **Result** comes from `agents.preview`, showing pure Markdown with no managed-comment header. The same orange rule marks
-  the lines that came from Local, so the source of each line is visible in the output. Cursor's `.mdc` frontmatter lines
-  are subtle; other targets have no header lines. When either Base or Local is empty there is no extra separator blank line.
+- **All machines** is Base. Any peer can edit it. **Only this machine** is Local, which is added after Base and never synced.
+  A dot on a tab marks an unsaved draft.
+- **Reading view.** The text is formatted Markdown: headings, lists, tables and code. Hard-wrapped lines are joined.
+- **Agents.** Each row has one state: `Synced`, `[Review]`, `Error`, `Too long`, `Overridden` or `Not installed`.
+- **Banner.** The "edited outside transfuse" banner is hidden in this view, because the list already marks the agent.
 
-**Preview timing.** Call `agents.preview` 150 ms after the last change with a rising `generation`, and drop any reply with an older one.
-Keep the last good text on screen meanwhile.
+**Agent dialog, synced.** Path, size against `max_bytes`, and the exact file from `agents.preview`. An orange rule marks the lines
+from Local. When `shadow` is set it names the override file, with `[Show the file]`. Drop a preview reply with an older `generation`.
 
-**Agent picker:** `ui.kit.select` with Claude Code, Codex CLI, OpenCode, Cursor, Antigravity, Gemini CLI and GitHub Copilot. An agent that isn't
-installed is listed as `not found` and can still be previewed. Each entry carries its own drift mark.
-
-**Size.** With a `max_bytes`, `ui.kit.meter` shows `9.8 of 32 KB` (Codex: 32,768 bytes, Antigravity: 24,000 bytes). It warns at 80 % and turns to
-danger at 100 %. Over the limit it reads "1.2 KB over. Codex will cut the end, which is Local." Other agents show the size alone.
-
-**Override file.** When `shadow` is set: "Codex is reading `~/.codex/AGENTS.override.md` instead of this file." `[Show the file]`.
-
-**Saving.** `Ctrl+S` saves the focused pane. `agents.saveBase` sends `base_rev` and `agents.saveLocal` sends `local_hash`. If the base moved
-meanwhile, keep the draft and show "laptop saved a newer Base." `[Compare]`. Each pane shows `Unsaved` while its text differs, and closing the
-window with a draft asks first.
-
-**Edited outside.** Shown above the result for the agent in question, and as a mark on the sidebar entry:
+**Agent dialog, edited outside.**
 
 ```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│ ≠ CLAUDE.md was edited outside transfuse. Updates to it are paused.                    │
-│   Your version is saved at ~/.config/transfuse/backups/claude-7c1e                     │
-│   [Move 3 lines to Local]  [View diff]  [Replace the file]                             │
-└────────────────────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────────┐
+│ Claude Code's file was edited                                  [Copy diff] [Close]   │
+│ ~/.claude/CLAUDE.md                                                          +1 −1   │
+│   8 unchanged lines                                                                  │
+│   9    9     - speed                                                                 │
+│  10       −  - cost                                                                  │
+│       10  +  - total cost                                                            │
+│ [ Use on all machines ]    [ Keep on this machine ]    [ Discard edit ]              │
+│ Every agent on every       Adds 1 new line for the     Restores the synced file.     │
+│ machine gets this edit.    agents here only. The       A backup is kept.             │
+│                            removed line returns.       Copy backup path              │
+└──────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-| Button | Brief's name | Call |
-|---|---|---|
-| Move 3 lines to Local | Import diff into Local Append | `agents.recover`, `choice: import` |
-| View diff | View Diff | `agents.diff`, unified, in a drawer |
-| Replace the file | Regenerate | `agents.recover`, `choice: regenerate`. The backup path is in the banner, so there is no second prompt |
+| Button | Call |
+|---|---|
+| Use on all machines | `agents.recover`, `choice: base`. Three-way merge into the current Base |
+| Keep on this machine | `agents.recover`, `choice: import`. Only adds lines |
+| Discard edit | `agents.recover`, `choice: regenerate` |
 
-Import only adds lines. When the outside edit also removed lines, add: "2 removed lines will come back."
+`agents.diff` returns `share_error` when the merge is not possible: the edit overlaps newer Base text, or it changes Local text.
+The first button is then disabled and shows that reason.
+
+The dialog is as tall as its content. Long diffs scroll, and unchanged runs fold. The same diff view is used for `[Compare]`, when a
+newer version arrives while you have a draft.
+
+**Saving.** `Ctrl+S` saves the pane in view. `agents.saveBase` sends `base_rev` and `agents.saveLocal` sends `local_hash`. If the base
+moved meanwhile, the draft stays and `[Compare]` appears. Closing the window with a draft asks first.
 
 **Editor limit in 0.0.23.** `v.editor` with `ui.SharedDocument` draws a multi-line editor, but desktop key input reaches single-line fields
 only. A test confirms it: after focus, `Commit` and `Key` events leave the document at revision 0. Ship in two steps:

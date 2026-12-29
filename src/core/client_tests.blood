@@ -58,6 +58,43 @@ test "instructions compile as pure markdown and join empty parts cleanly" {
     assert compile_instructions(cursor, "", "") == "---\nalwaysApply: true\n---\n"
 }
 
+priv fn merged(a: AgentSpec, original: str, changed: str, base: str, local: str) -> str fails { Problem } {
+    merge_base_text(a,OutsideEdit { original: original.clone(), changed: changed.clone(), base: base.clone(), local: local.clone() })?
+}
+
+test "outside edits merge into newer shared text without losing changes or leaking local notes" {
+    let md = registry("/h","","")[0]
+    // The shared text changed after the file was edited. Both changes stay, in place.
+    let old = "# Rules\none\ntwo\nthree\nfour\nfive\n"
+    let disk = "# Rules\none\ntwo\nthree\nfour\nFIVE\n"
+    let newer = "# Rules\nONE\ntwo\nthree\nfour\nfive\n"
+    let both = "# Rules\nONE\ntwo\nthree\nfour\nFIVE\n"
+    assert merged(md,old,disk,newer,"")? == both
+    for local in ["mine","mine\n","# Local\n\npaths\n"] {
+        let a = join_instructions(old,local)
+        assert merged(md,a,join_instructions(disk,local),newer,local)? == both
+        // Removed lines are removed and lines added after the local notes are kept.
+        let sep = if local.ends_with("\n") { "" } else { "\n" }
+        let next = merged(md,a,"${join_instructions("# Rules\none\nthree\nfour\nfive\n",local)}${sep}added\n",old,local)?
+        assert next == "# Rules\none\nthree\nfour\nfive\nadded\n"
+        // The notes were added on this machine after the file was last synced.
+        assert merged(md,old,"${old}end\n",old,local)? == "${old}end\n"
+        // An edit inside the notes never reaches the shared text.
+        assert (try merged(md,a,"${old}\nchanged\n",old,local)) is .Err(_)
+    }
+    // Older notes stay out of the shared text.
+    assert merged(md,"$old\nold notes\n","$newer\nold notes\n",old,"new notes\n")? == newer
+    // Overlapping changes stop instead of picking a side.
+    assert (try merged(md,old,"# Rules\nuno\ntwo\nthree\nfour\nfive\n",newer,"")) is .Err(_)
+    // An existing file adds to the shared text instead of replacing it.
+    assert merged(md,"","found\n","","")? == "found\n"
+    assert merged(md,"","found\n","shared","")? == "shared\nfound\n"
+    assert merged(md,"","shared\n","shared\n","")? == "shared\n"
+    // Cursor's header never reaches the shared text.
+    let mdc = registry("/h","","")[3]
+    assert merged(mdc,compile_instructions(mdc,old,""),compile_instructions(mdc,disk,""),newer,"")? == both
+}
+
 test "offline publish and toggle replay materializes real skills and preserves other entries" {
     provide { Junction, std.sys.Host, sql.sqlite.Memory } {
         let tmp = std.test.TempDir.new()?
@@ -712,6 +749,7 @@ test "agents.recover base adopts existing instructions without leaking local not
                 let codex_row = target_row(specs[1], true)?
                 let codex_diff = decode<std.json.Value>(agents_rpc(c, "agents.diff", decode<std.json.Value>("{\"target\":\"codex\",\"disk_hash\":\"${codex_row.disk_hash}\"}")?)?)?
                 assert (codex_diff.get("symlink") ?? .Null).as_bool() == .Some(false)
+                assert field(codex_diff, "share_error") == ""
                 let _ = agents_rpc(c, "agents.recover", decode<std.json.Value>("{\"target\":\"codex\",\"disk_hash\":\"${codex_row.disk_hash}\",\"local_hash\":\"${sha("")}\",\"base_rev\":0,\"choice\":\"base\"}")?)?
                 assert base_text()? == "# Shared rules\nBe concise.\n"
                 assert !target_row(specs[1], true)?.drift

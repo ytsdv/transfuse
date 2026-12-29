@@ -3,12 +3,17 @@
 /// native snapshot CLI flags.
 namespace transfuse.gui
 
-const SNAP_SCENES: [str; 13] = [
+const SNAP_SCENES: [str; 18] = [
     "skills",
     "agents",
     "agents-drift",
     "agents-local",
+    "agents-empty",
+    "agents-output",
+    "agents-edit",
+    "agents-found",
     "agents-symlink",
+    "agents-compare",
     "machines",
     "sync",
     "settings",
@@ -121,6 +126,8 @@ fn snap_scene_known(name: str) -> bool {
     false
 }
 
+const SNAP_RULES: str = "# Working rules\n\n## Optimization opportunities\n\nReport a better way to do something. Do not apply it.\n\nReport an opportunity only when it changes one of these things in a measurable\nway:\n\n- correctness\n- speed\n- cost\n- security\n\nState the problem, the proposed change, and the effect. Wait for the user to\nask before you change the code.\n\n## Checks\n\n1. Run the tests.\n2. Run the linter and\n   fix every finding.\n\n```sh\nblood test\nblood lint\n```\n\n| Host | Use |\n|---|---|\n| desk | builds |\n"
+
 fn snap_base_app(theme: ui.tokens.Theme, width: f32) -> App {
     let c = transfuse.client.Connection { prefix: "snap" }
     c.wire.fd = 1
@@ -162,6 +169,13 @@ fn snap_base_app(theme: ui.tokens.Theme, width: f32) -> App {
         detected: true, format: "markdown", max_bytes: 32768, bytes: 1842,
         shadow: false, drift: false, disk_hash: "disk-2", backup: .None,
     })
+    for (id,name,leaf) in [("opencode","OpenCode","AGENTS.md"),("cursor","Cursor","transfuse.mdc"),("copilot","GitHub Copilot","copilot-instructions.md")] {
+        c.view.targets.push(transfuse.TargetRow {
+            id: id.clone(), name: name.clone(), path: "C:\\Users\\tim\\.$id\\$leaf",
+            detected: id != "copilot", format: "markdown", max_bytes: 0, bytes: 1842,
+            shadow: false, drift: false, disk_hash: "disk-$id", backup: .None,
+        })
+    }
     c.view.machines.push(transfuse.Presence {
         id: "m-win", name: "DESKTOP-SGH4O35", os: "windows", arch: "x86_64",
         last_seen: 1000, last_seq: 42, online: true, revoked_at: .None,
@@ -205,6 +219,13 @@ fn snap_base_app(theme: ui.tokens.Theme, width: f32) -> App {
     s
 }
 
+fn snap_drift(mut s: App) {
+    for (i,name) in [(0u64,"codex-9ESixMBR6ZsK7ozx"),(1,"claude-3UqmoxtnQaDr0RRw")] {
+        s.conn.view.targets[i].drift = true
+        s.conn.view.targets[i].backup = .Some("C:\\Users\\tim\\.config\\transfuse\\backups\\$name")
+    }
+}
+
 fn snap_build_scene(scene: str, theme: ui.tokens.Theme, width: f32) -> App {
     let s = snap_base_app(theme, width)
     match scene {
@@ -213,44 +234,59 @@ fn snap_build_scene(scene: str, theme: ui.tokens.Theme, width: f32) -> App {
         },
         "agents" => {
             s.tab = .Agents
-            s.local = Draft { stamp: "local-empty" }
-            s.preview = std.json.Value.parse(
-                r##"{"target":"codex","bytes":48,"text":"# Shared instructions\n\nPrefer concise responses.\n","segments":{"header_lines":0,"base_lines":3,"local_lines":0}}"##
-            ) ?? .Null
+            s.base = Draft { text: SNAP_RULES, saved: SNAP_RULES, stamp: "4" }
         },
         "agents-drift" => {
             s.tab = .Agents
-            s.base = Draft { stamp: "0" }
-            s.local = Draft { stamp: "local-empty" }
-            s.conn.view.targets[0].drift = true
-            s.conn.view.targets[0].backup = .Some("C:\\Users\\tim\\.config\\transfuse\\backups\\codex-9ESixMBR6ZsK7ozx")
-            s.conn.view.targets[1].drift = true
-            s.conn.view.targets[1].backup = .Some("C:\\Users\\tim\\.config\\transfuse\\backups\\claude-3UqmoxtnQaDr0RRw")
-            s.preview = std.json.Value.parse(
-                r#"{"target":"codex","bytes":0,"text":"","segments":{"header_lines":0,"base_lines":0,"local_lines":0}}"#
-            ) ?? .Null
-            s.drift = std.json.Value.parse(
-                r##"{"symlink":false,"before":"","after":"# Global Agent Rules\n\n- Keep answers concise and direct.\n- Always run tests before finishing.\n- Prefer small, focused diffs over rewrites.\n- Never commit secrets or local env files.\n","hunks":[{"a_len":0,"b_len":6}]}"##
-            ) ?? .Null
+            snap_drift(mut s)
         },
         "agents-local" => {
             s.tab = .Agents
+            s.active = "local"
+            s.local.text.push("Edited in the editor.\n")
+        },
+        "agents-empty" => {
+            s.tab = .Agents
+            s.base = Draft { stamp: "0" }
+            s.local = Draft { stamp: "local-empty" }
+        },
+        "agents-output" => {
+            s.tab = .Agents
+            show(mut s,"agent")
             s.preview = std.json.Value.parse(
-                r##"{"target":"codex","bytes":90,"text":"# Shared instructions\n\nPrefer concise responses.\n\n# Local notes\n\nWindows workstation paths.\n","segments":{"header_lines":0,"base_lines":3,"local_lines":3}}"##
+                r##"{"target":"codex","bytes":90,"text":"# Shared instructions\n\nPrefer concise responses.\n\n# Local notes\n\nWindows workstation paths.\n","segments":{"header_lines":0,"base_lines":4,"local_lines":3}}"##
             ) ?? .Null
+        },
+        "agents-edit" => {
+            s.tab = .Agents
+            snap_drift(mut s)
+            s.target = 1
+            show(mut s,"agent")
+            let after = SNAP_RULES.replace("- cost\n","").replace("Run the tests.","Run the tests that cover the change, then run the complete test suite before you hand the work back to the user.")
+            s.drift = std.json.Value.parse("{\"symlink\":false,\"share_error\":\"\",\"before\":${q(SNAP_RULES)},\"after\":${q(after)}}") ?? .Null
+        },
+        "agents-found" => {
+            s.tab = .Agents
+            snap_drift(mut s)
+            s.base = Draft { stamp: "0" }
+            s.local = Draft { stamp: "local-empty" }
+            show(mut s,"agent")
+            s.drift = std.json.Value.parse("{\"symlink\":false,\"share_error\":\"\",\"before\":\"\",\"after\":${q(SNAP_RULES)}}") ?? .Null
         },
         "agents-symlink" => {
             s.tab = .Agents
+            snap_drift(mut s)
             s.target = 1
-            s.local = Draft { stamp: "local-empty" }
-            s.conn.view.targets[1].drift = true
-            s.conn.view.targets[1].backup = .Some("C:\\Users\\tim\\.config\\transfuse\\backups\\claude-3UqmoxtnQaDr0RRw")
-            s.preview = std.json.Value.parse(
-                r##"{"target":"claude","bytes":48,"text":"# Shared instructions\n\nPrefer concise responses.\n","segments":{"header_lines":0,"base_lines":3,"local_lines":0}}"##
-            ) ?? .Null
+            show(mut s,"agent")
             s.drift = std.json.Value.parse(
-                r#"{"symlink":true,"before":"","after":"C:\\Users\\tim\\.codex\\AGENTS.md","hunks":[{"a_len":0,"b_len":1}]}"#
+                r#"{"symlink":true,"before":"","after":"C:\\Users\\tim\\.codex\\AGENTS.md"}"#
             ) ?? .Null
+        },
+        "agents-compare" => {
+            s.tab = .Agents
+            s.base = Draft { text: "$SNAP_RULES\nMy new line.\n", saved: SNAP_RULES, stamp: "4", newer: "5", latest: SNAP_RULES.replace("- speed\n","- speed and size\n") }
+            show(mut s,"compare")
+            refresh_compare(mut s)
         },
         "machines" => {
             s.tab = .Machines
@@ -353,6 +389,7 @@ fn snap_render(opts: SnapOpts) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
     defer runner.close()
     runner.set_idle_wait_ms(0)
     let s = snap_build_scene(opts.scene, opts.theme, opts.width)
+    s.height = opts.height
     let w = opts.width
     let h = opts.height
     if !runner.next(mut s, { app, mut sh => snap_window(app, mut sh, w, h) }, draw, update) {
@@ -411,8 +448,12 @@ test "all snap scenes pass layout lint in both themes" {
         let errors = 0u64
         for mode in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
             for name in SNAP_SCENES {
-                let s = snap_build_scene(name, mode, 1120.0)
-                let w = ui.Scene.open<Msg>(256, 1120.0, 720.0)
+              for (width, height) in [(880.0f32, 560.0f32), (1040.0, 640.0), (1120.0, 720.0)] {
+                // The other views have their own narrow-width tests.
+                if width < 1120.0 && !name.starts_with("agents") { continue }
+                let s = snap_build_scene(name, mode, width)
+                s.height = height
+                let w = ui.Scene.open<Msg>(256, width, height)
                 w.prefer(.Instant)
                 let _ = w.step_with(s, mut sh, ui.OutlineText {}, { app, mut v => draw(.Main, app, mut v) })
                 let root = ui.Id.root().child("root")
@@ -439,9 +480,10 @@ test "all snap scenes pass layout lint in both themes" {
                             break
                         }
                     }
-                    std.sys.Stdio.eprintln("snap $name ${f.rule.slug()} ${f.node}: ${f.detail} [$text]")
+                    std.sys.Stdio.eprintln("snap $name $width ${f.rule.slug()} ${f.node}: ${f.detail} [$text]")
                     errors += 1
                 }
+              }
             }
         }
         assert errors == 0

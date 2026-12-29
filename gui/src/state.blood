@@ -7,7 +7,7 @@ enum WinId { Main }
 enum Tab { Skills, Agents, Machines, Sync, Settings }
 
 enum Msg {
-    Tick, Poll, Resize { width: f32 }, Theme { mode: ui.tokens.Theme }, Motion, SaveEditor, Start, Restart, Subscribe, Close, Quit,
+    Tick, Poll, Resize { width: f32, height: f32 }, Theme { mode: ui.tokens.Theme }, Motion, SaveEditor, Start, Restart, Subscribe, Close, Quit,
     AppCheckUpdate, AppStageUpdate, AppApplyUpdate, AppDismissUpdate, AppUpdatePolicy { policy: str }, AppInstallOnQuit,
     Tab { tab: Tab }, Show { panel: str }, Escape, Copy { text: str }, Sync, New, Filter,
     Input { field: str, change: ui.FieldChange }, Login { step: str },
@@ -17,7 +17,7 @@ enum Msg {
     SelectMachine { id: str },
     Find, Pick { index: u64 }, Add, Publish, Discovery { id: str, ignore: bool },
     Compare { pane: str }, UseNewer, Merge, Target { index: u64 }, Edit { pane: str }, Save { pane: str }, Recover { choice: str },
-    ToggleLocal, PreviewMode { mode: str }, ToggleUndetected,
+    Pane { pane: str }, ToggleUndetected,
     Ttl { index: u64 }, Invite, Decide { id: str, decision: str },
     More { id: str }, Revoke { id: str }, Confirm, Retry { id: str },
     Resolve { id: str }, Part { next: bool }, Choose { side: str }, File { index: u64 }
@@ -34,7 +34,7 @@ struct Draft {
 
 struct App {
     check_editor: bool = false,
-    conn: transfuse.client.Connection, skin: Skin = Skin.of(.Dark), width: f32 = 1120.0, reduced: bool = false,
+    conn: transfuse.client.Connection, skin: Skin = Skin.of(.Dark), width: f32 = 1120.0, height: f32 = 720.0, reduced: bool = false,
     root: str = "", name: str = "machine", now: i64 = 0, clock: u64 = 0, started: u64 = 0,
     storage: str = "", editor_field: ui.TextField = .{}, editor_command: str = "", default_editor: str = "",
     save_editor: bool = false,
@@ -49,8 +49,8 @@ struct App {
     hub: ui.TextField = .{}, code: ui.TextField = .{}, step: str = "", attempt: str = "",
     pair: str = "", expires: i64 = 0, invite: str = "", ttl: u64 = 0,
     confirm: str = "", confirmed_ids: Vec<str> = [], target: u64 = 0, picker: bool = false,
-    local_open: bool = false, preview_mode: str = "", show_undetected: bool = false,
-    base: Draft = .{}, local: Draft = .{}, active: str = "local", editing: str = "", cleanup: Vec<str> = [],
+    show_undetected: bool = false,
+    base: Draft = .{}, local: Draft = .{}, active: str = "base", editing: str = "", cleanup: Vec<str> = [],
     generation: i64 = 0, due: u64 = 0, preview: std.json.Value = .Null, drift: std.json.Value = .Null,
     difference: str = "", resolver: transfuse.client.Resolver = .{}, author: str = "", ancestor: i64 = 0,
     part_edits: Vec<PartEdit> = []
@@ -170,21 +170,10 @@ fn schedule_preview(mut s: App) {
     s.due = s.clock + 150000000
 }
 
-fn ensure_target(mut s: App) {
-    if s.conn.view.targets.len() == 0 { s.target = 0; return }
-    if s.target < s.conn.view.targets.len() && s.conn.view.targets[s.target].detected { return }
-    for i in 0..s.conn.view.targets.len() {
-        if s.conn.view.targets[i].detected && s.conn.view.targets[i].drift { s.target = i; return }
-    }
-    for i in 0..s.conn.view.targets.len() {
-        if s.conn.view.targets[i].detected { s.target = i; return }
-    }
-    if s.target >= s.conn.view.targets.len() { s.target = 0 }
-}
-
+/// Load what the agent dialog shows. The AGENTS.md view itself needs no per-agent data.
 fn load_target(mut s: App) {
-    ensure_target(mut s)
-    if s.conn.view.targets.len() == 0 { return }
+    if s.panel != "agent" { return }
+    if s.target >= s.conn.view.targets.len() { close_panel(mut s); return }
     let a = s.conn.view.targets[s.target]
     if a.drift {
         send(mut s,"agents.diff","{\"target\":${q(a.id)},\"disk_hash\":${q(a.disk_hash)}}")
@@ -280,7 +269,7 @@ fn reply(mut s: App, e: transfuse.client.Event) {
         }
         if e.method == "agents.saveLocal" { s.local.submitting = .None }
         if e.method == "conflicts.resolve" && e.code == -32004 { send(mut s,"conflicts.get",by_id(e.entity)) }
-        if e.method.starts_with("skills.") && e.code == -32004 { send(mut s,"view.subscribe","{\"version\":${transfuse.PROTOCOL_VERSION}}") }
+        if (e.method.starts_with("skills.") || e.method == "agents.recover") && e.code == -32004 { send(mut s,"view.subscribe","{\"version\":${transfuse.PROTOCOL_VERSION}}") }
         if e.method.starts_with("agents.save") && e.code == -32004 {
             send(mut s,"agents.read")
             report(mut s,"A newer version exists. Your draft is still here.")
@@ -299,8 +288,7 @@ fn reply(mut s: App, e: transfuse.client.Event) {
             s.details = .Null
             s.drift = .Null
             s.difference = ""
-            s.local_open = false
-            s.preview_mode = ""
+            s.active = "base"
             s.show_undetected = false
             s.code = ui.TextField {}
             s.step = ""
@@ -383,7 +371,7 @@ fn reply(mut s: App, e: transfuse.client.Event) {
         },
         "conflicts.resolve" | "conflicts.abandon" => { clear_edit(mut s); report(mut s,"Decision saved.",false) },
         "agents.saveBase" | "agents.saveLocal" | "agents.recover" => {
-            if e.method == "agents.recover" { s.preview_mode = "" }
+            if e.method == "agents.recover" && s.panel == "agent" { close_panel(mut s) }
             send(mut s,"agents.read")
             report(mut s,"Saved.",false)
         },
@@ -393,4 +381,11 @@ fn reply(mut s: App, e: transfuse.client.Event) {
         "operation.finished" => report(mut s,"Applied ${e.entity}.",false),
         _ => {},
     }
+}
+
+fn open_target(mut s: App, index: u64) {
+    if s.target != index { s.drift = .Null }
+    s.target = index
+    show(mut s,"agent")
+    load_target(mut s)
 }

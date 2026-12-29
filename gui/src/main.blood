@@ -10,7 +10,7 @@ fn shell(s: App, mut sh: ui.app.Shell<WinId,Msg>) {
         theme: s.skin.mode, motion: if s.reduced { .Reduced } else { .Full },
         screen_share_private: s.invite != "" || s.step == "code"
     })
-    sh.on_change { info => .Resize(info.w) }
+    sh.on_change { info => .Resize { width: info.w, height: info.h } }
     if dirty(s.local) || dirty(s.base) || s.resolver.id != "" { sh.on_close(.Quit) }
     sh.every("seconds",std.time.millis(1000),.Tick)
     let fd = s.conn.wire.fd

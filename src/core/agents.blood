@@ -112,20 +112,72 @@ fn import_diff(root: str, row: Applied) needs { std.sys.Fs } fails { std.sys.IoE
     write_file("$root/AGENTS.local.md", local)?
 }
 
+const EDITS_LOCAL: str = "This edit also changes text that belongs to this machine only. Copy the lines you want into the shared text, then discard the edit."
+const EDITS_OVERLAP: str = "This edit overlaps newer shared text. Copy the lines you want into the shared text, then discard the edit."
+
+/// Remove the local addendum from a compiled document. Lines added after it stay in the result.
+/// Returns None when the addendum was changed or removed.
+fn without_local(text: str, local: str) -> Option<str> {
+    if local == "" { return .Some(text.clone()) }
+    let block = "\n$local"
+    // Search a copy with a leading newline, so an addendum on the first line also matches.
+    let hay = "\n$text"
+    let found: Option<u64> = .None
+    for i in 0..hay.len() {
+        if hay.byte(i) != '\n' || !hay[i..hay.len()].starts_with(block) { continue }
+        let end = i+block.len()
+        if end == hay.len() || local.ends_with("\n") || hay.byte(end) == '\n' { found = .Some(i) }
+    }
+    let .Some(at) = found else { return .None }
+    let before = if at == 0 { "" } else { hay[1..at].clone() }
+    let after = hay[at+block.len()..hay.len()]
+    if after == "" { return .Some(before) }
+    if !local.ends_with("\n") { after = after[1..after.len()] }
+    if before != "" && !before.ends_with("\n") { before.push("\n") }
+    .Some("$before$after")
+}
+
+/// One agent file edited outside transfuse: the text last written, the text on disk now, and the
+/// current shared and local text.
+struct OutsideEdit { original: str, changed: str, base: str, local: str }
+
+/// Merge an outside edit of one agent file into the current shared text. Changes made to the shared
+/// text since that file was last written are kept. Overlapping edits fail instead of guessing.
+fn merge_base_text(a: AgentSpec, edit: OutsideEdit) -> str fails { Problem } {
+    let base = edit.base
+    let local = edit.local
+    let header = "---\nalwaysApply: true\n---\n"
+    let before = edit.original.clone()
+    let after = edit.changed.clone()
+    if a.instruction_format is .MdcAlwaysApply {
+        before = before.strip_prefix(header) ?? before
+        after = after.strip_prefix(header) ?? after
+    }
+    if before == "" {
+        // The file predates transfuse, so there is no common version to merge from.
+        let text = without_local(after,local) ?? after
+        if base == "" || text == base { return text }
+        if text == "" { return base.clone() }
+        return if base.ends_with("\n") { "$base$text" } else { "$base\n$text" }
+    }
+    let old = before.clone()
+    let new = after.clone()
+    // If the last synced file has no current addendum, the addendum is newer. Merging against the
+    // shared text then drops any older addendum from the result.
+    if without_local(before,local) is .Some(text) {
+        old = text
+        let .Some(rest) = without_local(after,local) else { fail bad(EDITS_LOCAL) }
+        new = rest
+    }
+    let merged = diff.merge_lines_3way(old,new,base,.{})
+    if merged.conflicts > 0 { fail bad(EDITS_OVERLAP) }
+    std.bytes.to_str(merged.bytes) ?? fail bad(EDITS_OVERLAP)
+}
+
 fn import_base_text(a: AgentSpec, row: Applied, base: str, local: str) -> str
 needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     if file_kind(row.path)? is .Some(.Symlink) { fail bad("Cannot import a symbolic link. Use --regenerate") }
-    let changed = read_text(row.path)?
-    let text = changed.clone()
-    if a.instruction_format is .MdcAlwaysApply {
-        text = text.strip_prefix("---\nalwaysApply: true\n---\n") ?? text
-    }
-    if local == "" { return text }
-    if text == local { return "" }
-    if text.ends_with("\n$local") {
-        return text[0..text.len() - local.len() - 1].clone()
-    }
-    import_lines(row.content, changed, base)
+    merge_base_text(a,OutsideEdit { original: row.content.clone(), changed: read_text(row.path)?, base: base.clone(), local: local.clone() })?
 }
 
 fn import_lines(original: str, changed: str, initial: str) -> str {

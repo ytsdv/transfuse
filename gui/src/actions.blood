@@ -71,14 +71,10 @@ fn jump(mut s: App, item: Item, mut cmds: ui.Cmds<Msg>) {
             if !s.wide() { s.panel = "inspector" }
         },
         .Agents => {
-            for i in 0..s.conn.view.targets.len() {
-                if s.conn.view.targets[i].id == item.id {
-                    if s.target != i { s.drift = .Null; s.preview_mode = "" }
-                    s.target = i
-                    if !s.conn.view.targets[i].detected { s.show_undetected = true }
-                }
-            }
             navigate(mut s,.Agents)
+            for i in 0..s.conn.view.targets.len() {
+                if s.conn.view.targets[i].id == item.id { open_target(mut s,i); break }
+            }
         },
         .Machines => { s.machine = item.id.clone(); navigate(mut s,.Machines) },
         .Settings => navigate(mut s,.Settings),
@@ -243,7 +239,7 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Tick => s.check_editor = true,
         .Poll => {},
-        .Resize { width } => { s.width = width; if s.wide() && (s.panel == "inspector" || s.panel == "machine_inspector") { close_panel(mut s) } },
+        .Resize { width, height } => { s.width = width; s.height = height; if s.wide() && (s.panel == "inspector" || s.panel == "machine_inspector") { close_panel(mut s) } },
         .Theme { mode } => s.skin = Skin.of(mode),
         .Motion => s.reduced = !s.reduced,
         .SaveEditor => s.save_editor = true,
@@ -277,7 +273,6 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Show { panel } => {
             show(mut s,panel)
             if panel == "palette" { cmds.focus(ui.Id.root().child("root").child("palette").child("center").child("panel").child("search")) }
-            if panel == "diff" { s.difference = unified(val(s.drift,"before"),val(s.drift,"after")) }
         },
         .Escape => {
             if s.panel != "" || s.menu != "" || s.picker { close_panel(mut s) }
@@ -347,17 +342,12 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .UseNewer => compare_choice(mut s,false),
         .Merge => compare_choice(mut s,true),
         .Target { index } => {
-            if s.target != index { s.drift = .Null; s.preview_mode = "" }
-            s.target = index
-            s.picker = false
-            load_target(mut s)
+            open_target(mut s,index)
         },
-        .ToggleLocal => s.local_open = !s.local_open,
-        .PreviewMode { mode } => s.preview_mode = move mode,
+        .Pane { pane } => s.active = move pane,
         .ToggleUndetected => s.show_undetected = !s.show_undetected,
         .Edit { pane } => {
-            if pane == "local" { s.local_open = true }
-            s.active = pane.clone()
+            if pane == "base" || pane == "local" { s.active = pane.clone() }
             s.editing = move pane
         },
         .Save { pane } => save(mut s,pane),
@@ -399,7 +389,7 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.resolver.part = transfuse.client.first_part(s.resolver.files[index])
         },
     }
-    if before != s.panel && s.panel != "" && s.panel != "palette" && s.panel != "inspector" && s.panel != "diff" && s.panel != "compare" {
+    if before != s.panel && s.panel != "" && s.panel != "palette" && s.panel != "inspector" && s.panel != "agent" && s.panel != "compare" {
         let root = ui.Id.root().child("root").child("dialog").child("center").child("middle").child("panel")
         if s.panel == "add" || s.panel == "publish" { cmds.focus(root.child("source")) }
         else { cmds.focus(root.child("footer").child("cancel")) }

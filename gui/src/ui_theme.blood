@@ -101,20 +101,20 @@ pub fn row_style(k: Skin, selected: bool) -> ui.Style {
     }
 }
 
-/// The one filled button a view may have. `ui.kit.button(.Primary)` is fixed to Blood red.
-pub fn commit_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, k: Skin, move msg: Msg) {
+/// The one filled button a view may have. `fill` matches a row of small kit buttons. `ui.kit.button(.Primary)` is fixed to Blood red.
+pub fn commit_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, k: Skin, move msg: Msg, fill: bool = false) {
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(13.0,ui.FACE_MEDIUM,.Center)
+        font: ui.Font.aligned(if fill { 11.5 } else { 13.0 },ui.FACE_MEDIUM,.Center)
         color: .Some(k.on_commit)
         bg: .Some(k.commit)
         hover_bg: .Some(ui.Color.over_srgb(k.commit,k.on_commit,0.06))
         pressed_bg: .Some(ui.Color.over_srgb(k.commit,ui.Color.from_rgb(0,1.0),0.14))
         radius: ui.tokens.RADIUS_MD
-        pad: ui.Insets.xy(ui.tokens.SPACE_MD,0.0)
+        pad: if fill { ui.Insets.xy(8.0,4.0) } else { ui.Insets.xy(ui.tokens.SPACE_MD,0.0) }
         focus_for: id
     })
-    v.button_box(key,label,.Hug,.Fixed(CONTROL_H),st,move msg)
+    v.button_box(key,label,if fill { .Fill } else { .Hug },.Fixed(if fill { 26.0 } else { CONTROL_H }),st,move msg)
 }
 
 @derive(Copy)

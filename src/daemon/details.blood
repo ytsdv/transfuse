@@ -53,7 +53,14 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             let is_symlink = file_kind(old.path)? is .Some(.Symlink)
             let changed = if is_symlink { std.sys.Fs.read_link(old.path)? } else { read_text(old.path)? }
             let additions = if is_symlink { "" } else { import_lines(old.content,changed,"") }
-            return "{\"backup\":${std.json.encode(old.backup)},\"symlink\":$is_symlink,\"hunks\":${std.json.encode(hunks(old.content,changed))},\"additions\":${std.json.encode(additions)},\"before\":${std.json.encode(old.content)},\"after\":${std.json.encode(changed)}}"
+            let share_error = ""
+            if !is_symlink {
+                let edit = OutsideEdit { original: old.content.clone(), changed: changed.clone(), base: base_text()?, local: local.clone() }
+                try { let _ = merge_base_text(a,edit)? } catch {
+                    Problem { message, .. } => share_error = message,
+                }
+            }
+            return "{\"share_error\":${std.json.encode(share_error)},\"backup\":${std.json.encode(old.backup)},\"symlink\":$is_symlink,\"hunks\":${std.json.encode(hunks(old.content,changed))},\"additions\":${std.json.encode(additions)},\"before\":${std.json.encode(old.content)},\"after\":${std.json.encode(changed)}}"
         }
         if method != "agents.recover" { fail bad("Unknown operation") }
         let choice = required(j,"choice")?

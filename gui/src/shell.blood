@@ -71,7 +71,8 @@ fn banner(s: App, mut v: ui.View<Msg>, k: Skin) {
     } else {
         for i in 0..s.conn.view.targets.len() {
             let a = s.conn.view.targets[i]
-            if a.drift { text = "≠  ${a.name} was edited outside transfuse."; action = .Jump(Item { tab: .Agents, id: a.id.clone(), label: "", kind: "" }); break }
+            // The AGENTS.md view already marks each edited agent.
+            if a.drift && !(s.tab is .Agents) { text = "≠  ${a.name} was edited outside transfuse."; action = .Jump(Item { tab: .Agents, id: a.id.clone(), label: "", kind: "" }); break }
         }
         if text == "" {
             for r in s.conn.view.skills {

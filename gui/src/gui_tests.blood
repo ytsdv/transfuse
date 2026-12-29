@@ -76,6 +76,7 @@ test "layout across wide and regular windows" {
                 for screen in 0..22u64 {
                     let s = sample()
                     s.width = width
+                    if !s.wide() { s.height = 560.0 }
                     s.skin = Skin.of(mode)
                     match screen {
                         1 => s.tab = .Agents,
@@ -92,7 +93,8 @@ test "layout across wide and regular windows" {
                             s.conn.view.approvals.clear()
                             s.conn.view.targets[0].drift = true
                             s.conn.view.targets[0].backup = .Some("/backups/codex")
-                            s.drift = std.json.Value.parse(r#"{"hunks":[{"b_len":3}]}"#)?
+                            show(mut s,"agent")
+                            s.drift = std.json.Value.parse(r#"{"before":"shared\nold\n","after":"shared\nnew\nlines\n","share_error":"This edit overlaps newer shared text. Copy the lines you want into the shared text, then discard the edit."}"#)?
                         },
                         8 => show(mut s,"add"),
                         9 => { s.tab = .Machines; show(mut s,"invite") },
@@ -1080,20 +1082,55 @@ test "discard confirmation singularizes one change" {
     }
 }
 
+fn sheet_id() -> ui.Id { ui.Id.root().child("root").child("sheet").child("center").child("panel") }
+fn agents_id() -> ui.Id { ui.Id.root().child("root").child("shell").child("body").child("composer") }
+
+test "diff rows carry both line numbers and fold long unchanged runs" {
+    let before = "1\n2\n3\n4\n5\n6\n7\n8\n9\nold\nend\n"
+    let after = "1\n2\n3\n4\n5\n6\n7\n8\n9\nnew\nmore\nend\n"
+    let d = diff_view(before,after)
+    assert d.added == 2 && d.removed == 1
+    assert d.rows[0].kind is .Gap && d.rows[0].text == "6 unchanged lines"
+    assert d.rows[1].old == 7 && d.rows[1].new == 7 && d.rows[1].text == "7"
+    assert d.rows[4].kind is .Removed && d.rows[4].old == 10 && d.rows[4].new == 0 && d.rows[4].text == "old"
+    assert d.rows[5].kind is .Added && d.rows[5].old == 0 && d.rows[5].new == 10 && d.rows[5].text == "new"
+    let last = d.rows[d.rows.len()-1]
+    assert last.kind is .Same && last.old == 11 && last.new == 12 && last.text == "end"
+    // A file that did not exist before is all additions.
+    let found = diff_view("","a\nb\n")
+    assert found.added == 2 && found.removed == 0 && found.rows.len() == 2
+    assert diff_view("","").rows.len() == 0
+}
+
+test "reading view joins hard wrapped lines and keeps lists, code, tables and imports" {
+    let rows = blocks("# Title\n\none\ntwo\n\n- item\n  rest\n  - nested\n10. ten\n@a.md\n@b.md\n```\n# code\n\n  x\n```\n| a | b |\n|---|:-:|\n| c |  |\n#tag\n")
+    let want = [(BlockKind.Title,"",0u64,"Title"),(.Text,"",0,"one two"),(.Item,"•",0,"item rest"),(.Item,"•",1,"nested"),
+        (.Item,"10.",0,"ten"),(.Text,"",0,"@a.md"),(.Text,"",0,"@b.md"),(.Code,"",0,"# code"),(.Code,"",0," "),
+        (.Code,"",0,"  x"),(.Head,"",0,""),(.Cells,"",0,""),(.Text,"",0,"#tag")]
+    assert rows.len() == want.len()
+    for i in 0..rows.len() {
+        let (kind,mark,indent,text) = want[i]
+        assert rows[i].kind == kind && rows[i].mark == mark && rows[i].indent == indent && rows[i].text == text
+    }
+    assert rows[10].cells == ["a","b"] && rows[11].cells == ["c",""]
+}
+
 test "drift recovery singularizes one line" {
-    for n in [1i64,2] {
+    for n in [1u64,2] {
         let s = sample()
         s.tab = .Agents
         s.conn.view.targets[0].drift = true
-        s.drift = std.json.Value.parse("{\"hunks\":[{\"a_len\":$n,\"b_len\":$n}]}")?
+        show(mut s,"agent")
+        let before = if n == 1 { "old\n" } else { "old\nolder\n" }
+        let after = if n == 1 { "new\n" } else { "new\nnewer\n" }
+        s.drift = std.json.Value.parse("{\"before\":${q(before)},\"after\":${q(after)}}")?
         let sh = ui.FakeShell {}
         let w = ui.Scene.open<Msg>(256,1120.0,720.0)
         w.prefer(.Instant)
         let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
-        let drift = ui.Id.root().child("root").child("shell").child("body").child("composer").child("result").child("drift")
-        let noun = if n == 1 { "line" } else { "lines" }
-        assert node_text(w,drift.child("removed")) == "$n removed $noun will come back."
-        assert node_text(w,drift.child("import").child("local")) == "Move $n $noun to Local"
+        let hint = node_text(w,sheet_id().child("choices").child("local").child("hint"))
+        assert hint == if n == 1 { "Adds 1 new line for the agents here only. The removed line returns." }
+            else { "Adds 2 new lines for the agents here only. The 2 removed lines return." }
     }
 }
 
@@ -1186,75 +1223,109 @@ test "app update dialog prompts to restart older daemon and strip has no inline 
     assert w.rect_of(panel.child("update-actions").child("restart-daemon")) is .Some(_)
 }
 
-test "agents view collapses empty local section, previews paused on-disk file, and supports adopting to shared" {
-    for width in [880.0f32,1120.0] {
+test "agents view shows one document, a quiet list, and no banner for the edit it already marks" {
+    for (width,height) in [(880.0f32,560.0f32),(1120.0,720.0)] {
         let s = sample()
+        s.conn.view.approvals.clear()
         s.tab = .Agents
         s.width = width
+        s.height = height
         s.base = Draft { stamp: "0" }
         s.local = Draft { stamp: "empty-hash" }
         s.conn.view.targets[0].drift = true
-        s.conn.view.targets[0].backup = .Some("C:\\Users\\tim/.config/transfuse/backups/codex-abc")
         s.conn.view.targets.push(transfuse.TargetRow {
             id: "cursor", name: "Cursor", path: "/home/.cursor/rules/transfuse.mdc", detected: false,
             format: "mdc", bytes: 0, max_bytes: 0, shadow: false, drift: false, backup: .None, disk_hash: ""
         })
-        s.preview = std.json.Value.parse("{\"text\":\"\",\"bytes\":0,\"segments\":{\"header_lines\":0,\"base_lines\":0,\"local_lines\":0}}")?
-        s.drift = std.json.Value.parse("{\"symlink\":false,\"before\":\"\",\"after\":\"# My rules\\nBe concise.\\n\",\"hunks\":[{\"a_len\":0,\"b_len\":2}]}")?
         let sh = ui.FakeShell {}
-        let w = ui.Scene.open<Msg>(256,width,720.0)
+        let cmds = ui.Cmds.new<Msg>()
+        let w = ui.Scene.open<Msg>(256,width,height)
         w.prefer(.Instant)
         let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+        let shell = ui.Id.root().child("root").child("shell")
+        let doc = agents_id().child("doc")
+        let rail = agents_id().child("agents")
+        assert w.rect_of(shell.child("banner")) is .None
+        assert node_text(w,doc.child("text").child("empty")).contains("Review an agent's file")
+        assert node_text(w,rail.child("codex").child("review")) == "Review"
+        assert w.rect_of(rail.child("cursor")) is .None
 
-        let body = ui.Id.root().child("root").child("shell").child("body").child("composer")
-        let inputs = body.child("inputs")
-        let res = body.child("result")
-        // Local section is collapsed by default when empty.
-        assert w.rect_of(inputs.child("local").child("header").child("expand")) is .Some(_)
-        assert w.rect_of(inputs.child("local").child("draft")) is .None
-        // Empty Base well shows helpful empty text rather than a stray gutter.
-        assert node_text(w,inputs.child("base").child("draft").child("empty")).contains("No shared instructions yet")
-        // Detected targets are shown directly, undetected hidden until toggled.
-        assert w.rect_of(res.child("targets").child("codex")) is .Some(_)
-        assert w.rect_of(res.child("targets").child("cursor")) is .None
-        // Drift card offers Use as Shared and Move 2 lines to Local.
-        assert node_text(w,res.child("drift").child("import").child("base")) == "Use as Shared"
-        assert node_text(w,res.child("drift").child("import").child("local")) == "Move 2 lines to Local"
-        // Paused target with empty Base+Local defaults preview to On disk lines.
-        assert node_text(w,res.child("preview").child("line0").child("text")) == "# My rules"
-
-        // Expanding Local shows the pane with no stray orange gutter bar on empty text.
-        let cmds = ui.Cmds.new<Msg>()
-        update(mut s,.ToggleLocal,mut cmds)
-        update(mut s,.PreviewMode("output"),mut cmds)
+        // The second pane and the uninstalled agents appear on request.
+        update(mut s,.Pane("local"),mut cmds)
         update(mut s,.ToggleUndetected,mut cmds)
         w.invalidate()
         let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
-        assert w.rect_of(inputs.child("local").child("draft").child("empty")) is .Some(_)
-        assert w.rect_of(inputs.child("local").child("draft").child("line0")) is .None
-        assert w.rect_of(res.child("targets").child("cursor")) is .Some(_)
-        assert node_text(w,res.child("preview").child("empty")).contains("Synced output is empty")
+        assert node_text(w,doc.child("text").child("empty")).contains("never synced")
+        assert node_text(w,rail.child("cursor").child("status")) == "Not installed"
 
-        // Recovering with base sends agents.recover with choice=base and base_rev.
+        // Other views still show the banner. Its button opens the review directly.
+        s.tab = .Skills
+        w.invalidate()
+        let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+        assert w.rect_of(shell.child("banner").child("review")) is .Some(_)
+        update(mut s,.Jump(Item { tab: .Agents, id: "codex", label: "", kind: "" }),mut cmds)
+        assert s.tab is .Agents && s.panel == "agent" && s.target == 0
+    }
+}
+
+test "review shows the edit with its choices, fits short windows, and closes when recovery succeeds" {
+    for (width,height) in [(880.0f32,560.0f32),(1120.0,720.0)] {
+        let s = sample()
+        let cmds = ui.Cmds.new<Msg>()
+        s.tab = .Agents
+        s.width = width
+        s.height = height
+        s.conn.view.targets[0].drift = true
+        update(mut s,.Target(0),mut cmds)
+        assert (transfuse.next_frame(mut s.conn.wire.tx)? ?? "").contains("agents.diff")
+        let long = ""
+        for i in 0..600u64 { long.push("line $i\n") }
+        for text in ["one\n",long] {
+            s.drift = std.json.Value.parse("{\"before\":\"\",\"after\":${q(text)},\"share_error\":\"\"}")?
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(256,width,height)
+            w.prefer(.Instant)
+            let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+            let panel = w.rect_of(sheet_id()) ?? fail transfuse.bad("Missing review")
+            assert panel.y >= 0.0 && panel.y+panel.h <= height
+            // A small edit gives a small dialog.
+            if text == "one\n" { assert panel.h < 260.0 }
+            else { assert node_text(w,sheet_id().child("diff").child("more").child("text")).contains("200 more lines") }
+            assert node_text(w,sheet_id().child("diff").child("line0").child("sign")) == "+"
+            assert w.rect_of(sheet_id().child("header").child("copy")) is .Some(_)
+            assert node_text(w,sheet_id().child("choices").child("base").child("button")) == "Use on all machines"
+        }
+        // The daemon says why an edit cannot be shared.
+        s.drift = std.json.Value.parse(r#"{"before":"a\n","after":"b\n","share_error":"This edit overlaps newer shared text."}"#)?
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(256,width,height)
+        w.prefer(.Instant)
+        let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+        let base = sheet_id().child("choices").child("base")
+        assert node_text(w,base.child("hint")) == "This edit overlaps newer shared text."
+        assert node_text(w,base.child("button").child("label")) == "Use on all machines"
+
         update(mut s,.Recover("base"),mut cmds)
         let sent = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
-        assert sent.contains("agents.recover") && sent.contains("\"choice\":\"base\"") && sent.contains("\"base_rev\":0")
+        assert sent.contains("agents.recover") && sent.contains("\"choice\":\"base\"") && sent.contains("\"base_rev\":1")
+        reply(mut s,.{ method: "agents.recover", error: "Stale", code: -32004 })
+        assert s.panel == "agent" && pending(s,"view.subscribe")
+        reply(mut s,.{ method: "agents.recover" })
+        assert s.panel == ""
     }
 }
 
 test "agents view handles symlink drift cleanly without broken import action" {
     let s = sample()
     s.tab = .Agents
-    s.base.stamp = "0"
-    s.local.stamp = "empty-hash"
     s.conn.view.targets[0].drift = true
-    s.drift = std.json.Value.parse("{\"symlink\":true,\"before\":\"\",\"after\":\"/home/tim/.codex/AGENTS.md\",\"hunks\":[{\"a_len\":0,\"b_len\":1}]}")?
+    show(mut s,"agent")
+    s.drift = std.json.Value.parse("{\"symlink\":true,\"before\":\"\",\"after\":\"/home/tim/.codex/AGENTS.md\"}")?
     let sh = ui.FakeShell {}
     let w = ui.Scene.open<Msg>(256,1120.0,720.0)
     w.prefer(.Instant)
     let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
-    let drift = ui.Id.root().child("root").child("shell").child("body").child("composer").child("result").child("drift")
-    assert node_text(w,drift.child("title")).contains("is a symlink")
-    assert node_text(w,drift.child("actions").child("replace")) == "Replace symlink with synced file"
-    assert w.rect_of(drift.child("import")) is .None
+    assert node_text(w,sheet_id().child("header").child("title")).contains("is a link")
+    assert node_text(w,sheet_id().child("actions").child("replace")) == "Replace link with synced file"
+    assert w.rect_of(sheet_id().child("choices")) is .None
 }

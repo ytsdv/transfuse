@@ -248,7 +248,7 @@ base/AGENTS.md (synced via hub)
 - **Pure Markdown output:** compiled `AGENTS.md` / `CLAUDE.md` files contain no managed-comment header. The extra separator newline is omitted when either `base` or `local` is empty, so the joined text is exactly `base`, `local`, or `base + "\n" + local`.
 - Cursor's `.mdc` target keeps its `---\nalwaysApply: true\n---\n` frontmatter prefix; it is not part of the Markdown formats.
 - Written atomically (temp file + fsync + OS-appropriate replace) as a real file (never symlinked, since Claude's Edit/Write tools refuse symlinked `CLAUDE.md`).
-- **Drift protection:** Relies strictly on local SQLite content hashes. Before writing, compare the on-disk file hash to the last applied hash recorded in local SQLite. If externally modified, back it up, pause updates for that target only, and prompt to **Import diff into `AGENTS.local.md`** or **Regenerate**. Never silently overwrite.
+- **Drift protection:** Relies strictly on local SQLite content hashes. Before writing, compare the on-disk file hash to the last applied hash recorded in local SQLite. If externally modified, back it up, pause updates for that target only, and prompt to **merge the edit into `base/AGENTS.md`**, **import added lines into `AGENTS.local.md`** or **regenerate**. Never silently overwrite. The Base merge is three-way (last applied text, file on disk, current Base), so newer Base edits survive. Overlapping edits fail with a reason.
 - Warns if compiled output exceeds an agent's configured `max_bytes` budget or if a shadow file (e.g. `~/.codex/AGENTS.override.md`) exists.
 
 ---
@@ -320,7 +320,7 @@ Without `--machine`, `enable`/`disable` act on this machine and stay offline-fir
 
 ### Desktop GUI (`transfuse-gui`)
 - Built in Blood (`pkg/ui` + `pkg/ui.app`), speaking to the local daemon via JSON-RPC.
-- Views: **Skills** (search + toggle list + update badges, focused on this machine with a fleet count badge), **`AGENTS.md`** (split-pane Base + Local Append → live daemon-rendered Effective preview + drift banner), **Machines** (approval banners, invite generator, machine list + Machine Inspector for per-machine skill switches, revoke with self/last-machine guards), **Sync & Conflicts** (3-way diff resolution).
+- Views: **Skills** (search + toggle list + update badges, focused on this machine with a fleet count badge), **`AGENTS.md`** (one formatted document with Base and Local tabs + agent list; a dialog per agent shows the daemon-rendered file or the outside edit as a diff), **Machines** (approval banners, invite generator, machine list + Machine Inspector for per-machine skill switches, revoke with self/last-machine guards), **Sync & Conflicts** (3-way diff resolution).
 - The Skills Inspector adds an **"Enabled on machines"** section: orange switches for this machine, blue switches for remote peers (live-only, disabled while offline), with `All`/`None` quick actions. The Machines view has a right-hand Machine Inspector listing every skill with switches for the selected machine.
 
 ---

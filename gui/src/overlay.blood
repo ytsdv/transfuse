@@ -107,19 +107,8 @@ fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
         }
         return
     }
-    if s.panel == "diff" || s.panel == "compare" {
-        ui.kit.drawer(mut v,"diff",true,"Compare changes",k.mode,.{ size: 640.0 },.Close) { mut v =>
-            if s.panel == "compare" {
-                body(mut v,"Merge both versions or replace your draft with the newer version.",k.warn)
-                v.row("choices",row()) { mut v =>
-                    btn(mut v,"merge","Merge changes",k,.Merge)
-                    btn(mut v,"newer","Use newer version",k,.UseNewer)
-                }
-            }
-            well(mut v,"diff",s.difference,k)
-        }
-        return
-    }
+    if s.panel == "agent" { agent_sheet(s,mut v,k); return }
+    if s.panel == "compare" { compare_sheet(s,mut v,k); return }
     let name = machine_name(s,s.confirm)
     let title = match s.panel {
         "invite" => "Invite a machine", "add" => "Add a skill", "publish" => "Publish folder",

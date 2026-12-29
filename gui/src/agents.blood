@@ -1,14 +1,13 @@
 namespace transfuse.gui
 
+const RAIL_W: f32 = 232.0
+const SHEET_W: f32 = 760.0
+/// Rows drawn in one diff. Copy diff always has every line.
+const DIFF_ROWS: u64 = 400
+
 fn note(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, role: Type = .Body) {
     let st = v.style(ui.Style { font: role.font(), color: .Some(color) })
     v.text_box(key,text,.Fill,.Hug,st)
-}
-
-fn line_count(text: str) -> u64 {
-    if text == "" { return 0 }
-    let lines = text.split("\n")
-    if text.ends_with("\n") && lines.len() > 0 { lines.len() - 1 } else { lines.len() }
 }
 
 fn pill_tab(mut v: ui.View<Msg>, key: str, title: str, active: bool, k: Skin, move msg: Msg) {
@@ -20,10 +19,10 @@ fn pill_tab(mut v: ui.View<Msg>, key: str, title: str, active: bool, k: Skin, mo
     v.button_box(key,title,.Hug,.Fixed(24.0),st,move msg)
 }
 
-fn well(mut v: ui.View<Msg>, key: str, text: str, k: Skin, header: u64 = 0, local: u64 = std.u64.MAX, empty: str = "", fixed_h: f32 = 0.0) {
+fn well(mut v: ui.View<Msg>, key: str, text: str, k: Skin, header: u64 = 0, local: u64 = std.u64.MAX, empty: str = "", max_h: f32 = 0.0) {
     let st = v.style(ui.Style { bg: .Some(k.well), pad: ui.Insets.all(10.0), radius: 6.0 })
     let rule = v.style(ui.Style { bg: .Some(k.machine) })
-    v.scroll(key,ui.Box { style: st, h: if fixed_h > 0.0 { .Fixed(fixed_h) } else { .Fill } }) { mut v =>
+    v.scroll(key,ui.Box { style: st, h: if max_h > 0.0 { .Hug } else { .Fill }, max_h }) { mut v =>
         if text == "" {
             if empty != "" { note(mut v,"empty",empty,k.base.muted,.Body) }
             return
@@ -44,279 +43,443 @@ fn has_paused_target(s: App) -> bool {
     false
 }
 
-fn local_expanded(s: App) -> bool {
-    s.local_open || s.local.text != "" || dirty(s.local) || s.local.newer != ""
-}
-
-fn base_pane(s: App, mut v: ui.View<Msg>, k: Skin) {
-    let d = s.base
-    let empty = if has_paused_target(s) {
-        "No shared instructions yet. Adopt an existing file from an agent on the right, or click Edit to start writing."
-    } else {
-        "No shared instructions yet. Click Edit to write instructions synced to all your machines."
-    }
-    v.col("base",ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
-        v.row("heading",row(28.0)) { mut v =>
-            ink(mut v,"name","Shared AGENTS.md",.Heading,k.base.text)
-            space(mut v)
-            ink(mut v,"scope","r${d.stamp} · synced to all machines",.Small,k.base.muted)
-        }
-        well(mut v,"draft",d.text,k,0,std.u64.MAX,empty)
-        v.row("actions",row(30.0)) { mut v =>
-            btn(mut v,"edit","Edit",k,.Edit("base"),d.stamp == "")
-            space(mut v)
-            ink(mut v,"state",if dirty(d) { "Unsaved" } else { "Saved" },.Small,k.base.muted)
-            if d.newer != "" { btn(mut v,"compare","Compare",k,.Compare("base")) }
-            else if dirty(d) {
-                if d.submitting is .Some(_) { btn(mut v,"save","Saving…",k,.Save("base"),true) }
-                else { commit_button(mut v,"save","Save",k,.Save("base")) }
-            }
-        }
-    }
-}
-
-fn local_section(s: App, mut v: ui.View<Msg>, k: Skin) {
-    let d = s.local
-    let machine = fit(local_name(s),20)
-    if !local_expanded(s) {
-        let card = v.style(ui.Style {
-            bg: .Some(k.base.surface),
-            border_w: 1.0,
-            border: .Some(k.hairline),
-            radius: 6.0,
-            pad: ui.Insets.all(10.0)
-        })
-        let mark = v.style(ui.Style { bg: .Some(k.machine), radius: 2.0 })
-        v.col("local",ui.Box { style: card, gap: 4.0 }) { mut v =>
-            v.row("header",row(26.0)) { mut v =>
-                v.rect("mark",ui.Box { style: mark, w: .Fixed(3.0), h: .Fixed(14.0) })
-                ink(mut v,"name","This machine only",.Strong,k.machine_ink)
-                space(mut v)
-                btn(mut v,"expand","Add local notes",k,.ToggleLocal)
-            }
-            note(mut v,"summary","Optional addendum appended after Shared on $machine (AGENTS.local.md). Never synced.",k.base.muted,.Small)
-        }
-        return
-    }
-    let can_hide = d.text == "" && !dirty(d) && d.newer == ""
-    let empty = "Appended after Shared AGENTS.md on $machine only (AGENTS.local.md). Useful for machine paths or private notes."
-    v.col("local",ui.Box { gap: 6.0 }) { mut v =>
-        v.row("heading",row(26.0)) { mut v =>
-            ink(mut v,"name","This machine only",.Heading,k.machine_ink)
-            space(mut v)
-            ink(mut v,"scope","stays on $machine",.Small,k.base.muted)
-            if can_hide { pill_tab(mut v,"hide","Hide",false,k,.ToggleLocal) }
-        }
-        note(mut v,"hint","AGENTS.local.md · appended after Shared, never synced to other machines.",k.base.muted,.Small)
-        well(mut v,"draft",d.text,k,0,0,empty,156.0)
-        v.row("actions",row(30.0)) { mut v =>
-            btn(mut v,"edit","Edit",k,.Edit("local"),d.stamp == "")
-            space(mut v)
-            ink(mut v,"state",if dirty(d) { "Unsaved" } else { "Saved" },.Small,k.base.muted)
-            if d.newer != "" { btn(mut v,"compare","Compare",k,.Compare("local")) }
-            else if dirty(d) {
-                if d.submitting is .Some(_) { btn(mut v,"save","Saving…",k,.Save("local"),true) }
-                else { commit_button(mut v,"save","Save",k,.Save("local")) }
-            }
-        }
-    }
-}
-
-fn drift_banner(s: App, mut v: ui.View<Msg>, k: Skin, a: transfuse.TargetRow) {
-    let name = transfuse.path_leaf(a.path) ?? a.path.clone()
-    let is_symlink = (s.drift.get("symlink") ?? .Null).as_bool() == .Some(true)
-    let added = 0i64
-    let removed = 0i64
-    let hunks = s.drift.get("hunks") ?? .Null
-    for i in 0..hunks.len() {
-        let h = hunks.at(i) ?? .Null
-        added += num(h,"b_len")
-        removed += num(h,"a_len")
-    }
-    let card = v.style(ui.Style {
-        bg: .Some(k.base.surface),
-        border_w: 1.0,
-        border: .Some(k.warn.with_alpha(0.38)),
-        radius: 6.0,
-        pad: ui.Insets.all(10.0)
-    })
-    v.col("drift",ui.Box { style: card, gap: 6.0 }) { mut v =>
-        if s.drift.is_null() {
-            note(mut v,"title","≠ $name was edited outside transfuse. Syncing is paused.",k.warn,.Strong)
-            copy_line(mut v,"backup",display_path(a.backup ?? ""),k,44)
-            ink(mut v,"loading","Loading on-disk changes…",.Small,k.base.muted)
-            return
-        }
-        if is_symlink {
-            note(mut v,"title","≠ $name is a symlink. Syncing is paused.",k.warn,.Strong)
-            note(mut v,"target","Points to ${display_path(val(s.drift,"after"))}",k.base.muted,.CodeSmall)
-            copy_line(mut v,"backup",display_path(a.backup ?? ""),k,44)
-            v.row("actions",row(30.0)) { mut v =>
-                commit_button(mut v,"replace","Replace symlink with synced file",k,.Recover("regenerate"))
-            }
-            return
-        }
-        let disk_lines = line_count(val(s.drift,"after"))
-        let first_time = s.base.text == "" && val(s.drift,"before") == ""
-        if first_time {
-            let noun = if disk_lines == 1 { "line" } else { "lines" }
-            note(mut v,"title","≠ Existing $name found ($disk_lines $noun). Syncing is paused.",k.warn,.Strong)
-            note(mut v,"guide","Adopt into Shared AGENTS.md to sync everywhere, move to Local for this machine only, or replace.",k.base.muted,.Small)
-        } else {
-            note(mut v,"title","≠ $name was edited outside transfuse. Syncing is paused.",k.warn,.Strong)
-        }
-        copy_line(mut v,"backup",display_path(a.backup ?? ""),k,44)
-        if removed > 0 {
-            let noun = if removed == 1 { "line" } else { "lines" }
-            ink(mut v,"removed","$removed removed $noun will come back.",.Small,k.warn)
-        }
-        let noun = if added == 1 { "line" } else { "lines" }
-        let base_disabled = dirty(s.base) || s.base.stamp == "" || (added == 0 && removed == 0)
-        let base_label = if s.base.text == "" { "Use as Shared" } else { "Apply to Shared" }
-        v.row("import",row(30.0)) { mut v =>
-            if s.base.text == "" && !base_disabled {
-                commit_button(mut v,"base",base_label,k,.Recover("base"))
-            } else {
-                btn(mut v,"base",base_label,k,.Recover("base"),base_disabled)
-            }
-            btn(mut v,"local","Move $added $noun to Local",k,.Recover("import"),dirty(s.local) || added == 0)
-        }
-        v.row("secondary",row(28.0)) { mut v =>
-            btn(mut v,"replace","Replace file",k,.Recover("regenerate"))
-            btn(mut v,"diff","View diff",k,.Show("diff"))
-        }
-    }
-}
-
 fn size_label(n: u64) -> str { "${n/1024}.${(n%1024)*10/1024} KB" }
 
-fn target_list(s: App, mut v: ui.View<Msg>, k: Skin) {
-    let detected_count = 0u64
-    let paused_count = 0u64
-    for t in s.conn.view.targets {
-        if t.detected { detected_count += 1 }
-        if t.drift { paused_count += 1 }
-    }
-    let undetected_count = s.conn.view.targets.len() - detected_count
-    let show_all = s.show_undetected || detected_count == 0
-    v.row("heading",row(28.0)) { mut v =>
-        ink(mut v,"label","Agent files",.Heading,k.base.text)
-        space(mut v)
-        if paused_count > 0 {
-            ink(mut v,"summary","$paused_count paused",.Small,k.warn)
-        } else if detected_count > 0 {
-            ink(mut v,"summary","$detected_count synced",.Small,k.ok)
+
+// ---- Shared text, formatted for reading ----
+
+@derive(Copy, Eq, Show)
+enum BlockKind { Title, Heading, Text, Item, Code, Head, Cells }
+
+struct Block { kind: BlockKind, text: str, mark: str = "", indent: u64 = 0, cells: Vec<str> = [] }
+
+fn list_mark(line: str) -> str {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") { return "•" }
+    let digits = 0u64
+    while digits < line.len() && line.byte(digits) >= '0' && line.byte(digits) <= '9' { digits += 1 }
+    if digits > 0 && digits < 4 && line[digits..line.len()].starts_with(". ") { return line[0..digits+1].clone() }
+    ""
+}
+
+fn table_cells(line: str) -> Vec<str> {
+    let cells: Vec<str> = []
+    let inner = line.strip_prefix("|") ?? line
+    for cell in (inner.strip_suffix("|") ?? inner).split("|") { cells.push(cell.trim()) }
+    cells
+}
+
+/// The `|---|:--:|` line under a table header.
+fn table_rule(cells: Vec<str>) -> bool {
+    for cell in cells { if cell == "" || cell.replace("-","").replace(":","") != "" { return false } }
+    true
+}
+
+/// Split Markdown into blocks and rejoin hard-wrapped lines. Fenced code stays verbatim.
+fn blocks(text: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let fence = false
+    let join = false
+    for raw in text.split("\n") {
+        let full = raw.strip_suffix("\r") ?? raw
+        let line = full.trim()
+        if line.starts_with("```") { fence = !fence; join = false; continue }
+        if fence {
+            out.push(Block { kind: .Code, text: if full == "" { " " } else { full.clone() } })
+            continue
         }
-        if undetected_count > 0 && detected_count > 0 {
-            let toggle = if show_all { "Detected ($detected_count)" } else { "All (${s.conn.view.targets.len()})" }
-            pill_tab(mut v,"toggle-undetected",toggle,show_all,k,.ToggleUndetected)
+        if line.starts_with("|") {
+            join = false
+            let cells = table_cells(line)
+            if table_rule(cells) {
+                let last = out.len()
+                if last > 0 && out[last-1].kind is .Cells { out[last-1].kind = .Head }
+            } else { out.push(Block { kind: .Cells, text: "", cells }) }
+            continue
+        }
+        if line == "" { join = false; continue }
+        let level = 0u64
+        while level < line.len() && line.byte(level) == '#' { level += 1 }
+        if level > 0 && level < 7 && line[level..line.len()].starts_with(" ") {
+            out.push(Block { kind: if level == 1 { .Title } else { .Heading }, text: line[level..line.len()].trim() })
+            join = false
+            continue
+        }
+        let mark = list_mark(line)
+        if mark != "" {
+            let skip = if mark == "•" { 1 } else { mark.len() }
+            let pad = full.len()-full.trim_start().len()
+            out.push(Block { kind: .Item, text: line[skip..line.len()].trim(), mark, indent: std.num.min(pad/2,4u64) })
+        } else if join && !line.starts_with("@") {
+            let last = out.len()-1
+            out[last].text.push(" ")
+            out[last].text.push(line)
+        } else { out.push(Block { kind: .Text, text: line.clone() }) }
+        // Two trailing spaces are a Markdown line break. An @ line is an import.
+        join = !full.ends_with("  ") && !line.starts_with("@")
+    }
+    out
+}
+
+/// Space above a block. Rows of one list, table or code sample stay together.
+fn block_gap(before: BlockKind, kind: BlockKind) -> f32 {
+    match kind {
+        .Title => 22.0, .Heading => 18.0,
+        .Item => if before is .Item { 4.0 } else { 8.0 },
+        .Code => if before is .Code { 0.0 } else { 10.0 },
+        .Cells => if before is .Head || before is .Cells { 0.0 } else { 10.0 },
+        .Head | .Text => 10.0,
+    }
+}
+
+fn document(mut v: ui.View<Msg>, text: str, k: Skin, empty: str) {
+    v.scroll("text",ui.Box { h: .Fill }) { mut v =>
+        if text.trim() == "" { note(mut v,"empty",empty,k.base.muted); return }
+        let rows = blocks(text)
+        for i in 0..rows.len() {
+            let b = rows[i]
+            let top = if i == 0 { 0.0f32 } else { block_gap(rows[i-1].kind,b.kind) }
+            match b.kind {
+                .Head | .Cells => v.col("b$i",ui.Box { max_w: 720.0, pad: ui.Insets { top } }) { mut v =>
+                    v.row("cells",ui.Box { gap: 14.0, pad: ui.Insets.xy(0.0,6.0) }) { mut v =>
+                        for c in 0..b.cells.len() { note(mut v,"c$c",b.cells[c],k.base.text,if b.kind is .Head { .Heading } else { .Body }) }
+                    }
+                    divider(mut v,"edge",k)
+                },
+                .Item => v.row("b$i",ui.Box { max_w: 720.0, gap: 8.0, pad: ui.Insets { left: b.indent.to_f32()*18.0, top } }) { mut v =>
+                    let st = v.style(ui.Style { font: Type.Body.font(), color: .Some(k.base.muted) })
+                    v.text_box("mark",b.mark,.Fixed(if b.mark == "•" { 10.0 } else { 24.0 }),.Hug,st)
+                    note(mut v,"text",b.text,k.base.text)
+                },
+                _ => v.col("b$i",ui.Box { max_w: 720.0, pad: ui.Insets { top } }) { mut v =>
+                    let role = match b.kind { .Title => Type.Title, .Heading => Type.Heading, .Code => Type.Code, _ => Type.Body }
+                    note(mut v,"text",b.text,k.base.text,role)
+                },
+            }
         }
     }
-    v.col("targets",ui.Box { gap: 2.0 }) { mut v =>
-        for i in 0..s.conn.view.targets.len() {
-            let t = s.conn.view.targets[i]
-            if !show_all && !t.detected && i != s.target { continue }
-            let selected = i == s.target
-            let st = v.style(row_style(k,selected))
-            let leaf = transfuse.path_leaf(t.path) ?? t.path.clone()
-            v.row(t.id,ui.Box { style: st, ..row(28.0) }) { mut v =>
-                ink(mut v,"name",t.name,if selected { .Strong } else { .Body },if t.detected { k.base.text } else { k.base.muted })
-                ink(mut v,"file",leaf,.CodeSmall,k.base.muted)
+}
+
+fn instructions(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let base = s.active != "local"
+    let pane = if base { "base" } else { "local" }
+    let d = if base { s.base.clone() } else { s.local.clone() }
+    v.col("doc",ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("header",row(30.0)) { mut v =>
+            // A dot marks a draft on the pane that is not in view.
+            let tabs: Vec<str> = [if dirty(s.base) { "All machines •" } else { "All machines" },
+                if dirty(s.local) { "Only this machine •" } else { "Only this machine" }]
+            ui.kit.segments(mut v,"pane",tabs,if base { 0 } else { 1 },292.0,k.mode) { i => .Pane(if i == 0 { "base" } else { "local" }) }
+            space(mut v)
+            if d.newer != "" { btn(mut v,"compare","Compare",k,.Compare(pane.clone())) }
+            else if dirty(d) {
+                if d.submitting is .Some(_) { btn(mut v,"save","Saving…",k,.Save(pane.clone()),true) }
+                else { commit_button(mut v,"save","Save",k,.Save(pane.clone())) }
+            }
+            btn(mut v,"edit","Edit",k,.Edit(pane.clone()),d.stamp == "")
+        }
+        let empty = if !base { "Nothing here yet. Text you add is given to the agents on ${fit(local_name(s),24)} and never synced." }
+            else if has_paused_target(s) { "No shared instructions yet. Review an agent's file to start from it, or click Edit." }
+            else { "No shared instructions yet. Click Edit to write them." }
+        document(mut v,d.text,k,empty)
+    }
+}
+
+// ---- Agents ----
+
+/// One word per agent. Only a state that needs attention gets a color.
+fn target_status(t: transfuse.TargetRow, k: Skin) -> (str, ui.Color) {
+    if t.error is .Some(_) { return ("Error",k.danger) }
+    if !t.detected { return ("Not installed",k.base.muted) }
+    if t.max_bytes > 0 && t.bytes > t.max_bytes { return ("Too long",k.danger) }
+    if t.shadow { return ("Overridden",k.warn) }
+    ("Synced",k.base.muted)
+}
+
+fn agents_rail(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let targets = s.conn.view.targets
+    let detected = 0u64
+    for t in targets { if t.detected { detected += 1 } }
+    let hidden = targets.len()-detected
+    let show_all = s.show_undetected || detected == 0
+    v.scroll("agents",ui.Box { w: .Fixed(RAIL_W), h: .Fill, gap: 2.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.row("heading",ui.Box { pad: ui.Insets.xy(8.0,0.0), ..row(30.0) }) { mut v =>
+            ink(mut v,"label","Agents",.Heading,k.base.text)
+        }
+        for i in 0..targets.len() {
+            let t = targets[i]
+            if !show_all && !t.detected && !t.drift { continue }
+            let st = v.style(row_style(k,false))
+            v.row(t.id,ui.Box { style: st, ..row(34.0) }) { mut v =>
+                ink(mut v,"name",fit(t.name,18),.Body,if t.detected { k.base.text } else { k.base.muted })
                 space(mut v)
                 if t.drift {
-                    ink(mut v,"status","≠ Paused",.Small,k.warn)
-                } else if t.error is .Some(_) {
-                    ink(mut v,"status","× Error",.Small,k.danger)
-                } else if !t.detected {
-                    ink(mut v,"status","not found",.Small,k.base.muted)
+                    let st = v.style(ui.Style {
+                        font: ui.Font.aligned(11.5,ui.FACE_MEDIUM,.Center), color: .Some(k.warn),
+                        border_w: 1.0, border: .Some(k.warn.with_alpha(0.5)), hover_bg: .Some(k.hover), pressed_bg: .Some(k.press),
+                        bg: .Some(ui.Color.clear()), radius: 6.0, pad: ui.Insets.xy(8.0,0.0)
+                    })
+                    v.button_box("review","Review",.Hug,.Fixed(24.0),st,.Target(i))
                 } else {
-                    let over = t.max_bytes > 0 && t.bytes > t.max_bytes
-                    let warn = t.max_bytes > 0 && t.bytes*5 >= t.max_bytes*4
-                    let col = if over { k.danger } else if warn { k.warn } else { k.base.muted }
-                    ink(mut v,"status",size_label(t.bytes),.Small,col)
+                    let (word,color) = target_status(t,k)
+                    ink(mut v,"status",word,.Small,color)
                 }
             }
             v.on_click(.Target(i))
         }
-    }
-}
-
-fn result(s: App, mut v: ui.View<Msg>, k: Skin) {
-    if s.conn.view.targets.len() == 0 {
-        ink(mut v,"empty","No agent targets configured.",.Body,k.base.muted)
-        return
-    }
-    let idx = if s.target < s.conn.view.targets.len() { s.target } else { 0u64 }
-    let a = s.conn.view.targets[idx]
-    target_list(s,mut v,k)
-    divider(mut v,"targets-edge",k)
-    copy_line(mut v,"path",display_path(a.path),k,54)
-    let bytes = num(s.preview,"bytes").to_u64()
-    let max = a.max_bytes
-    if max > 0 {
-        let ratio = bytes.to_f32()/max.to_f32()
-        let color = if ratio >= 1.0 { k.danger } else if ratio >= 0.8 { k.warn } else { k.base.muted }
-        v.row("budget",row(22.0)) { mut v =>
-            ink(mut v,"size","${size_label(bytes)} of ${size_label(max)}",.Small,color)
-            ui.kit.meter(mut v,"meter",ratio,0.8,1.0,120.0,k.mode)
+        if hidden > 0 && detected > 0 {
+            pill_tab(mut v,"toggle-undetected",if show_all { "Hide not installed" } else { "Show $hidden not installed" },false,k,.ToggleUndetected)
         }
-        if bytes > max { note(mut v,"over","${size_label(bytes-max)} over. ${a.name} will cut the end, which is Local.",k.danger,.Small) }
-    } else {
-        ink(mut v,"size","Synced size: ${size_label(bytes)}",.Small,k.base.muted)
-    }
-    if a.shadow {
-        v.col("shadow",ui.Box { gap: 4.0 }) { mut v =>
-            note(mut v,"warn","${a.name} is reading AGENTS.override.md instead of this file.",k.warn,.Small)
-            btn(mut v,"show","Show the file",k,.Edit("shadow"))
-        }
-    }
-    if a.drift { drift_banner(s,mut v,k,a) }
-    let segments = s.preview.get("segments") ?? .Null
-    let header = num(segments,"header_lines").to_u64()
-    let local_lines = num(segments,"local_lines").to_u64()
-    let start = if local_lines > 0 { header+num(segments,"base_lines").to_u64() } else { std.u64.MAX }
-    let preview_text = val(s.preview,"text")
-    let is_symlink = (s.drift.get("symlink") ?? .Null).as_bool() == .Some(true)
-    if a.drift && !s.drift.is_null() && !is_symlink {
-        let disk_text = val(s.drift,"after")
-        let disk_lines = line_count(disk_text)
-        let disk_noun = if disk_lines == 1 { "line" } else { "lines" }
-        let show_disk = if s.preview_mode == "disk" { true } else if s.preview_mode == "output" { false } else { preview_text == "" && disk_text != "" }
-        v.row("preview-tabs",row(26.0)) { mut v =>
-            pill_tab(mut v,"tab-disk","On disk ($disk_lines $disk_noun)",show_disk,k,.PreviewMode("disk"))
-            pill_tab(mut v,"tab-output","Synced output (${size_label(bytes)})",!show_disk,k,.PreviewMode("output"))
-        }
-        if show_disk {
-            well(mut v,"preview",disk_text,k,0,std.u64.MAX,"The file on disk is empty.")
-        } else {
-            let name = transfuse.path_leaf(a.path) ?? a.path.clone()
-            let empty_out = "Synced output is empty. Clicking Replace file will clear $name — click Use as Shared or Move to Local to keep it."
-            well(mut v,"preview",preview_text,k,header,start,empty_out)
-        }
-    } else {
-        v.row("preview-heading",row(22.0)) { mut v =>
-            ink(mut v,"label","Synced output",.Small,k.base.muted)
-            space(mut v)
-            if local_lines > 0 { ink(mut v,"source","Shared + Local",.Small,k.machine_ink) }
-            else if a.format == "mdc" { ink(mut v,"source","Cursor .mdc",.Small,k.base.muted) }
-            else if preview_text != "" { ink(mut v,"source","Shared",.Small,k.base.muted) }
-        }
-        let empty_out = if is_symlink {
-            "Synced output is empty. Adopt instructions from a real file into Shared AGENTS.md first, or replace the symlink now."
-        } else {
-            "Output is empty. Add instructions in Shared AGENTS.md to sync to ${a.name}."
-        }
-        well(mut v,"preview",preview_text,k,header,start,empty_out)
     }
 }
 
 fn composer(s: App, mut v: ui.View<Msg>, k: Skin) {
-    v.row("composer",ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 16.0 }) { mut v =>
-        v.col("inputs",ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-            base_pane(s,mut v,k)
-            if local_expanded(s) { divider(mut v,"edge",k) }
-            local_section(s,mut v,k)
+    v.row("composer",ui.Box { h: .Fill }) { mut v =>
+        instructions(s,mut v,k)
+        let edge = v.style(ui.Style { bg: .Some(k.hairline) })
+        v.rect("edge",ui.Box { style: edge, w: .Fixed(1.0), h: .Fill })
+        agents_rail(s,mut v,k)
+    }
+}
+
+// ---- Diff ----
+
+@derive(Copy, Eq, Show)
+enum RowKind { Same, Added, Removed, Gap }
+
+/// Line numbers start at 1. Zero means the line does not exist on that side.
+struct DiffRow { kind: RowKind, old: u64 = 0, new: u64 = 0, text: str = "" }
+struct DiffView { rows: Vec<DiffRow> = [], added: u64 = 0, removed: u64 = 0 }
+
+fn diff_view(before: str, after: str, context: u64 = 3) -> DiffView {
+    let a = before.split("\n")
+    let b = after.split("\n")
+    let out = DiffView {}
+    let edits = diff.diff_lines(before,after)
+    for i in 0..edits.len() {
+        let e = edits[i]
+        match e.op {
+            .Delete => {
+                out.removed += e.a_len
+                for n in e.a_start..e.a_start+e.a_len { out.rows.push(DiffRow { kind: .Removed, old: n+1, text: a[n].clone() }) }
+            },
+            .Insert => {
+                out.added += e.b_len
+                for n in e.b_start..e.b_start+e.b_len { out.rows.push(DiffRow { kind: .Added, new: n+1, text: b[n].clone() }) }
+            },
+            _ => {
+                let head = if i == 0 { 0 } else { context }
+                let tail = if i+1 == edits.len() { 0 } else { context }
+                let fold = e.a_len > head+tail+1
+                for n in 0..e.a_len {
+                    if fold && n >= head && n < e.a_len-tail {
+                        if n == head {
+                            let count = e.a_len-head-tail
+                            out.rows.push(DiffRow { kind: .Gap, text: "$count unchanged lines" })
+                        }
+                        continue
+                    }
+                    out.rows.push(DiffRow { kind: .Same, old: e.a_start+n+1, new: e.b_start+n+1, text: b[e.b_start+n].clone() })
+                }
+            },
         }
-        v.col("result",ui.Box { h: .Fill, gap: 8.0 }) { mut v => result(s,mut v,k) }
+    }
+    out
+}
+
+fn diff_well(mut v: ui.View<Msg>, d: DiffView, k: Skin, max_h: f32) {
+    let frame = v.style(ui.Style { bg: .Some(k.well), radius: 4.0 })
+    let added = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(k.well,k.ok,0.14)) })
+    let removed = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(k.well,k.danger,0.14)) })
+    let gap = v.style(ui.Style { bg: .Some(k.base.surface) })
+    let number = v.style(ui.Style { font: ui.Font { line_height: 18.0, ..ui.Font.aligned(12.5,ui.FACE_MONO,.Right) }, color: .Some(k.base.muted) })
+    v.scroll("diff",ui.Box { style: frame, max_h }) { mut v =>
+        for i in 0..std.num.min(d.rows.len(),DIFF_ROWS) {
+            let r = d.rows[i]
+            if r.kind is .Gap {
+                v.row("line$i",ui.Box { style: gap, pad: ui.Insets.xy(12.0,0.0), ..row(24.0) }) { mut v =>
+                    ink(mut v,"gap",r.text,.Small,k.base.muted)
+                }
+                continue
+            }
+            let (style,sign,color) = match r.kind {
+                .Added => (added,"+",k.ok), .Removed => (removed,"−",k.danger), _ => (v.style(.{}),"",k.base.text),
+            }
+            v.row("line$i",ui.Box { style, gap: 6.0, min_h: 20.0, pad: ui.Insets.xy(6.0,1.0) }) { mut v =>
+                v.text_box("old",if r.old > 0 { "${r.old}" } else { "" },.Fixed(36.0),.Hug,number)
+                v.text_box("new",if r.new > 0 { "${r.new}" } else { "" },.Fixed(36.0),.Hug,number)
+                let mark = v.style(ui.Style { font: Type.Code.font(), color: .Some(color) })
+                v.text_box("sign",sign,.Fixed(12.0),.Hug,mark)
+                let line = r.text.strip_suffix("\r") ?? r.text
+                note(mut v,"text",if line == "" { " " } else { line },k.base.text,.Code)
+            }
+        }
+        if d.rows.len() > DIFF_ROWS {
+            v.row("more",ui.Box { style: gap, pad: ui.Insets.xy(12.0,0.0), ..row(24.0) }) { mut v =>
+                ink(mut v,"text","${d.rows.len()-DIFF_ROWS} more lines. Copy the diff to see all of it.",.Small,k.warn)
+            }
+        }
+    }
+}
+
+// ---- Dialogs ----
+
+/// Centered dialog that is as tall as its content. The body limits its own scroll area.
+fn sheet(s: App, mut v: ui.View<Msg>, k: Skin, title: str, copy: str, content: |mut ui.View<Msg>| -> ()) {
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8,0u8,0u8,if k.mode is .Dark { 0.56 } else { 0.36 })) })
+    let panel = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(k.base.surface), border_w: 1.0,
+        border: .Some(k.base.subtle.with_alpha(0.35)), radius: 10.0, pad: ui.Insets.all(20.0)
+    })
+    v.stack("sheet",ui.Box { style: shade, h: .Fill }) { mut v =>
+        v.rect("backdrop",ui.Box.fill())
+        v.on_click(.Close)
+        v.decorative()
+        v.col("center",ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.col("panel",ui.Box { w: .Fixed(SHEET_W), style: panel, gap: 12.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape,.{},.Close)
+                v.row("header",row(28.0)) { mut v =>
+                    ink(mut v,"title",title,.Title,k.base.text)
+                    space(mut v)
+                    if copy != "" { btn(mut v,"copy",if s.copied > s.now { "Copied" } else { "Copy diff" },k,.Copy(copy.clone())) }
+                    btn(mut v,"close","Close",k,.Close)
+                }
+                content(mut v)
+                if s.error && s.message != "" { note(mut v,"error",s.message,k.danger,.Small) }
+            }
+        }
+    }
+}
+
+/// Space left for a scroll area after `used` points of other dialog content.
+fn room(s: App, used: f32) -> f32 { std.num.max(s.height-used,120.0f32) }
+
+fn lines(n: u64) -> str { if n == 1 { "1 new line" } else { "$n new lines" } }
+
+priv fn choice(mut v: ui.View<Msg>, key: str, label: str, hint: str, k: Skin, kind: str, enabled: bool, main: bool = false) {
+    v.col(key,ui.Box { gap: 6.0 }) { mut v =>
+        if main && enabled { commit_button(mut v,"button",label,k,.Recover(kind.clone()),true) }
+        else { ui.kit.button(mut v,"button",label,.{ size: .Sm, disabled: !enabled, fill: true },k.mode,.Recover(kind.clone())) }
+        note(mut v,"hint",hint,k.base.muted,.Small)
+    }
+}
+
+fn choices(s: App, mut v: ui.View<Msg>, k: Skin, d: DiffView, first: bool, backup: str) {
+    let busy = pending(s,"agents.recover")
+    let blocked = val(s.drift,"share_error")
+    let share = if dirty(s.base) { "Save your draft for all machines first." }
+        else if blocked != "" { blocked }
+        else if !first { "Every agent on every machine gets this edit." }
+        else if s.base.text == "" { "This becomes the shared text." }
+        else { "These lines are added to the shared text." }
+    let returns = if d.removed == 0 { "" } else if d.removed == 1 { " The removed line returns." } else { " The ${d.removed} removed lines return." }
+    let local = if dirty(s.local) { "Save your draft for this machine first." }
+        else if d.added == 0 { "This edit has no new lines to keep." }
+        else { "Adds ${lines(d.added)} for the agents here only.$returns" }
+    let empty = s.base.text == "" && s.local.text == ""
+    v.row("choices",ui.Box { gap: 14.0 }) { mut v =>
+        choice(mut v,"base","Use on all machines",share,k,"base",!busy && !dirty(s.base) && s.base.stamp != "" && blocked == "",true)
+        choice(mut v,"local","Keep on this machine",local,k,"import",!busy && !dirty(s.local) && d.added > 0)
+        v.col("discard",ui.Box { gap: 6.0 }) { mut v =>
+            ui.kit.button(mut v,"button",if first { "Replace file" } else { "Discard edit" },.{ size: .Sm, disabled: busy, fill: true },k.mode,.Recover("regenerate"))
+            note(mut v,"hint",if empty { "Empties the file. A backup is kept." } else { "Restores the synced file. A backup is kept." },k.base.muted,.Small)
+            if backup != "" {
+                let st = v.style(ui.Style { font: Type.Small.font(), color: .Some(k.base.text), bg: .Some(ui.Color.clear()), hover_bg: .Some(k.hover), pad: ui.Insets.all(0.0) })
+                v.button_box("backup","Copy backup path",.Hug,.Fixed(20.0),st,.Copy(backup.clone()))
+            }
+        }
+    }
+}
+
+fn agent_sheet(s: App, mut v: ui.View<Msg>, k: Skin) {
+    if s.target >= s.conn.view.targets.len() { return }
+    let a = s.conn.view.targets[s.target]
+    if !a.drift { output_sheet(s,mut v,k,a); return }
+    let path = display_path(a.path)
+    if s.drift.is_null() {
+        sheet(s,mut v,k,"${a.name}'s file was edited","") { mut v =>
+            copy_line(mut v,"path",path,k,90)
+            ink(mut v,"loading","Loading the edit…",.Body,k.base.muted)
+        }
+        return
+    }
+    if (s.drift.get("symlink") ?? .Null).as_bool() == .Some(true) {
+        sheet(s,mut v,k,"${a.name}'s file is a link","") { mut v =>
+            copy_line(mut v,"path",path,k,90)
+            note(mut v,"target","It points to ${display_path(val(s.drift,"after"))}. transfuse does not write through links, so this agent is not synced.",k.base.text)
+            v.row("actions",row(CONTROL_H)) { mut v =>
+                commit_button(mut v,"replace","Replace link with synced file",k,.Recover("regenerate"))
+                ink(mut v,"hint","The linked file does not change.",.Small,k.base.muted)
+            }
+        }
+        return
+    }
+    let before = val(s.drift,"before")
+    let after = val(s.drift,"after")
+    let d = diff_view(before,after)
+    let title = if before == "" { "${a.name} already has instructions" } else { "${a.name}'s file was edited" }
+    sheet(s,mut v,k,title,unified(before,after)) { mut v =>
+        v.row("file",row(18.0)) { mut v =>
+            copy_line(mut v,"path",path,k,80)
+            if d.added > 0 { ink(mut v,"added","+${d.added}",.Small,k.ok) }
+            if d.removed > 0 { ink(mut v,"removed","−${d.removed}",.Small,k.danger) }
+        }
+        if d.rows.len() == 0 { note(mut v,"same","The file is empty.",k.base.muted) }
+        else { diff_well(mut v,d,k,room(s,320.0)) }
+        choices(s,mut v,k,d,before == "",display_path(a.backup ?? ""))
+    }
+}
+
+fn output_sheet(s: App, mut v: ui.View<Msg>, k: Skin, a: transfuse.TargetRow) {
+    sheet(s,mut v,k,a.name,"") { mut v =>
+        let ready = val(s.preview,"target") == a.id
+        let bytes = if ready { num(s.preview,"bytes").to_u64() } else { a.bytes }
+        v.row("file",row(18.0)) { mut v =>
+            copy_line(mut v,"path",display_path(a.path),k,80)
+            if a.max_bytes > 0 {
+                let ratio = bytes.to_f32()/a.max_bytes.to_f32()
+                let color = if ratio >= 1.0 { k.danger } else if ratio >= 0.8 { k.warn } else { k.base.muted }
+                ink(mut v,"size","${size_label(bytes)} of ${size_label(a.max_bytes)}",.Small,color)
+            } else { ink(mut v,"size",size_label(bytes),.Small,k.base.muted) }
+        }
+        if a.error is .Some(error) { note(mut v,"failed",error,k.danger) }
+        if !a.detected { note(mut v,"missing","${a.name} is not installed on this machine.",k.base.muted) }
+        if a.max_bytes > 0 && bytes > a.max_bytes {
+            note(mut v,"over","${size_label(bytes-a.max_bytes)} over the limit. ${a.name} cuts the end, which is the text for this machine only.",k.danger)
+        }
+        if a.shadow {
+            v.row("shadow",row(CONTROL_H)) { mut v =>
+                ink(mut v,"warn","${a.name} reads AGENTS.override.md instead of this file.",.Body,k.warn)
+                space(mut v)
+                btn(mut v,"show","Show the file",k,.Edit("shadow"))
+            }
+        }
+        if !ready { ink(mut v,"loading","Loading…",.Body,k.base.muted); return }
+        let segments = s.preview.get("segments") ?? .Null
+        let header = num(segments,"header_lines").to_u64()
+        let start = if num(segments,"local_lines") > 0 { header+num(segments,"base_lines").to_u64() } else { std.u64.MAX }
+        well(mut v,"output",val(s.preview,"text"),k,header,start,"No instructions yet.",room(s,260.0))
+    }
+}
+
+fn compare_sheet(s: App, mut v: ui.View<Msg>, k: Skin) {
+    let d = if s.active == "base" { s.base.clone() } else { s.local.clone() }
+    let view = diff_view(d.latest,d.text)
+    sheet(s,mut v,k,"Someone saved a newer version",s.difference) { mut v =>
+        v.row("legend",row(18.0)) { mut v =>
+            ink(mut v,"newer","− Newer version",.Small,k.danger)
+            ink(mut v,"draft","+ Your draft",.Small,k.ok)
+        }
+        diff_well(mut v,view,k,room(s,250.0))
+        v.row("choices",ui.Box { gap: 14.0 }) { mut v =>
+            v.col("merge",ui.Box { gap: 6.0 }) { mut v =>
+                commit_button(mut v,"button","Merge both",k,.Merge,true)
+                note(mut v,"hint","Overlapping lines are marked in your draft.",k.base.muted,.Small)
+            }
+            v.col("newer",ui.Box { gap: 6.0 }) { mut v =>
+                ui.kit.button(mut v,"button","Use newer version",.{ size: .Sm, fill: true },k.mode,.UseNewer)
+                note(mut v,"hint","Your draft is dropped.",k.base.muted,.Small)
+            }
+        }
     }
 }
