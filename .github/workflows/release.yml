@@ -78,6 +78,49 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "stage_tag=$STAGE_TAG" >> "$GITHUB_OUTPUT"
 
+  # The build jobs do not repeat the tests. Nothing is published until the CI run
+  # for this exact commit on main has passed.
+  ci:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for CI to pass on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          missing=0
+          errors=0
+          while true; do
+            if ! run="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --branch main --event push --limit 1 \
+              --json status,conclusion,url --jq '.[] | "\(.status) \(.conclusion) \(.url)"')"; then
+              errors=$((errors + 1))
+              if [ "$errors" -ge 5 ]; then echo "Cannot read CI runs." >&2; exit 1; fi
+              sleep 15
+              continue
+            fi
+            errors=0
+            case "$run" in
+              "completed success "*) echo "CI passed: $run"; exit 0 ;;
+              "completed "*)
+                echo "CI did not pass for $GITHUB_SHA: $run" >&2
+                echo "Fix or re-run CI, then re-run all jobs of this release." >&2
+                exit 1
+                ;;
+              "")
+                missing=$((missing + 1))
+                if [ "$missing" -ge 12 ]; then
+                  echo "No CI run on main for $GITHUB_SHA. Push the commit to main as the latest commit before you tag it." >&2
+                  exit 1
+                fi
+                ;;
+            esac
+            sleep 15
+          done
+
   build:
     needs: preflight
     permissions:
@@ -141,15 +184,12 @@ jobs:
         run: |
           sudo sh .github/linux-ui.sh
           echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
-      - name: Test and build headless binary
+      - name: Build headless binary
         shell: bash
         env:
           BLOOD_CPU: ${{ (runner.os == 'Linux' || runner.os == 'Windows') && 'generic' || '' }}
         run: |
           blood pkg fetch
-          blood check
-          blood test
-          blood lint
           OUT="transfuse${{ matrix.windows && '.exe' || '' }}"
           blood build --release transfuse.main -o "$OUT"
           rm -f "$OUT.publish.lock"
@@ -197,7 +237,7 @@ jobs:
           } finally {
             [void][WinResCheck]::FreeLibrary($hMod)
           }
-      - name: Test and build desktop binary
+      - name: Build desktop binary
         if: matrix.desktop
         working-directory: gui
         shell: bash
@@ -205,9 +245,6 @@ jobs:
           BLOOD_CPU: ${{ (runner.os == 'Linux' || runner.os == 'Windows') && 'generic' || '' }}
         run: |
           blood pkg fetch
-          blood check
-          blood test
-          blood lint
           OUT="transfuse-gui${{ matrix.windows && '.exe' || '' }}"
           blood build --release transfuse.gui.main -o "$OUT"
           rm -f "$OUT.publish.lock"
@@ -312,7 +349,9 @@ jobs:
           exit 1
 
   publish:
-    needs: [preflight, build]
+    needs: [preflight, ci, build]
+    # A dry run skips the CI gate because it publishes nothing.
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.build.result == 'success' && (needs.ci.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.dry_run && needs.ci.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -451,7 +490,7 @@ jobs:
           fi
 
   cleanup:
-    needs: [preflight, build, publish]
+    needs: [preflight, ci, build, publish]
     if: ${{ always() && needs.preflight.outputs.stage_tag != '' }}
     runs-on: ubuntu-24.04
     permissions:

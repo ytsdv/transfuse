@@ -350,7 +350,7 @@ To configure releases on Cloudflare R2 with 1Password:
 
 1. Generate an offline Ed25519 keypair once: `python3 scripts/release.py keygen --out release.key`
 2. Paste the printed `UPDATE_PUBKEY_HEX` into `gui/client/src/version.blood`, store the seed in 1Password (`Prod/transfuse-release` → `RELEASE_SIGNING_KEY`), and delete `release.key`.
-3. Create the `Prod/transfuse-r2` item in 1Password with `R2_ENDPOINT_URL`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`, attach the custom domain `transfuse-releases.dstyv.lol` to the bucket, add the single `OP_SERVICE_ACCOUNT_TOKEN` secret to GitHub, keep `APP_VERSION` in `gui/client/src/version.blood` aligned with `version` in `package.blood` and `gui/package.blood` (verified by `python3 scripts/release.py verify-manifests`), and push a matching `vX.Y.Z` tag to trigger `.github/workflows/release.yml`.
+3. Create the `Prod/transfuse-r2` item in 1Password with `R2_ENDPOINT_URL`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`, attach the custom domain `transfuse-releases.dstyv.lol` to the bucket, add the single `OP_SERVICE_ACCOUNT_TOKEN` secret to GitHub, keep `APP_VERSION` in `gui/client/src/version.blood` aligned with `version` in `package.blood` and `gui/package.blood` (verified by `python3 scripts/release.py verify-manifests`), and push a matching `vX.Y.Z` tag to trigger `.github/workflows/release.yml`. The release publishes only after CI has passed on `main` for the tagged commit. macOS CI runs nightly, or by hand with `gh workflow run ci.yml`.
 
 ### Verify
 
