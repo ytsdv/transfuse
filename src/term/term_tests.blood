@@ -157,11 +157,11 @@ test "bundle picker retains unchanged files and selected binary hashes" {
 }
 
 test "machine color follows mode, depth and the neutral fallback" {
-    assert skin(tui.Theme.dark(.Truecolor)).accent.foreground == tui.Color.hex(0xfb8a4c)
-    assert skin(tui.Theme.light(.Truecolor)).accent.foreground == tui.Color.hex(0xb03c05)
-    assert skin(tui.Theme.dark(.C256)).accent.foreground == tui.Color.palette(209)
-    assert skin(tui.Theme.light(.C256)).accent.foreground == tui.Color.palette(130)
-    for depth in [terminal.ColorDepth.C16,terminal.ColorDepth.Mono] {
+    assert skin(tui.Theme.dark(.Truecolor)).accent.foreground == ui.tokens.PackedColor.hex(0xfb8a4c)
+    assert skin(tui.Theme.light(.Truecolor)).accent.foreground == ui.tokens.PackedColor.hex(0xb03c05)
+    assert skin(tui.Theme.dark(.C256)).accent.foreground == ui.tokens.PackedColor.palette(209)
+    assert skin(tui.Theme.light(.C256)).accent.foreground == ui.tokens.PackedColor.palette(130)
+    for depth in [std.sys.ColorDepth.C16,std.sys.ColorDepth.Mono] {
         let pen = skin(tui.Theme.dark(depth)).accent
         assert pen.attributes == ui.tokens.ATTR_BOLD && pen.foreground.is_default()
     }

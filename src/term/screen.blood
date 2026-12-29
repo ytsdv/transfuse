@@ -3,8 +3,8 @@ namespace transfuse.term
 fn skin(base: tui.Theme) -> tui.Theme {
     let dark = base.mode is .Dark
     let ink = match base.depth {
-        .Truecolor => tui.InkPen { foreground: tui.Color.hex(if dark { 0xfb8a4c } else { 0xb03c05 }) },
-        .C256 => tui.InkPen { foreground: tui.Color.palette(if dark { 209 } else { 130 }) },
+        .Truecolor => tui.InkPen { foreground: ui.tokens.PackedColor.hex(if dark { 0xfb8a4c } else { 0xb03c05 }) },
+        .C256 => tui.InkPen { foreground: ui.tokens.PackedColor.palette(if dark { 209 } else { 130 }) },
         .C16 | .Mono => tui.InkPen { attributes: ui.tokens.ATTR_BOLD },
     }
     tui.Theme { accent: ink, border_focus: base.text.foreground, ..base.clone() }

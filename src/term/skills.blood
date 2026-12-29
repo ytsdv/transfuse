@@ -66,7 +66,7 @@ fn skill_row(s: App, mut v: tui.View<u8>, row: transfuse.SkillRow, selected: boo
     let src = if s.width >= 80 && s.height >= 24 { 26u64 } else { 0u64 }
     let slug = width-5-src-9-11
     let check = if s.conn.enabled(row) { "[x]" } else { "[ ]" }
-    let bg = if selected { v.theme().selected } else { tui.Color.default() }
+    let bg = if selected { v.theme().selected } else { ui.tokens.PackedColor.default() }
     v.row(.{ width: .Fill, height: fixed(1), background: bg }) { v =>
         bar(mut v,s,selected)
         cell(mut v,check,4,v.theme().accent)

@@ -4,7 +4,7 @@ fn shell(s: App, mut sh: ui.app.Shell<WinId,Msg>) {
     let mac = std.os.target() is .MacOs
     sh.window_with(.Main,"transfuse",ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(1120.0,720.0), min: .Some(ui.app.Size.new(880.0,560.0)),
+            initial_size: ui.Size.new(1120.0,720.0), min: .Some(ui.Size.new(880.0,560.0)),
             close: .Close, toolbar: if mac { .Unified { sidebar_w: SIDEBAR_W } } else { .None }
         },
         theme: s.skin.mode, motion: if s.reduced { .Reduced } else { .Full },
