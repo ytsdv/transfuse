@@ -29,40 +29,14 @@ fn transport(s: App) -> str {
     if link(s) is .Live { "Live" } else { "Polling" }
 }
 
-fn strip(s: App, mut v: ui.View<Msg>, k: Skin) {
-    let session = s.conn.view.session
-    // The unified toolbar draws its window buttons over the content.
-    let left = if std.os.target() is .MacOs { 88.0f32 } else { 16.0f32 }
-    v.row("strip",ui.Box { pad: ui.Insets { left, right: 16.0 }, ..row(STRIP_H) }) { mut v =>
-        ink(mut v,"machine",fit(local_name(s),18),.Heading,k.machine_ink)
-        line(mut v,"line",link(s),k)
-        ink(mut v,"host",fit(host(session.hub),24),.Body,k.base.text)
-        v.on_click(.Copy(session.hub.clone()))
-        ink(mut v,"state",transport(s),.Small,k.base.muted)
-        space(mut v)
-        let u = s.conn.view.app_update
-        if app_update_visible(u) {
-            if u.state == "staged" {
-                if s.applying_update { btn(mut v,"app-update","Restarting…",k,.AppApplyUpdate,true) }
-                else { commit_button(mut v,"app-update","Restart to update",k,.AppApplyUpdate) }
-            } else if u.state == "downloading" {
-                btn(mut v,"app-update","Updating… ${app_update_pct(u)}%",k,.Show("app_update"),true)
-            } else if s.daemon_version != "" && s.daemon_version != transfuse.APP_VERSION && (u.latest_version ?? "") == transfuse.APP_VERSION {
-                btn(mut v,"app-update","Restart service",k,.Show("app_update"))
-            } else {
-                btn(mut v,"app-update","Update v${u.latest_version ?? ""}",k,.Show("app_update"))
-            }
-        }
-        let search = if std.os.target() is .MacOs { "Search  ⌘K" } else { "Search  Ctrl+K" }
-        ui.kit.button(mut v,"search",search,.{ kind: .Ghost, size: .Sm },k.mode,.Show("palette"))
-        let busy = s.conn.view.sync.running || pending(s,"sync.run")
-        if busy { ui.kit.spinner(mut v,"spinner",12.0,k.base.muted) }
-        btn(mut v,"sync",if busy { "Syncing" } else { "Sync now" },k,.Sync,busy)
-    }
-    divider(mut v,"strip-edge",k)
+fn sidebar_status(s: App) -> (str, ui.Color) {
+    let k = s.skin
+    if link(s) is .Broken { return ("Offline", k.danger) }
+    if s.conn.view.sync.transport == "connecting" { return ("Connecting", k.base.muted) }
+    if link(s) is .Live { ("Live", k.ok) } else { ("Polling", k.warn) }
 }
 
-fn banner(s: App, mut v: ui.View<Msg>, k: Skin) {
+fn banner(s: App, mut v: ui.View<Msg>, k: Skin) -> bool {
     let text = ""
     let action = Msg.Tab(.Sync)
     if oldest(s) is .Some(a) {
@@ -84,16 +58,18 @@ fn banner(s: App, mut v: ui.View<Msg>, k: Skin) {
             }
         }
     }
-    if text == "" { return }
-    let st = v.style(ui.Style { bg: .Some(k.base.surface), pad: ui.Insets.xy(16.0,0.0) })
+    if text == "" { return false }
+    let left = if std.os.target() is .MacOs { 88.0f32 } else { 16.0f32 }
+    let st = v.style(ui.Style { bg: .Some(k.base.surface), pad: ui.Insets { left, right: 16.0 } })
     v.row("banner",ui.Box { style: st, ..row() }) { mut v =>
         ink(mut v,"message",fit(text,78),.Strong,k.warn)
         space(mut v)
         btn(mut v,"review","Review",k,action.clone())
     }
+    true
 }
 
-fn sidebar(s: App, mut v: ui.View<Msg>, k: Skin) {
+fn sidebar(s: App, mut v: ui.View<Msg>, k: Skin, has_banner: bool) {
     let st = v.style(ui.Style { bg: .Some(k.base.surface), pad: ui.Insets.all(10.0) })
     let view = s.conn.view
     let failures = view.conflicts.len()
@@ -103,8 +79,40 @@ fn sidebar(s: App, mut v: ui.View<Msg>, k: Skin) {
     let count = 0u64
     for a in view.approvals { if a.expires_at > s.now { count += 1 } }
     v.col("sidebar",ui.Box { style: st, w: .Fixed(SIDEBAR_W), h: .Fill, gap: 4.0 }) { mut v =>
+        if std.os.target() is .MacOs && !has_banner { v.spacer("traffic-lights",.Fill,.Fixed(30.0)) }
         for (tab,label) in [(Tab.Skills,"Skills"),(.Agents,"AGENTS.md"),(.Machines,"Machines"),(.Sync,"Sync"),(.Settings,"Settings")] {
-            if tab is .Settings { v.spacer("bottom",.Fill,.Fill) }
+            if tab is .Settings {
+                v.spacer("bottom",.Fill,.Fill)
+                let u = s.conn.view.app_update
+                if app_update_visible(u) {
+                    v.row("update-row",row(30.0)) { mut v =>
+                        if u.state == "staged" {
+                            if s.applying_update { btn(mut v,"app-update","Restarting…",k,.AppApplyUpdate,true) }
+                            else { commit_button(mut v,"app-update","Restart to update",k,.AppApplyUpdate) }
+                        } else if u.state == "downloading" {
+                            btn(mut v,"app-update","Updating… ${app_update_pct(u)}%",k,.Show("app_update"),true)
+                        } else if s.daemon_version != "" && s.daemon_version != transfuse.APP_VERSION && (u.latest_version ?? "") == transfuse.APP_VERSION {
+                            btn(mut v,"app-update","Restart service",k,.Show("app_update"))
+                        } else {
+                            btn(mut v,"app-update","Update v${u.latest_version ?? ""}",k,.Show("app_update"))
+                        }
+                    }
+                }
+                let (state_text, dot_color) = sidebar_status(s)
+                let busy = s.conn.view.sync.running || pending(s,"sync.run")
+                v.row("sync-row",ui.Box { h: .Fixed(28.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(ui.tokens.SPACE_SM,0.0) }) { mut v =>
+                    if busy {
+                        ui.kit.spinner(mut v,"spinner",11.0,k.base.muted)
+                    } else {
+                        let dot_st = v.style(ui.Style { bg: .Some(dot_color), corners: .Circle })
+                        v.rect("dot",ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot_st })
+                    }
+                    ink(mut v,"state",state_text,.Small,k.base.muted)
+                    space(mut v)
+                    btn(mut v,"sync",if busy { "Syncing" } else { "Sync" },k,.Sync,busy)
+                }
+                divider(mut v,"footer-edge",k)
+            }
             let selected = s.tab == tab
             let style = v.style(ui.Style { radius: 0.0, ..row_style(k,selected) })
             v.row(label,ui.Box { style, ..row() }) { mut v =>
@@ -126,7 +134,6 @@ fn sidebar(s: App, mut v: ui.View<Msg>, k: Skin) {
 fn shortcuts(s: App, mut v: ui.View<Msg>) {
     if s.panel != "" { return }
     let cmd = ui.Mods { cmd: true }
-    v.key(.Char('k'),cmd,.Show("palette"))
     v.key(.Char('r'),cmd,.Sync)
     v.key(.Char('n'),cmd,.New)
     v.key(.Char('f'),cmd,.Filter)
@@ -144,7 +151,10 @@ fn draw(_id: WinId, s: App, mut v: ui.View<Msg>) {
         v.col("shell",ui.Box.fill()) { mut v =>
             if s.conn.view.session.state == "starting" && !s.mismatch && s.tab is .Settings {
                 v.key(.Escape,.{},.Tab(.Skills))
-                v.spacer("titlebar",.Fill,.Fixed(STRIP_H))
+                let left = if std.os.target() is .MacOs { 88.0f32 } else { 16.0f32 }
+                v.row("titlebar",ui.Box { pad: ui.Insets { left, right: 16.0 }, ..row(STRIP_H) }) { mut v =>
+                    btn(mut v,"back","Back",k,.Tab(.Skills))
+                }
                 settings(s,mut v,k)
             } else if s.conn.view.session.state != "ready" || s.mismatch {
                 if s.conn.view.session.state == "starting" && !s.mismatch {
@@ -160,10 +170,9 @@ fn draw(_id: WinId, s: App, mut v: ui.View<Msg>) {
                 resolver(s,mut v,k)
             } else {
                 shortcuts(s,mut v)
-                strip(s,mut v,k)
-                banner(s,mut v,k)
+                let has_banner = banner(s,mut v,k)
                 v.row("body",ui.Box.fill()) { mut v =>
-                    sidebar(s,mut v,k)
+                    sidebar(s,mut v,k,has_banner)
                     match s.tab {
                         .Skills => skills(s,mut v,k),
                         .Agents => composer(s,mut v,k),

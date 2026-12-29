@@ -43,7 +43,7 @@ struct App {
     mismatch: bool = false, retry_subscription: bool = false, start: bool = false, restarting: bool = false,
     clipboard: str = "", copied: i64 = 0, message: str = "", error: bool = false, until: i64 = 0,
     tab: Tab = .Skills, panel: str = "", selected: str = "", machine: str = "", menu: str = "",
-    filter: ui.TextField = .{}, chip: u64 = 0, search: ui.TextField = .{}, cursor: u64 = 0,
+    filter: ui.TextField = .{}, chip: u64 = 0,
     details: std.json.Value = .Null, inspection: std.json.Value = .Null, checked: Vec<u64> = [],
     source: ui.TextField = .{}, slug: ui.TextField = .{}, inspected: str = "",
     hub: ui.TextField = .{}, code: ui.TextField = .{}, step: str = "", attempt: str = "",
@@ -149,7 +149,6 @@ fn show(mut s: App, panel: str) {
         s.checked.clear()
     }
     if panel == "invite" { s.ttl = 0 }
-    if panel == "palette" { s.search = ui.TextField {}; s.cursor = 0 }
     if panel == "discard" {
         for row in s.conn.view.outbox { s.confirmed_ids.push(row.op_id.clone()) }
     }

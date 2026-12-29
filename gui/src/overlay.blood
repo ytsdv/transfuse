@@ -1,68 +1,7 @@
 namespace transfuse.gui
 
-fn highlight(mut v: ui.View<Msg>, label: str, query: str, k: Skin) {
-    let matcher = fuzzy.Matcher.new(.Smart)
-    let text = fit(label,48)
-    if query != "" && matcher.match_indices(query,text) is .Some(hit) {
-        let start = 0u64
-        let bold = hit.positions.contains(0)
-        for i in 1..text.len()+1 {
-            if !text.is_char_boundary(i) { continue }
-            let next = hit.positions.contains(i)
-            if i == text.len() || next != bold {
-                ink(mut v,"run$i",text[start..i],if bold { .Heading } else { .Body },k.base.text)
-                bold = next
-                start = i
-            }
-        }
-    } else { ink(mut v,"name",text,.Body,k.base.text) }
-}
-
-fn palette(s: App, mut v: ui.View<Msg>, k: Skin) {
-    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0,0.42)) })
-    let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(k.base.surface), radius: 8.0, pad: ui.Insets.all(16.0) })
-    v.stack("palette",ui.Box { style: shade, h: .Fill }) { mut v =>
-        v.rect("backdrop",ui.Box.fill())
-        v.on_click(.Close)
-        v.col("center",ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(56.0) }) { mut v =>
-            v.col("panel",ui.Box { w: .Fixed(560.0), style: panel, gap: 6.0 }) { mut v =>
-                v.describe_dialog()
-                v.key(.Escape,.{},.Close)
-                field(mut v,"search","Search skills, agents, machines and commands",s.search,k)
-                v.on_key(.Down,.{},.Move(true))
-                v.on_key(.Up,.{},.Move(false))
-                v.on_key(.Enter,.{},.Enter(false))
-                v.on_key(.Enter,.{ cmd: true },.Enter(true))
-                v.on_key(.Enter,.{ ctrl: true },.Enter(true))
-                let results = ranked(s)
-                let start = if s.cursor >= 8 { s.cursor-7 } else { 0u64 }
-                for i in start..std.num.min(results.len(),start+8) {
-                    let item = results[i]
-                    let st = v.style(row_style(k,i == s.cursor))
-                    v.row("result$i",ui.Box { style: st, gap: 0.0, ..row() }) { mut v =>
-                        highlight(mut v,item.label,s.search.value,k)
-                        space(mut v)
-                        if item.tab is .Skills {
-                            for r in s.conn.view.skills {
-                                if r.id == item.id {
-                                    ink(mut v,"state",if s.conn.enabled(r) { "On   " } else { "Off   " },.Small,k.machine_ink)
-                                }
-                            }
-                        }
-                        ink(mut v,"kind",item.kind,.Small,k.base.muted)
-                    }
-                    v.on_click(.Jump(item.clone()))
-                }
-                if results.len() == 0 { ink(mut v,"empty","No matches",.Body,k.base.muted) }
-                ink(mut v,"keys","Enter opens an item. Ctrl+Enter switches a skill on this machine.",.Small,k.base.muted)
-            }
-        }
-    }
-}
-
 fn overlay(s: App, mut v: ui.View<Msg>, k: Skin) {
     if s.panel == "" { return }
-    if s.panel == "palette" { palette(s,mut v,k); return }
     if s.panel == "inspector" {
         ui.kit.drawer(mut v,"inspector",true,"Skill details",k.mode,.{ size: INSPECTOR_W },.Close) { mut v => inspector(s,mut v,k) }
         return

@@ -3,7 +3,7 @@
 /// native snapshot CLI flags.
 namespace transfuse.gui
 
-const SNAP_SCENES: [str; 18] = [
+const SNAP_SCENES: [str; 17] = [
     "skills",
     "agents",
     "agents-drift",
@@ -20,7 +20,6 @@ const SNAP_SCENES: [str; 18] = [
     "review",
     "app-update",
     "app-update-mismatch",
-    "palette",
     "onboarding",
 ]
 
@@ -355,11 +354,6 @@ fn snap_build_scene(scene: str, theme: ui.tokens.Theme, width: f32) -> App {
                 install_method: "readonly",
             }
             s.panel = "app_update"
-        },
-        "palette" => {
-            s.tab = .Skills
-            s.panel = "palette"
-            s.search.set("rev")
         },
         "onboarding" => {
             s.conn.view.session.state = "signed_out"

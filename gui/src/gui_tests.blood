@@ -83,7 +83,13 @@ test "layout across wide and regular windows" {
                         2 => s.tab = .Machines,
                         3 => s.tab = .Sync,
                         4 => s.conn.view.session.state = "signed_out",
-                        5 => show(mut s,"palette"),
+                        5 => {
+                            s.conn.view.app_update = transfuse.AppUpdateRow {
+                                state: "staged", policy: "notify", install_on_quit: false,
+                                current_version: transfuse.APP_VERSION, latest_version: .Some("0.2.0"),
+                                install_method: "self"
+                            }
+                        },
                         6 => {
                             s.author = "laptop"
                             s.resolver = transfuse.client.Resolver { id: "j", head: 2, files: [transfuse.client.File { parts: [transfuse.Part { base: "Run tests.", ours: "Run unit tests. Keep all other files unchanged.", theirs: "Run all tests." }], picks: [""], loaded: true }] }
@@ -150,9 +156,9 @@ test "layout across wide and regular windows" {
                     w.prefer(.Instant)
                     let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
                     if screen == 16 {
-                        let strip = ui.Id.root().child("root").child("shell").child("strip")
-                        let sync = w.rect_of(strip.child("sync")) ?? fail transfuse.bad("Missing sync button")
-                        assert sync.x+sync.w <= width-16.0
+                        let sidebar = ui.Id.root().child("root").child("shell").child("body").child("sidebar")
+                        let sync = w.rect_of(sidebar.child("sync-row").child("sync")) ?? fail transfuse.bad("Missing sync button")
+                        assert sync.x+sync.w <= SIDEBAR_W
                     }
                     if screen == 18 {
                         let list = ui.Id.root().child("root").child("shell").child("body").child("skills")
@@ -191,30 +197,26 @@ test "layout across wide and regular windows" {
     }
 }
 
-test "keyboard navigation and replacement snapshots keep search focus" {
+test "keyboard navigation and replacement snapshots keep filter focus" {
     let s = sample()
     let sh = ui.FakeShell {}
     let w = ui.Scene.open<Msg>(256,1120.0,720.0)
     w.prefer(.Instant)
     let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
-    w.input_with(mut s,.Key { key: .Char('2'), mods: .{ cmd: true } },scene_draw,scene_update)
-    assert s.tab is .Agents
+    w.input_with(mut s,.Key { key: .Char('f'), mods: .{ cmd: true } },scene_draw,scene_update)
     let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
-    w.input_with(mut s,.Key { key: .Char('k'), mods: .{ cmd: true } },scene_draw,scene_update)
-    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
-    assert s.panel == "palette"
     let focus = w.focused()
     assert !focus.is_none()
-    s.search.set("rev")
+    s.filter.set("rev")
     let next = s.conn.view.clone()
     next.sync.seq = 12
     let event = s.conn.receive("{\"jsonrpc\":\"2.0\",\"method\":\"view.changed\",\"params\":{\"replace\":${std.json.encode(next)}}}")?
     reply(mut s,event)
     w.invalidate()
     let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
-    assert w.focused() == focus && s.search.value == "rev" && s.conn.view.sync.seq == 12
-    w.input_with(mut s,.Key { key: .Enter, mods: .{ cmd: true } },scene_draw,scene_update)
-    assert s.panel == "palette" && !s.conn.enabled(s.conn.view.skills[0])
+    assert w.focused() == focus && s.filter.value == "rev" && s.conn.view.sync.seq == 12
+    w.input_with(mut s,.Key { key: .Char('2'), mods: .{ cmd: true } },scene_draw,scene_update)
+    assert s.tab is .Agents
 }
 
 test "continue lets the user choose an invite without starting pairing" {
@@ -352,12 +354,26 @@ fn skills_scene() -> ui.Scene<Msg> {
     w
 }
 
-test "the machine name clears the unified window buttons" {
+test "sidebar clears the unified window buttons without a top strip" {
     let w = skills_scene()
-    let strip = ui.Id.root().child("root").child("shell").child("strip")
-    let name = w.rect_of(strip.child("machine")) ?? fail transfuse.bad("Missing layout node")
-    if std.os.target() is .MacOs { assert name.x >= 82.0 }
-    else { assert name.x == 16.0 }
+    let shell = ui.Id.root().child("root").child("shell")
+    assert w.rect_of(shell.child("strip")) is .None
+    let msg = w.rect_of(shell.child("banner").child("message")) ?? fail transfuse.bad("Missing banner")
+    if std.os.target() is .MacOs { assert msg.x >= 82.0 }
+    else { assert msg.x == 16.0 }
+
+    let s = sample()
+    s.width = 880.0
+    s.conn.view.approvals.clear()
+    let sh = ui.FakeShell {}
+    let clean = ui.Scene.open<Msg>(256,880.0,560.0)
+    clean.prefer(.Instant)
+    let _ = clean.step_with(s,mut sh,ui.OutlineText {},scene_draw)
+    assert clean.rect_of(shell.child("banner")) is .None
+    let sidebar = shell.child("body").child("sidebar")
+    let skills = clean.rect_of(sidebar.child("Skills")) ?? fail transfuse.bad("Missing layout node")
+    if std.os.target() is .MacOs { assert skills.y >= 36.0 }
+    else { assert skills.y == 10.0 }
 }
 
 test "three visible filters share a row above the machine heading" {
@@ -374,7 +390,7 @@ test "three visible filters share a row above the machine heading" {
     assert scope.y >= edge.y+edge.h+10.0
 }
 
-test "shortcut and palette open Settings with local daemon controls" {
+test "shortcut opens Settings with local daemon controls" {
     let s = sample()
     s.conn.wire.fd = 1
     let sh = ui.FakeShell {}
@@ -400,12 +416,6 @@ test "shortcut and palette open Settings with local daemon controls" {
     assert s.clipboard == "https://hub.example.org"
     w.input_with(mut s,.Activate(pane.child("daemon").child("status").child("restart")),scene_draw,scene_update)
     assert s.restarting && pending(s,"daemon.stop")
-    let cmds = ui.Cmds.new<Msg>()
-    update(mut s,.Tab(.Machines),mut cmds)
-    show(mut s,"palette")
-    s.search.set("Settings")
-    update(mut s,.Enter(false),mut cmds)
-    assert s.tab is .Settings && s.panel == ""
 }
 
 test "Settings can start the daemon while disconnected" {
@@ -1193,7 +1203,7 @@ test "machines table columns align with headers and fit full system labels" {
     }
 }
 
-test "app update dialog prompts to restart older daemon and strip has no inline hover tooltip" {
+test "app update dialog prompts to restart older daemon via sidebar update button" {
     let s = sample()
     s.daemon_version = "0.1.1"
     s.conn.view.app_update = transfuse.AppUpdateRow {
@@ -1205,15 +1215,10 @@ test "app update dialog prompts to restart older daemon and strip has no inline 
     let w = ui.Scene.open<Msg>(256,1120.0,720.0)
     w.prefer(.Instant)
     let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
-    let strip = ui.Id.root().child("root").child("shell").child("strip")
-    assert node_text(w,strip.child("app-update")) == "Restart service"
-    let .Some(host_r) = w.rect_of(strip.child("host")) else { assert false; return }
-    let .Some(state_before) = w.rect_of(strip.child("state")) else { assert false; return }
-    w.input_with(mut s,.Move { x: host_r.x + 8.0, y: host_r.y + 4.0 },scene_draw,scene_update)
-    let _ = w.step_with(s,mut sh,ui.OutlineText {},scene_draw)
-    assert w.rect_of(strip.child("url")) is .None
-    let .Some(state_after) = w.rect_of(strip.child("state")) else { assert false; return }
-    assert state_before.x == state_after.x
+    let shell = ui.Id.root().child("root").child("shell")
+    assert w.rect_of(shell.child("strip")) is .None
+    let sidebar = shell.child("body").child("sidebar")
+    assert node_text(w,sidebar.child("update-row").child("app-update")) == "Restart service"
 
     show(mut s,"app_update")
     w.invalidate()

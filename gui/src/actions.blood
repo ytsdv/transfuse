@@ -44,22 +44,6 @@ fn filtered(s: App) -> Vec<u64> {
     rows
 }
 
-fn ranked(s: App) -> Vec<Item> {
-    let items: Vec<Item> = []
-    for r in s.conn.view.skills { items.push(Item { tab: .Skills, id: r.id.clone(), label: r.slug.clone(), kind: "Skill" }) }
-    for a in s.conn.view.targets { items.push(Item { tab: .Agents, id: a.id.clone(), label: a.name.clone(), kind: "Agent" }) }
-    for m in s.conn.view.machines { items.push(Item { tab: .Machines, id: m.id.clone(), label: m.name.clone(), kind: "Machine" }) }
-    items.push(Item { tab: .Settings, id: "", label: "Settings", kind: "Command" })
-    for label in ["Toggle theme","Sync now","Check for updates","Add skill","Create invite"] {
-        items.push(Item { tab: .Sync, id: "", label: label.clone(), kind: "Command" })
-    }
-    let labels: Vec<str> = []
-    for item in items { labels.push(item.label.clone()) }
-    let result: Vec<Item> = []
-    for i in transfuse.client.search(s.search.value,labels) { result.push(items[i].clone()) }
-    result
-}
-
 fn jump(mut s: App, item: Item, mut cmds: ui.Cmds<Msg>) {
     close_panel(mut s)
     match item.tab {
@@ -92,7 +76,6 @@ fn next_index(at: u64, n: u64, down: bool) -> u64 {
 }
 
 fn move_selection(mut s: App, down: bool) {
-    if s.panel == "palette" { s.cursor = next_index(s.cursor,ranked(s).len(),down); return }
     let rows = filtered(s)
     for i in 0..rows.len() {
         if s.conn.view.skills[rows[i]].id != s.selected { continue }
@@ -223,7 +206,6 @@ fn confirm(mut s: App, mut cmds: ui.Cmds<Msg>) {
 
 fn input(mut s: App, field: str, change: ui.FieldChange) {
     match field {
-        "search" => if s.search.apply_change(change) is .Changed { s.cursor = 0 },
         "filter" => if s.filter.apply_change(change) is .Changed { s.selected = ""; load_skill(mut s) },
         "source" => if s.source.apply_change(change) is .Changed { s.inspection = .Null; s.checked.clear() },
         "editor" => { let _ = s.editor_field.apply_change(change) },
@@ -270,10 +252,7 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Close => close_panel(mut s),
         .Quit => show(mut s,"quit"),
         .Tab { tab } => navigate(mut s,tab),
-        .Show { panel } => {
-            show(mut s,panel)
-            if panel == "palette" { cmds.focus(ui.Id.root().child("root").child("palette").child("center").child("panel").child("search")) }
-        },
+        .Show { panel } => show(mut s,panel),
         .Escape => {
             if s.panel != "" || s.menu != "" || s.picker { close_panel(mut s) }
             else if has_decisions(s.resolver) { show(mut s,"leave") }
@@ -297,12 +276,7 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             cmds.focus(list.child("rows").child(s.selected))
         },
         .Enter { toggle } => {
-            if s.panel == "palette" {
-                if (try ranked(s).get(s.cursor)) is .Ok(item) {
-                    if toggle && item.tab is .Skills { modify(mut s,item.id,true) }
-                    else { jump(mut s,item,mut cmds) }
-                }
-            } else if toggle { modify(mut s,s.selected.clone(),true) }
+            if toggle { modify(mut s,s.selected.clone(),true) }
             else if s.selected != "" && !s.wide() { s.panel = "inspector" }
         },
         .Jump { item } => jump(mut s,item,mut cmds),
@@ -389,7 +363,7 @@ fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.resolver.part = transfuse.client.first_part(s.resolver.files[index])
         },
     }
-    if before != s.panel && s.panel != "" && s.panel != "palette" && s.panel != "inspector" && s.panel != "agent" && s.panel != "compare" {
+    if before != s.panel && s.panel != "" && s.panel != "inspector" && s.panel != "agent" && s.panel != "compare" {
         let root = ui.Id.root().child("root").child("dialog").child("center").child("middle").child("panel")
         if s.panel == "add" || s.panel == "publish" { cmds.focus(root.child("source")) }
         else { cmds.focus(root.child("footer").child("cancel")) }
