@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BLOOD_VERSION: 0.0.27
+  BLOOD_VERSION: 0.0.28
   UPDATE_BASE_URL: https://transfuse-releases.dstyv.lol
   TRANSFUSE_CREDENTIAL_STORE: file
 

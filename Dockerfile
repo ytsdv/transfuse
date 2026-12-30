@@ -1,7 +1,7 @@
 FROM ubuntu:24.04 AS compiler
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev
-RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.27/tools/install/install.sh -o /tmp/install.sh \
-    && sh /tmp/install.sh --version 0.0.27
+RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh -o /tmp/install.sh \
+    && sh /tmp/install.sh --version 0.0.28
 ENV PATH="/root/.blood/bin:${PATH}"
 WORKDIR /src
 COPY workspace.blood package.blood package.lock ./

@@ -140,7 +140,7 @@ detect_target() {
             printf '%s' "linux-x86_64"
             ;;
         *)
-            die "unsupported platform: $os/$arch (prebuilt releases support macos-arm64, linux-x86_64, windows-x86_64; build from source with Blood 0.0.27)"
+            die "unsupported platform: $os/$arch (prebuilt releases support macos-arm64, linux-x86_64, windows-x86_64; build from source with Blood 0.0.28)"
             ;;
     esac
 }
