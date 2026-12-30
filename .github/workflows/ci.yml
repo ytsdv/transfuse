@@ -73,7 +73,11 @@ jobs:
         shell: bash
         run: |
           blood --version
-          blood pkg fetch
+          if [ "$RUNNER_OS" = Windows ]; then
+            PATH="$(cygpath "${SYSTEMROOT:-C:\\Windows}\\System32"):$PATH" blood pkg fetch
+          else
+            blood pkg fetch
+          fi
           blood check
           blood test
           blood lint
@@ -137,9 +141,10 @@ jobs:
           }
       - name: Check Linux headless libraries
         if: runner.os == 'Linux' && matrix.package == 'headless'
+        shell: bash
         run: |
           ldd ./transfuse | tee "$RUNNER_TEMP/dependencies"
-          if grep -Ei 'wgpu|vulkan|wayland|harfbuzz|libxcb|libGL\.' "$RUNNER_TEMP/dependencies"; then exit 1; fi
+          if grep -Ei 'wgpu|vulkan|wayland|harfbuzz|libxcb|libGL\.|libssl|libcrypto' "$RUNNER_TEMP/dependencies"; then exit 1; fi
       - name: Test hub, CLI, daemon and terminal
         if: runner.os != 'Windows' && matrix.package == 'headless'
         run: python3 tests/e2e.py "$PWD/transfuse"

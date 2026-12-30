@@ -39,8 +39,10 @@ toolchain and the lockfile pins its first-party dependencies. The modules in
 `src/core` handle local state, files and sync. The modules in `src/hub` handle
 HTTP, SSE and the hub database. The entry point is in `src/cli`.
 
-**Use test data only.** Blood marks its cryptography and TLS libraries as
-unaudited.
+**Use test data only.** TLS and Ed25519 release-signature verification use
+Blood's statically linked AWS-LC backends (`tls.awslc` and `crypto.awslc`, with
+no system OpenSSL dependency), rather than pure-Blood `tls.Unaudited`, but Blood
+still marks its pre-1.0 cryptography and TLS bindings as unaudited.
 
 ### Build and run the desktop app
 

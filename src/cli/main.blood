@@ -54,7 +54,7 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
 }
 
 fn run_cli(args: Vec<str>)
-needs { Junction, Vault, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup, Transport, std.tasks.Tasks, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, http.Tls, http.HostLookup }
+needs { Junction, Vault, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup, Transport, std.tasks.Tasks, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, crypto.Crypto, http.Tls, http.HostLookup }
 fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } {
     let cmd = arg(args, 0)
     if cmd == "--version" || cmd == "-V" || cmd == "version" {
@@ -177,7 +177,7 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
 }
 
 pub fn main() -> u8 {
-    provide { NativeVault, SystemVault, Junction, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup, std.sys.Host, std.sys.ProcSys, Transport, std.os.Libc, std.tasks.PoolTasks, tls.Unaudited, http.tls.Live, http.DnsLookup } {
+    provide { NativeVault, SystemVault, Junction, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup, std.sys.Host, std.sys.ProcSys, Transport, std.os.Libc, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.tls.Live, http.DnsLookup } {
         std.sys.Process.ignore_sigpipe()
         try {
             run_cli(std.os.args())?

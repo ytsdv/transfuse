@@ -655,7 +655,7 @@ struct AppUpdateEvent {
 }
 
 fn app_update_worker(jobs: std.sync.Channel<AppUpdateJob>, events: std.sync.Channel<AppUpdateEvent>)
-needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll } {
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env, crypto.Crypto, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll } {
     while (try jobs.recv()) is .Ok(job) {
         let base_url = effective_update_url()
         let pubkey = effective_update_pubkey()
@@ -1051,7 +1051,7 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
 }
 
 fn daemon(home: str, root: str)
-needs { Junction, Vault, sql.Db, std.tasks.Tasks, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Junction, Vault, sql.Db, std.tasks.Tasks, Transport, std.os.Libc, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, crypto.Crypto, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
     let signals = std.sys.Signals.open([.Int,.Term])?
     defer std.sys.Signals.close(move signals)?

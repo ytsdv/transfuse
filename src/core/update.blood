@@ -177,10 +177,51 @@ fn decode_sig_64(raw: [u8]) -> Option<[u8; 64]> {
     .None
 }
 
-fn verify_manifest_signature(pubkey_hex: str, payload: [u8], sig_raw: [u8]) -> bool {
+fn bytes_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32 { if a[i] != b[i] { return false } }
+    true
+}
+
+fn valid_ed25519_pubkey(key: [u8; 32]) -> bool {
+    // Reject non-canonical y >= 2^255 - 19 and all 8 small-order Ed25519 points.
+    let y: [u8; 32] = key
+    y[31] = y[31] & 0x7fu8
+    let all_ff = y[31] == 0x7fu8
+    for i in 1..31 { if y[i] != 0xffu8 { all_ff = false } }
+    if all_ff && y[0] >= 0xedu8 { return false }
+    let ord4: [u8; 32] = [0u8; 32]
+    let ord1: [u8; 32] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    ]
+    let ord2: [u8; 32] = [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f
+    ]
+    let ord8_a: [u8; 32] = [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f,
+        0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
+        0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6,
+        0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a
+    ]
+    let ord8_b: [u8; 32] = [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0,
+        0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
+        0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39,
+        0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05
+    ]
+    !(bytes_eq_32(y, ord4) || bytes_eq_32(y, ord1) || bytes_eq_32(y, ord2) || bytes_eq_32(y, ord8_a) || bytes_eq_32(y, ord8_b))
+}
+
+fn verify_manifest_signature(pubkey_hex: str, payload: [u8], sig_raw: [u8]) -> bool needs { crypto.Crypto } {
     let .Some(key) = decode_hex_32(pubkey_hex) else { return false }
+    if !valid_ed25519_pubkey(key) { return false }
     let .Some(sig) = decode_sig_64(sig_raw) else { return false }
-    std.crypto.ed25519_verify_bytes(key, payload, sig) == .Valid
+    crypto.ed25519.PublicKey.new(key).verify(payload, crypto.ed25519.Signature.new(sig))
 }
 
 fn validate_artifact_path(path: str) -> bool {
@@ -193,7 +234,7 @@ fn validate_artifact_path(path: str) -> bool {
     true
 }
 
-fn parse_and_verify_manifest(pubkey_hex: str, payload: [u8], sig_raw: [u8], expected_channel: str = UPDATE_CHANNEL) -> ReleaseManifest fails { Problem } {
+fn parse_and_verify_manifest(pubkey_hex: str, payload: [u8], sig_raw: [u8], expected_channel: str = UPDATE_CHANNEL) -> ReleaseManifest needs { crypto.Crypto } fails { Problem } {
     if pubkey_hex.trim() == "" {
         fail bad("Release signing key is not configured for this build.")
     }
@@ -407,7 +448,7 @@ fails { Problem } {
 }
 
 fn fetch_manifest(feed: FeedConfig, target_version: str = "") -> (ReleaseManifest, bool)
-needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+needs { crypto.Crypto, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
 fails { Problem } {
     let base = feed.base_url.strip_suffix("/") ?? feed.base_url.clone()
     let pubkey_hex = feed.pubkey_hex
@@ -1106,7 +1147,7 @@ fails { Problem } {
 }
 
 fn cli_upgrade(home: str, root: str, args: Vec<str>)
-needs { Transport, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Transport, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, crypto.Crypto, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { Problem, std.sys.IoError } {
     let check_only = false
     let as_json = false
