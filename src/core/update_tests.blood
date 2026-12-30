@@ -51,9 +51,37 @@ test "ed25519 signed release manifest verifies and rejects tampering" {
         let bad_key: Option<ReleaseManifest> = try parse_and_verify_manifest(wrong_pub, payload, sig_raw)
         assert bad_key is .None
 
-        // Empty public key fails.
+        // Empty, short, bad-hex, off-curve, non-canonical, and small-order public keys all fail closed.
         let empty_key: Option<ReleaseManifest> = try parse_and_verify_manifest("", payload, sig_raw)
         assert empty_key is .None
+        assert !verify_manifest_signature("abcd", payload, sig_raw)
+        assert !verify_manifest_signature("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", payload, sig_raw)
+        let small_order_id = "0100000000000000000000000000000000000000000000000000000000000000"
+        let forged_small_sig: [u8; 64] = [0u8; 64]
+        forged_small_sig[0] = 0x01u8
+        assert !verify_manifest_signature(small_order_id, payload, forged_small_sig)
+        assert !verify_manifest_signature("0000000000000000000000000000000000000000000000000000000000000000", payload, [0u8; 64])
+        assert !verify_manifest_signature("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", payload, sig_raw)
+        // Off-curve y=2 (not a valid Ed25519 point).
+        assert !verify_manifest_signature("0200000000000000000000000000000000000000000000000000000000000000", payload, sig_raw)
+
+        // Short, empty, bit-flipped, and non-canonical S >= L signatures all fail closed.
+        assert !verify_manifest_signature(pub_hex, payload, [])
+        assert !verify_manifest_signature(pub_hex, payload, [0u8; 63])
+        assert !verify_manifest_signature(pub_hex, payload, [0u8; 64])
+        let flipped: [u8; 64] = sig_raw
+        flipped[0] = flipped[0] ^ 0x01u8
+        assert !verify_manifest_signature(pub_hex, payload, flipped)
+        // Non-canonical S = L (RFC 8032 group order L in little-endian).
+        let non_canon_s: [u8; 64] = sig_raw
+        let l_bytes: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+            0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10
+        ]
+        for i in 0..32 { non_canon_s[32 + i] = l_bytes[i] }
+        assert !verify_manifest_signature(pub_hex, payload, non_canon_s)
 
         // Higher min_protocol fails closed.
         let future_proto = payload.replace("\"min_protocol\":1", "\"min_protocol\":99")

@@ -1,0 +1,135 @@
+namespace transfuse
+
+fn test_tls_ts(secs: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: secs * 1_000_000_000i64 }
+}
+
+fn drive_tls_handshake(
+    client: tls.Conn,
+    server: tls.Conn,
+) -> (bool, bool) needs { tls.Tls } fails { tls.Error } {
+    let c_rx: Vec<u8> = []
+    let s_rx: Vec<u8> = []
+    let c_done = false
+    let s_done = false
+    for _ in 0..16 {
+        if !c_done {
+            let step = tls.Tls.step(client, mut c_rx, mut s_rx)?
+            if step is .Established { .. } { c_done = true }
+        }
+        if !s_done {
+            let step = tls.Tls.step(server, mut s_rx, mut c_rx)?
+            if step is .ServerEstablished { .. } { s_done = true }
+        }
+        if c_done && s_done { return (true, true) }
+    }
+    (c_done, s_done)
+}
+
+test "tls.awslc loads system roots and validates TLS 1.3 certs and hostnames" {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
+        // 1. OS trust roots (Linux CA bundle, Windows CryptoAPI, macOS Keychain) load cleanly into AWS-LC.
+        let sys_roots = tls.TrustStore.system()?
+        assert sys_roots.len() > 0
+        let shared_sys = std.sync.Shared.new<tls.TrustStore>(move sys_roots)
+        defer std.sync.Shared.release<tls.TrustStore>(move shared_sys)
+        let probe = tls.Tls.open_client(
+            tls.ServerName.Dns { name: "transfuse-releases.dstyv.lol" },
+            shared_sys,
+            [],
+            [],
+            [0u8; 32],
+            std.sys.Clock.wall(),
+        )?
+        tls.Tls.close(move probe)
+
+        // 2. Private CA + leaf cert for sync.example.test.
+        let validity = tls.CertValidity {
+            not_before: test_tls_ts(1_800_000_000i64),
+            not_after: test_tls_ts(1_800_172_800i64),
+        }
+        let ca_key: [u8; 32] = [0x11u8; 32]
+        let leaf_key: [u8; 32] = [0x22u8; 32]
+        let other_ca_key: [u8; 32] = [0x33u8; 32]
+        let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "Transfuse Test CA",
+            key: ca_key,
+            serial: [1u8; 16],
+            validity,
+        })?
+        let leaf_der = tls.cert_leaf_p256(
+            "sync.example.test",
+            validity,
+            ca_der.view_of(),
+            ca_key,
+            leaf_key,
+            [2u8; 16],
+        )?
+        let other_ca_der = tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "Untrusted Test CA",
+            key: other_ca_key,
+            serial: [3u8; 16],
+            validity,
+        })?
+
+        let trusted = tls.TrustStore.new()
+        trusted.insert_der(ca_der.view_of())?
+        let shared_trusted = std.sync.Shared.new<tls.TrustStore>(move trusted)
+        defer std.sync.Shared.release<tls.TrustStore>(move shared_trusted)
+
+        let untrusted = tls.TrustStore.new()
+        untrusted.insert_der(other_ca_der.view_of())?
+        let shared_untrusted = std.sync.Shared.new<tls.TrustStore>(move untrusted)
+        defer std.sync.Shared.release<tls.TrustStore>(move shared_untrusted)
+
+        let chain_pem = tls.cert_pem(leaf_der.view_of())
+        let key_pem = tls.p256_pkcs8_pem(leaf_key)?
+        let id = tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), ["sync.example.test"])?
+        let server = tls.Tls.open_server(tls.ServerConfig {
+            identities: [move id],
+            fallback: .Some(0),
+        })?
+        defer tls.Tls.close_server(move server)
+
+        let valid_now = test_tls_ts(1_800_086_400i64)
+        let expired_now = test_tls_ts(1_800_259_200i64)
+
+        // Accepted: trusted CA, matching SAN, within validity window + round-trip app data.
+        let ok_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "sync.example.test" }, shared_trusted, [], [], [0u8; 32], valid_now)?
+        defer tls.Tls.close(move ok_cli)
+        let ok_srv = tls.Tls.accept(server, [0u8; 32])?
+        defer tls.Tls.close(move ok_srv)
+        let (c_est, s_est) = drive_tls_handshake(ok_cli, ok_srv)?
+        assert c_est && s_est
+        let wire: Vec<u8> = []
+        let plain: Vec<u8> = []
+        let reply_tx: Vec<u8> = []
+        tls.Tls.seal(ok_cli, "ping", mut wire)?
+        let _ = tls.Tls.open_record(ok_srv, mut wire, mut plain, mut reply_tx)?
+        assert std.bytes.to_str(plain.view_of())? == "ping"
+
+        // Rejected: wrong hostname fails with CertError.NameMismatch.
+        let host_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "wrong.example.test" }, shared_trusted, [], [], [0u8; 32], valid_now)?
+        defer tls.Tls.close(move host_cli)
+        let host_srv = tls.Tls.accept(server, [0u8; 32])?
+        defer tls.Tls.close(move host_srv)
+        let host_res = try drive_tls_handshake(host_cli, host_srv)
+        assert host_res is .Err(.Cert { fault: .NameMismatch, .. })
+
+        // Rejected: expired certificate fails with CertError.Expired.
+        let exp_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "sync.example.test" }, shared_trusted, [], [], [0u8; 32], expired_now)?
+        defer tls.Tls.close(move exp_cli)
+        let exp_srv = tls.Tls.accept(server, [0u8; 32])?
+        defer tls.Tls.close(move exp_srv)
+        let exp_res = try drive_tls_handshake(exp_cli, exp_srv)
+        assert exp_res is .Err(.Cert { fault: .Expired, .. })
+
+        // Rejected: untrusted CA fails with CertError.UnknownIssuer.
+        let ca_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "sync.example.test" }, shared_untrusted, [], [], [0u8; 32], valid_now)?
+        defer tls.Tls.close(move ca_cli)
+        let ca_srv = tls.Tls.accept(server, [0u8; 32])?
+        defer tls.Tls.close(move ca_srv)
+        let ca_res = try drive_tls_handshake(ca_cli, ca_srv)
+        assert ca_res is .Err(.Cert { fault: .UnknownIssuer, .. })
+    }
+}

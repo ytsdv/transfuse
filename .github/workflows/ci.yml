@@ -137,6 +137,7 @@ jobs:
           }
       - name: Check Linux headless libraries
         if: runner.os == 'Linux' && matrix.package == 'headless'
+        shell: bash
         run: |
           ldd ./transfuse | tee "$RUNNER_TEMP/dependencies"
           if grep -Ei 'wgpu|vulkan|wayland|harfbuzz|libxcb|libGL\.|libssl|libcrypto' "$RUNNER_TEMP/dependencies"; then exit 1; fi

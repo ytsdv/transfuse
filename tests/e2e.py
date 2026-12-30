@@ -1252,6 +1252,67 @@ def app_updates(root):
         server.server_close()
 
 
+def tls_cert_rejection(root):
+    import shutil
+    import ssl
+    if not shutil.which("openssl"):
+        return
+    tls_dir = root / "tls-test"
+    tls_dir.mkdir()
+    cert = tls_dir / "cert.pem"
+    key = tls_dir / "key.pem"
+    home = tls_dir / "home"
+    home.mkdir()
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-days", "1",
+            "-subj", "/CN=127.0.0.1",
+            "-addext", "subjectAltName=IP:127.0.0.1",
+            "-keyout", str(key), "-out", str(cert),
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(str(cert), str(key))
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+    srv.settimeout(10)
+    observed = {}
+    def serve():
+        try:
+            raw, _ = srv.accept()
+            raw.settimeout(5)
+            observed["accepted"] = True
+            try:
+                with ctx.wrap_socket(raw, server_side=True) as tls_sock:
+                    observed["http_bytes"] = len(tls_sock.recv(4096))
+            except ssl.SSLError as e:
+                observed["ssl_error"] = str(e)
+            finally:
+                raw.close()
+        finally:
+            srv.close()
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    res = subprocess.run(
+        [exe, "login", f"https://127.0.0.1:{port}", "--code", "TEST-CODE"],
+        env=environment(home), text=True, capture_output=True, timeout=15,
+    )
+    t.join(timeout=5)
+    assert res.returncode == 1, f"Expected TLS rejection, got rc={res.returncode}: {res.stderr}"
+    assert observed.get("accepted") is True, observed
+    assert "http_bytes" not in observed, f"Client must not send HTTP over untrusted cert: {observed}"
+    err_upper = observed.get("ssl_error", "").upper()
+    assert "UNKNOWN_CA" in err_upper or "BAD_CERTIFICATE" in err_upper, f"Expected cert-validation TLS alert, got: {observed}"
+
+
 exe = str(Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
@@ -1266,6 +1327,7 @@ with tempfile.TemporaryDirectory() as temp:
         time.sleep(0.15)
         exercise(root, code)
         app_updates(root)
+        tls_cert_rejection(root)
         print("HTTP, SSE, CLI and App Updates test passed")
     finally:
         hub.terminate()
