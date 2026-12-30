@@ -544,7 +544,7 @@ test "sync continues after unreadable instructions and an unreadable skill" {
 }
 
 test "remote list uses the hub snapshot without syncing the caller" {
-    provide { Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let base = tmp.path()
@@ -612,7 +612,7 @@ test "remote list uses the hub snapshot without syncing the caller" {
 }
 
 test "publish conflicts fail and surface the conflict ID directly and through the daemon" {
-    provide { Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let base = tmp.path()
@@ -713,7 +713,7 @@ test "publish conflicts fail and surface the conflict ID directly and through th
 }
 
 test "agents.recover base adopts existing instructions without leaking local notes and flags symlinks" {
-    provide { Junction, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+    provide { Junction, std.sys.Host, sql.sqlite.Memory, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let base = tmp.path()

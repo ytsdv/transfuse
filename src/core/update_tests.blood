@@ -127,7 +127,7 @@ test "update preferences, atomic binary swap and rollback work reliably" {
 }
 
 test "app update RPCs work even when signed out and expose daemon version" {
-    provide { NativeVault, SystemVault, Junction, std.os.Libc, std.sys.Host, sql.sqlite.Memory, http.tls.Live, http.DnsLookup } {
+    provide { NativeVault, SystemVault, Junction, std.os.Libc, std.sys.Host, sql.sqlite.Memory, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         local_schema()?

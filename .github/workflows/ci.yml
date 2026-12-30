@@ -14,7 +14,7 @@ permissions:
 
 env:
   TRANSFUSE_CREDENTIAL_STORE: file
-  BLOOD_VERSION: 0.0.26
+  BLOOD_VERSION: 0.0.27
 
 jobs:
   verify:

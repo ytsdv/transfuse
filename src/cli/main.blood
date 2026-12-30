@@ -177,7 +177,7 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
 }
 
 pub fn main() -> u8 {
-    provide { NativeVault, SystemVault, Junction, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup, std.sys.Host, std.sys.ProcSys, Transport, std.os.Libc, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup } {
+    provide { NativeVault, SystemVault, Junction, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup, std.sys.Host, std.sys.ProcSys, Transport, std.os.Libc, std.tasks.PoolTasks, tls.Unaudited, http.tls.Live, http.DnsLookup } {
         std.sys.Process.ignore_sigpipe()
         try {
             run_cli(std.os.args())?

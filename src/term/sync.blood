@@ -86,7 +86,7 @@ fn sync_list(s: App, mut v: tui.View<u8>) {
         }
         if s.section == 1 {
             let r = data.outbox[idx]
-            let retry = if r.next_retry is .Some(t) { "retry in ${countdown(t,s.now)}" } else { r.error ?? "" }
+            let retry = if r.next_retry is .Some(t) { "retry in ${countdown(t,s.now)}" } else { (r.error ?? "").clone() }
             let attempts = r.attempts ?? 0
             let noun = if attempts == 1 { "attempt" } else { "attempts" }
             cell(mut v,"   $attempts $noun   $retry",0,v.theme().quiet)
