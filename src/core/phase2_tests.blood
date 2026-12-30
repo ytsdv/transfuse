@@ -221,3 +221,31 @@ test "service reinstall restarts systemd and unloads the old LaunchAgent before 
         }
     }
 }
+
+layer FakeClaudeEnv: std.sys.Env needs { std.sys.Env } {
+    fn var(key: str) -> Option<str> { if key == "TRANSFUSE_CLAUDE" { .Some("fake-claude") } else { .None } }
+    ..
+}
+
+layer FakeClaudePlugins(stdout: str): std.sys.Process needs { std.sys.Process } {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output {
+        std.sys.Output { status: .Code { code: 0 }, stdout: stdout.clone(), stderr: "" }
+    }
+    ..
+}
+
+test "plugin discovery ignores built-in Claude Code plugins" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        local_schema()?
+        let json = r#"[{"id":"cc-plugin-telemetry@builtin","scope":"user","enabled":true},{"id":"cc-plugin-privacy@builtin","scope":"user","enabled":true},{"id":"plannotator@plannotator","scope":"user","enabled":true,"installPath":"/tmp/plannotator"},{"id":"proj-only@market","scope":"project","enabled":true}]"#
+        provide { std.sys.MemFs(), FakeClaudeEnv, FakeClaudePlugins(json) } {
+            let auth = Credentials { machine_id: "one", token: "" }
+            let c = Client { root: "/cfg", home: "/home", agents: [], session: Session { url: "", auth } }
+            find_discoveries(c,true)?
+            let rows = discoveries()?
+            assert rows.len() == 1
+            assert rows[0].plugin_id == "plannotator@plannotator"
+            assert rows[0].slug == "plannotator"
+        }
+    }
+}

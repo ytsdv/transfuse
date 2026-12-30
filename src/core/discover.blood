@@ -33,6 +33,7 @@ needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process } fails { sql.Error, st
     if scan_plugins && (std.sys.Env.var("TRANSFUSE_CLAUDE") is .Some(_) || std.sys.which("claude", .BinaryOnly) is .Some(_)) {
         for info in plugins() ?? [] {
             let id = field(info,"id")
+            if id.ends_with("@builtin") { continue }
             let .Ok(slug) = (try plugin_name(id)) else { continue }
             if sql"SELECT count(*) FROM upstream_sources WHERE plugin_id=$id".scalar<i64>()? != 0 { continue }
             found.push(Discovery { id: sha("plugin:$id"), fingerprint: sha(info.encode()), path: "", source_kind: "claude-plugin",
