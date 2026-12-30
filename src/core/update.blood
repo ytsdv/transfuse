@@ -177,10 +177,10 @@ fn decode_sig_64(raw: [u8]) -> Option<[u8; 64]> {
     .None
 }
 
-fn verify_manifest_signature(pubkey_hex: str, payload: [u8], sig_raw: [u8]) -> bool {
+fn verify_manifest_signature(pubkey_hex: str, payload: [u8], sig_raw: [u8]) -> bool needs { crypto.Crypto } {
     let .Some(key) = decode_hex_32(pubkey_hex) else { return false }
     let .Some(sig) = decode_sig_64(sig_raw) else { return false }
-    std.crypto.ed25519_verify_bytes(key, payload, sig) == .Valid
+    crypto.ed25519.PublicKey.new(key).verify(payload, crypto.ed25519.Signature.new(sig))
 }
 
 fn validate_artifact_path(path: str) -> bool {
@@ -193,7 +193,7 @@ fn validate_artifact_path(path: str) -> bool {
     true
 }
 
-fn parse_and_verify_manifest(pubkey_hex: str, payload: [u8], sig_raw: [u8], expected_channel: str = UPDATE_CHANNEL) -> ReleaseManifest fails { Problem } {
+fn parse_and_verify_manifest(pubkey_hex: str, payload: [u8], sig_raw: [u8], expected_channel: str = UPDATE_CHANNEL) -> ReleaseManifest needs { crypto.Crypto } fails { Problem } {
     if pubkey_hex.trim() == "" {
         fail bad("Release signing key is not configured for this build.")
     }
@@ -407,7 +407,7 @@ fails { Problem } {
 }
 
 fn fetch_manifest(feed: FeedConfig, target_version: str = "") -> (ReleaseManifest, bool)
-needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+needs { crypto.Crypto, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
 fails { Problem } {
     let base = feed.base_url.strip_suffix("/") ?? feed.base_url.clone()
     let pubkey_hex = feed.pubkey_hex
@@ -1106,7 +1106,7 @@ fails { Problem } {
 }
 
 fn cli_upgrade(home: str, root: str, args: Vec<str>)
-needs { Transport, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
+needs { Transport, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, crypto.Crypto, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll }
 fails { Problem, std.sys.IoError } {
     let check_only = false
     let as_json = false

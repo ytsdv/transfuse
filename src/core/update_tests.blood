@@ -24,47 +24,49 @@ test "semver parsing, ordering and downgrade protection" {
 }
 
 test "ed25519 signed release manifest verifies and rejects tampering" {
-    let seed = test_seed()
-    let pub_key = std.crypto.ed25519_public(seed)
-    let pub_hex = std.enc.hex_str(pub_key)
-    let good_hash = sha("binary")
-    let payload = "{\"schema\":1,\"channel\":\"stable\",\"version\":\"0.2.0\",\"min_protocol\":1,\"notes_url\":\"https://releases.transfuse.dstyv.lol/releases/v0.2.0\",\"targets\":{\"linux-x86_64\":{\"cli\":{\"path\":\"releases/v0.2.0/transfuse-linux-x86_64.tar.gz\",\"size\":1024,\"sha256\":\"$good_hash\"}}}}"
-    let sig_raw = std.crypto.ed25519_sign_bytes(seed, payload)
-    let sig_hex = "${std.enc.hex_str(sig_raw)}\n"
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let seed = test_seed()
+        let pub_key = crypto.Crypto.ed25519_public_key(seed)?
+        let pub_hex = std.enc.hex_str(pub_key)
+        let good_hash = sha("binary")
+        let payload = "{\"schema\":1,\"channel\":\"stable\",\"version\":\"0.2.0\",\"min_protocol\":1,\"notes_url\":\"https://releases.transfuse.dstyv.lol/releases/v0.2.0\",\"targets\":{\"linux-x86_64\":{\"cli\":{\"path\":\"releases/v0.2.0/transfuse-linux-x86_64.tar.gz\",\"size\":1024,\"sha256\":\"$good_hash\"}}}}"
+        let sig_raw = crypto.Crypto.ed25519_sign(seed, payload)?
+        let sig_hex = "${std.enc.hex_str(sig_raw)}\n"
 
-    // Valid raw and hex signatures both pass.
-    let m1 = parse_and_verify_manifest(pub_hex, payload, sig_raw)?
-    assert m1.version == "0.2.0"
-    let m2 = parse_and_verify_manifest(pub_hex, payload, sig_hex)?
-    assert m2.version == "0.2.0"
-    let target = target_artifacts(m2, "linux-x86_64")?
-    assert target.cli.size == 1024 && target.cli.sha256 == good_hash && target.gui is .None
+        // Valid raw and hex signatures both pass.
+        let m1 = parse_and_verify_manifest(pub_hex, payload, sig_raw)?
+        assert m1.version == "0.2.0"
+        let m2 = parse_and_verify_manifest(pub_hex, payload, sig_hex)?
+        assert m2.version == "0.2.0"
+        let target = target_artifacts(m2, "linux-x86_64")?
+        assert target.cli.size == 1024 && target.cli.sha256 == good_hash && target.gui is .None
 
-    // Tampered payload fails.
-    let tampered = payload.replace("0.2.0", "0.2.1")
-    let bad_payload: Option<ReleaseManifest> = try parse_and_verify_manifest(pub_hex, tampered, sig_raw)
-    assert bad_payload is .None
+        // Tampered payload fails.
+        let tampered = payload.replace("0.2.0", "0.2.1")
+        let bad_payload: Option<ReleaseManifest> = try parse_and_verify_manifest(pub_hex, tampered, sig_raw)
+        assert bad_payload is .None
 
-    // Wrong public key fails.
-    let wrong_pub = std.enc.hex_str(std.crypto.ed25519_public([7u8; 32]))
-    let bad_key: Option<ReleaseManifest> = try parse_and_verify_manifest(wrong_pub, payload, sig_raw)
-    assert bad_key is .None
+        // Wrong public key fails.
+        let wrong_pub = std.enc.hex_str(crypto.Crypto.ed25519_public_key([7u8; 32])?)
+        let bad_key: Option<ReleaseManifest> = try parse_and_verify_manifest(wrong_pub, payload, sig_raw)
+        assert bad_key is .None
 
-    // Empty public key fails.
-    let empty_key: Option<ReleaseManifest> = try parse_and_verify_manifest("", payload, sig_raw)
-    assert empty_key is .None
+        // Empty public key fails.
+        let empty_key: Option<ReleaseManifest> = try parse_and_verify_manifest("", payload, sig_raw)
+        assert empty_key is .None
 
-    // Higher min_protocol fails closed.
-    let future_proto = payload.replace("\"min_protocol\":1", "\"min_protocol\":99")
-    let future_sig = std.crypto.ed25519_sign_bytes(seed, future_proto)
-    let bad_proto: Option<ReleaseManifest> = try parse_and_verify_manifest(pub_hex, future_proto, future_sig)
-    assert bad_proto is .None
+        // Higher min_protocol fails closed.
+        let future_proto = payload.replace("\"min_protocol\":1", "\"min_protocol\":99")
+        let future_sig = crypto.Crypto.ed25519_sign(seed, future_proto)?
+        let bad_proto: Option<ReleaseManifest> = try parse_and_verify_manifest(pub_hex, future_proto, future_sig)
+        assert bad_proto is .None
 
-    // Unsafe artifact paths fail.
-    assert !validate_artifact_path("../evil.tar.gz")
-    assert !validate_artifact_path("/etc/passwd")
-    assert !validate_artifact_path("https://evil.example/a.tar.gz")
-    assert validate_artifact_path("releases/v0.2.0/transfuse-linux-x86_64.tar.gz")
+        // Unsafe artifact paths fail.
+        assert !validate_artifact_path("../evil.tar.gz")
+        assert !validate_artifact_path("/etc/passwd")
+        assert !validate_artifact_path("https://evil.example/a.tar.gz")
+        assert validate_artifact_path("releases/v0.2.0/transfuse-linux-x86_64.tar.gz")
+    }
 }
 
 test "install detection identifies containers, package managers and sibling GUI" {
@@ -127,7 +129,7 @@ test "update preferences, atomic binary swap and rollback work reliably" {
 }
 
 test "app update RPCs work even when signed out and expose daemon version" {
-    provide { NativeVault, SystemVault, Junction, std.os.Libc, std.sys.Host, sql.sqlite.Memory, tls.Unaudited, http.tls.Live, http.DnsLookup } {
+    provide { NativeVault, SystemVault, Junction, std.os.Libc, std.sys.Host, sql.sqlite.Memory, tls.Disabled, http.tls.Live, http.DnsLookup } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         local_schema()?

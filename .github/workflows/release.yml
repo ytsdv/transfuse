@@ -196,7 +196,7 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then strip "$OUT"; fi
           if [ "$RUNNER_OS" = Linux ]; then
             ldd ./transfuse | tee "$RUNNER_TEMP/dependencies"
-            if grep -Ei 'wgpu|vulkan|wayland|harfbuzz|libxcb|libGL\.' "$RUNNER_TEMP/dependencies"; then exit 1; fi
+            if grep -Ei 'wgpu|vulkan|wayland|harfbuzz|libxcb|libGL\.|libssl|libcrypto' "$RUNNER_TEMP/dependencies"; then exit 1; fi
           fi
           "./$OUT" version --json
           mkdir -p "release-stage/${{ matrix.target }}"
