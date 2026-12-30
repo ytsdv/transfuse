@@ -189,7 +189,11 @@ jobs:
         env:
           BLOOD_CPU: ${{ (runner.os == 'Linux' || runner.os == 'Windows') && 'generic' || '' }}
         run: |
-          blood pkg fetch
+          if [ "$RUNNER_OS" = Windows ]; then
+            PATH="$(cygpath "${SYSTEMROOT:-C:\\Windows}\\System32"):$PATH" blood pkg fetch
+          else
+            blood pkg fetch
+          fi
           OUT="transfuse${{ matrix.windows && '.exe' || '' }}"
           blood build --release transfuse.main -o "$OUT"
           rm -f "$OUT.publish.lock"

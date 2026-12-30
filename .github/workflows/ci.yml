@@ -73,7 +73,11 @@ jobs:
         shell: bash
         run: |
           blood --version
-          blood pkg fetch
+          if [ "$RUNNER_OS" = Windows ]; then
+            PATH="$(cygpath "${SYSTEMROOT:-C:\\Windows}\\System32"):$PATH" blood pkg fetch
+          else
+            blood pkg fetch
+          fi
           blood check
           blood test
           blood lint
