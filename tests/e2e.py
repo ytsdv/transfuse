@@ -541,6 +541,8 @@ def terminal_session(root, home, approver=None):
 
         if approver:
             wait_for(b"Hub URL")
+            os.write(master, b"\r")
+            wait_for(b"Pair this machine")
             os.write(master, url.encode() + b"\r")
             screen = wait_for(b"machines approve ")
             code = re.search(rb"machines approve ([A-Z0-9]{4}-[A-Z0-9]{4})", screen)
@@ -678,10 +680,9 @@ def daemon_tests(root, a, b, full):
 
         editor.write_text('#!/bin/sh\nprintf recovered > "$1"\nprintf external > "$HOME/.config/transfuse/AGENTS.local.md"\n')
         error = rejected(a, "edit-local", editor=str(editor))
-        draft = Path(error.split("Draft kept at ", 1)[1].splitlines()[0])
-        assert draft.read_text() == "recovered"
+        assert "Draft kept" not in error
         assert rpc.call("agents.read")["local"] == "external"
-        draft.unlink()
+        assert not list((a / ".config/transfuse").glob("edit-*.md"))
         staged = root / "temp-skill"
         staged.mkdir()
         (staged / "SKILL.md").write_text("watch")

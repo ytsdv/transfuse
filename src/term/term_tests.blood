@@ -24,7 +24,7 @@ fn fixture() -> App {
 test "audit all terminal screens and fallbacks" {
     for mono in [false,true] {
         for (cols,rows) in [(80u16,24u16),(120,36),(74,20),(60,16),(50,14)] {
-            let frame = if mono { tui.TestApp.new_mono<u8>(cols,rows) } else { tui.TestApp.new<u8>(cols,rows) }
+            let frame = if mono { tui.TestApp.new_mono<Msg>(cols,rows) } else { tui.TestApp.new<Msg>(cols,rows) }
             for n in 1..10 {
                 let s = fixture()
                 s.ascii = mono
@@ -60,7 +60,7 @@ test "terminal strips untrusted escapes and uses the ASCII connection line" {
     s.conn.view.session.name = .Some("safe\x1b[31mred\x1b[0m")
     s.conn.view.sync.error = .Some("hub failed")
     s.conn.view.skills[0].slug = "tool\x1b]52;c;Zm9v\x07"
-    let frame = tui.TestApp.new_mono<u8>(80,24)
+    let frame = tui.TestApp.new_mono<Msg>(80,24)
     let _ = frame.draw { v => draw(mut s,mut v) }
     assert frame.contains("o--  --o") && frame.contains("safered")
     assert !frame.ansi_str().contains("Zm9v") && !frame.text().contains("[31m")
@@ -109,7 +109,7 @@ test "filter, optimistic switch, failure and approval confirmation" {
 
 test "skills golden rows keep the status column and move the inspector" {
     let s = fixture()
-    let frame = tui.TestApp.new<u8>(80,24)
+    let frame = tui.TestApp.new<Msg>(80,24)
     let _ = frame.draw { v => draw(mut s,mut v) }
     let row = "▍[x] review                     team/tools                abcdef0  ↑ Update"
     assert tui.golden_diff(row,frame.row(4)) is .None
@@ -229,12 +229,12 @@ test "skill machines modal toggles remote machines and reports fleet counts" {
     s.conn.view.machines.push(transfuse.Presence { id: "two", name: "server", os: "linux", arch: "x86_64",
         last_seen: 0, last_seq: 0, online: true, revoked_at: .None })
     select_rows(mut s)
-    let frame = tui.TestApp.new<u8>(120,36)
+    let frame = tui.TestApp.new<Msg>(120,36)
     let _ = frame.draw { v => draw(mut s,mut v) }
     assert frame.contains("Machines  1/2 enabled") && frame.contains("m toggle")
     keypress(mut s,.{ code: 'm' })
     assert s.modal == "skill machines" && s.skill_id == "review"
-    let dialog = tui.TestApp.new<u8>(80,24)
+    let dialog = tui.TestApp.new<Msg>(80,24)
     let _ = dialog.draw { v => draw(mut s,mut v) }
     assert dialog.contains("skill machines") && dialog.contains("server") && dialog.contains("[ ]")
     keypress(mut s,.{ code: 'j' })
@@ -294,13 +294,13 @@ test "machines tab shows skill counts and opens machine skills" {
         source_kind: .None, source: .None, version: .None, rev: 1, applied: true, enabled: false,
         update: .None, error: .None, description: .None })
     keypress(mut s,.{ code: '3' })
-    let frame = tui.TestApp.new<u8>(80,24)
+    let frame = tui.TestApp.new<Msg>(80,24)
     let _ = frame.draw { v => draw(mut s,mut v) }
     assert frame.contains("Skills") && frame.contains("1/2") && frame.contains("0/2")
     keypress(mut s,.{ code: 'j' })
     keypress(mut s,.{ code: terminal.KEY_ENTER })
     assert s.modal == "machine skills" && s.machine_id == "two"
-    let dialog = tui.TestApp.new<u8>(80,24)
+    let dialog = tui.TestApp.new<Msg>(80,24)
     let _ = dialog.draw { v => draw(mut s,mut v) }
     assert dialog.contains("machine skills") && dialog.contains("lint") && dialog.contains("[ ]")
     keypress(mut s,.{ code: ' ' })
@@ -322,7 +322,7 @@ test "approval and invite are single-step without roles and revoke guards the la
     keypress(mut s,.{ code: '3' })
     keypress(mut s,.{ code: 'A' })
     assert s.modal == "approve"
-    let frame = tui.TestApp.new<u8>(80,24)
+    let frame = tui.TestApp.new<Msg>(80,24)
     let _ = frame.draw { v => draw(mut s,mut v) }
     assert frame.contains("Approve server?  y confirm  Esc cancel")
     let count = s.conn.pending.len()
@@ -337,7 +337,7 @@ test "approval and invite are single-step without roles and revoke guards the la
     assert (pd.get("role") ?? .Null).is_null()
     keypress(mut s,.{ code: 'n' })
     assert s.modal == "invite"
-    let invite = tui.TestApp.new<u8>(80,24)
+    let invite = tui.TestApp.new<Msg>(80,24)
     let _ = invite.draw { v => draw(mut s,mut v) }
     assert invite.contains("Enter create invite") && !invite.contains("node")
     keypress(mut s,.{ code: '2' })
@@ -360,7 +360,7 @@ test "sign in copy and help have no role labels and base is always editable" {
     let s = fixture()
     s.conn.view.session.state = "signed_out"
     s.code = "K7M4-9P2X"
-    let frame = tui.TestApp.new<u8>(80,24)
+    let frame = tui.TestApp.new<Msg>(80,24)
     let _ = frame.draw { v => draw(mut s,mut v) }
     assert frame.contains("Open transfuse on another machine, or run there")
     assert frame.contains("transfuse machines approve K7M4-9P2X")
@@ -369,7 +369,7 @@ test "sign in copy and help have no role labels and base is always editable" {
     assert s.copy == "transfuse machines approve K7M4-9P2X"
     let h = fixture()
     h.modal = "help"
-    let dialog = tui.TestApp.new<u8>(80,24)
+    let dialog = tui.TestApp.new<Msg>(80,24)
     let _ = dialog.draw { v => draw(mut h,mut v) }
     assert dialog.contains("m machines") && dialog.contains("Enter skills")
     assert dialog.contains("A approve") && dialog.contains("n invite")
@@ -396,7 +396,7 @@ test "audit cross-machine modals at standard sizes" {
                 else if mode == 2 { s.machine_id = "two"; s.modal = "machine skills" }
                 else if mode == 3 { s.modal = "invite" }
                 else { s.modal = "help" }
-                let frame = if mono { tui.TestApp.new_mono<u8>(cols,rows) } else { tui.TestApp.new<u8>(cols,rows) }
+                let frame = if mono { tui.TestApp.new_mono<Msg>(cols,rows) } else { tui.TestApp.new<Msg>(cols,rows) }
                 let _ = frame.draw { v => draw(mut s,mut v) }
                 let issues = tui.audit_frame(frame.rt.view.decl,frame.rt.laid,frame.rt.grid)
                 assert issues.len() == 0
@@ -416,7 +416,7 @@ test "app update badge, dialog, policy cycling, staged handoff and mismatch reco
         state: "available", policy: "notify", current_version: "0.1.0",
         latest_version: .Some("0.2.0"), install_method: "self"
     }
-    let frame = tui.TestApp.new<u8>(80,24)
+    let frame = tui.TestApp.new<Msg>(80,24)
     let _ = frame.draw { v => draw(mut s,mut v) }
     assert tui.audit_frame(frame.rt.view.decl,frame.rt.laid,frame.rt.grid).len() == 0
     assert frame.contains("v0.2.0")
@@ -453,7 +453,7 @@ test "app update badge, dialog, policy cycling, staged handoff and mismatch reco
     let m = fixture()
     on_reply(mut m,.{ method: "view.subscribe", error: "Unsupported view version", code: -32007 })
     assert m.mismatch
-    let mf = tui.TestApp.new<u8>(80,24)
+    let mf = tui.TestApp.new<Msg>(80,24)
     let _ = mf.draw { v => draw(mut m,mut v) }
     assert tui.audit_frame(mf.rt.view.decl,mf.rt.laid,mf.rt.grid).len() == 0
     assert mf.contains("R restart daemon")
@@ -470,8 +470,445 @@ test "outbox retry attempts use singular and plural nouns" {
     s.conn.view.outbox.push(transfuse.OutboxRow { op_id: "two", subject: "/skills/review", action: "skills.setEnabled",
         state: "failed", attempts: .Some(2), next_retry: .None, error: .None })
     select_rows(mut s)
-    let frame = tui.TestApp.new<u8>(80,24)
+    let frame = tui.TestApp.new<Msg>(80,24)
     let _ = frame.draw { v => draw(mut s,mut v) }
     assert frame.contains("1 attempt") && !frame.contains("1 attempts")
     assert frame.contains("2 attempts")
+}
+
+fn occurrences(text: str, needle: str) -> u64 { text.split(needle).len()-1 }
+
+fn join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+test "sign in starts unfocused, quits cleanly, separates pair and invite, and preserves invite input" {
+    let s = fixture()
+    s.conn.view.session.state = "signed_out"
+    s.field = ""
+    s.hub = ""
+    s.input_error = ""
+    let frame = tui.TestApp.new<Msg>(80,24)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert frame.contains("Sign in to transfuse")
+    assert frame.contains("p or Enter  enter hub URL and pair")
+    assert frame.contains("i  use an invite code")
+    assert frame.contains("q  quit")
+    assert on_key(mut s,.Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS },"") is .Quit
+    // i reaches invite directly without pressing Escape first.
+    keypress(mut s,.{ code: 'i' })
+    assert s.field == "code"
+    assert s.input.text() == ""
+    let boot: Vec<u32> = ['B','O','O','T','-','1']
+    for code in boot { keypress(mut s,.{ code }) }
+    assert s.input.text() == "BOOT-1"
+    keypress(mut s,.{ code: terminal.KEY_ENTER })
+    assert s.field == "code" && s.input.text() == "BOOT-1"
+    assert s.input_error.contains("Hub URL is required")
+    assert s.conn.pending.len() == 0
+    let code_frame = tui.TestApp.new<Msg>(80,24)
+    let _ = code_frame.draw { v => draw(mut s,mut v) }
+    assert code_frame.contains("Hub URL is required")
+    assert code_frame.contains("Enter redeem  Tab hub URL  Esc done")
+    // Tab preserves the invite while moving to the hub field and Enter redeems.
+    keypress(mut s,.{ code: terminal.KEY_TAB })
+    assert s.field == "hub"
+    let url: Vec<u32> = ['h','t','t','p','s',':','/','/','h','u','b','.','e','x','a','m','p','l','e']
+    for code in url { keypress(mut s,.{ code }) }
+    keypress(mut s,.{ code: terminal.KEY_ENTER })
+    assert s.field == "" && s.hub == "https://hub.example"
+    let sent = transfuse.next_frame(mut s.conn.wire.tx)? ?? ""
+    let j = std.json.Value.parse(sent) ?? .Null
+    let p = j.get("params") ?? .Null
+    assert value(j,"method") == "login.redeem" && value(p,"code") == "BOOT-1" && value(p,"hub") == "https://hub.example"
+}
+
+test "the real text input widget tracks caret and horizontal scroll" {
+    let s = fixture()
+    s.conn.view.session.state = "signed_out"
+    focus(mut s,"hub","https://example.com/a-very-long-hub-url/with/more/segments/here")
+    let frame = tui.TestApp.new<Msg>(60,18)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert frame.rt.view.decl.inputs.len() == 1
+    let slot = frame.rt.view.decl.inputs[0]
+    assert slot.cursor_col > 20 && slot.scroll_x > 0
+    keypress(mut s,.{ code: terminal.KEY_LEFT })
+    keypress(mut s,.{ code: terminal.KEY_LEFT })
+    keypress(mut s,.{ code: terminal.KEY_LEFT })
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    let moved = frame.rt.view.decl.inputs[0]
+    assert moved.cursor_col == slot.cursor_col-3
+}
+
+test "AGENTS.md scroll is bounded, keyboard scrollable, starts at line 1, and handles symlinks and drafts" {
+    let s = fixture()
+    let lines: Vec<str> = []
+    for i in 0..44 { lines.push("line ${i+1}") }
+    let text = join_lines(lines)
+    s.tab = 2
+    s.conn.view.targets.push(transfuse.TargetRow { id: "claude", name: "Claude Code", path: "/home/.claude/CLAUDE.md", detected: true,
+        format: "markdown", max_bytes: 32768, bytes: 100, shadow: false, drift: false, disk_hash: "d2", backup: .None })
+    select_rows(mut s)
+    s.docs = std.json.Value.parse(r#"{"base":"shared","base_rev":1,"local":"private","local_hash":"abc"}"#)?
+    s.preview = std.json.Value.parse("{\"target\":\"codex\",\"text\":${std.json.encode(text)},\"segments\":{\"header_lines\":0,\"base_lines\":44,\"local_lines\":0}}")?
+    let frame = tui.TestApp.new<Msg>(80,24)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert s.scroll == 0 && frame.contains("line 1")
+    for _i in 0..10 { keypress(mut s,.{ code: terminal.KEY_PAGE_DOWN }) }
+    assert s.scroll == agent_max_scroll(s)
+    let max = s.scroll
+    keypress(mut s,.{ code: terminal.KEY_PAGE_UP })
+    assert s.scroll < max
+    let before_ctrl = s.scroll
+    keypress(mut s,.{ code: 'd', mods: terminal.MOD_CTRL })
+    assert s.index == 0 && s.scroll > before_ctrl
+    keypress(mut s,.{ code: 'u', mods: terminal.MOD_CTRL })
+    assert s.index == 0 && s.scroll == before_ctrl
+    keypress(mut s,.{ code: 'j' }) // plain j still switches agents
+    assert s.index == 1
+    keypress(mut s,.{ code: 'k' })
+    s.index = 0
+    load_selection(mut s)
+
+    // A fresh preview starts at line 1 again.
+    s.scroll = max
+    on_reply(mut s,.{ method: "agents.preview", data: std.json.Value.parse("{\"target\":\"codex\",\"text\":\"fresh\\nlines\",\"segments\":{\"header_lines\":0,\"base_lines\":2,\"local_lines\":0},\"generation\":${s.generation}}")? })
+    assert s.scroll == 0
+
+    // Symlink drift renders the target instead of a markdown diff and blocks u/m.
+    s.conn.view.targets[s.rows[0]].drift = true
+    on_reply(mut s,.{ method: "agents.diff", entity: "codex", data: std.json.Value.parse(r#"{"symlink":true,"before":"old","after":"/tmp/link-target.md"}"#)? })
+    let link_frame = tui.TestApp.new<Msg>(80,24)
+    let _ = link_frame.draw { v => draw(mut s,mut v) }
+    assert link_frame.contains("Symbolic link") && link_frame.contains("/tmp/link-target.md")
+    assert !link_frame.contains("+#")
+    let before = s.conn.pending.len()
+    keypress(mut s,.{ code: 'u' })
+    keypress(mut s,.{ code: 'm' })
+    assert s.conn.pending.len() == before
+    assert s.message.contains("symbolic link")
+    keypress(mut s,.{ code: 'R' })
+    assert s.conn.pending.len() == before+1
+    assert s.conn.pending[before].method == "agents.recover"
+
+    // Rejected drafts can be discarded in place without quitting.
+    s.draft = .Some(Draft { pane: "local", text: "rejected", base_rev: 1, local_hash: "h" })
+    keypress(mut s,.{ code: 'd' })
+    assert s.modal == "discard draft here" && s.handoff == ""
+    keypress(mut s,.{ code: 'y' })
+    assert s.draft is .None && s.modal == "" && s.handoff == ""
+}
+
+test "layout gaps, modals, help, filter badges and sidebar inspector polish" {
+    let s = fixture()
+    s.conn.view.discoveries.push(transfuse.Discovery { id: "d1", fingerprint: "f", path: "/x/unmanaged-skill", source_kind: "local", source: "", plugin_id: "", slug: "unmanaged-skill" })
+    s.conn.view.skills[0].slug = "very-long-skill-slug-for-testing-gaps"
+    s.details = std.json.Value.parse(r#"{"id":"review","placements":[{"path":"/home/.claude/skills/review","method":"symlink","agent":"Claude Code"}]}"#)?
+    s.conn.view.targets.push(transfuse.TargetRow { id: "claude", name: "Claude Code", path: "/home/.claude/CLAUDE.md", detected: true,
+        format: "markdown", max_bytes: 32768, bytes: 1824, shadow: false, drift: false, disk_hash: "d2", backup: .None })
+    for (cols,rows) in [(60u16,18u16),(80u16,24u16),(120u16,35u16)] {
+        let frame = tui.TestApp.new<Msg>(cols,rows)
+        let _ = frame.draw { v => draw(mut s,mut v) }
+        assert tui.audit_frame(frame.rt.view.decl,frame.rt.laid,frame.rt.grid).len() == 0
+        assert frame.row(0).contains("desk hub")
+        assert frame.contains("i review")
+    }
+    let wide = tui.TestApp.new<Msg>(120,35)
+    let _ = wide.draw { v => draw(mut s,mut v) }
+    assert wide.contains("Claude Code") && wide.contains("symlink")
+    s.tab = 1
+    keypress(mut s,.{ code: terminal.KEY_ENTER })
+    assert s.modal == ""
+    let narrow = tui.TestApp.new<Msg>(80,24)
+    let _ = narrow.draw { v => draw(mut s,mut v) }
+    keypress(mut s,.{ code: terminal.KEY_ENTER })
+    assert s.modal == "details"
+
+    // Help fits at both small sizes and documents the requested keys.
+    for (cols,rows) in [(60u16,18u16),(80u16,24u16)] {
+        s.modal = "help"
+        let frame = tui.TestApp.new<Msg>(cols,rows)
+        let _ = frame.draw { v => draw(mut s,mut v) }
+        assert tui.audit_frame(frame.rt.view.decl,frame.rt.laid,frame.rt.grid).len() == 0
+        for line in [
+            " j/k move  g/G ends  Ctrl-d/u page  / filter  Esc",
+            " 1-4/Tab tab  Left/Right chip/section  ? keys  q quit",
+            " Skills: Space toggle  m machines  Enter details  a add",
+            "   u update  U update all  i review  r sync  V update",
+            " AGENTS.md: b/e edit Base/Local  w wrap  d discard draft",
+            "   PgUp/PgDn or Ctrl-d/u scroll  u Shared  v diff",
+            " Machines: Enter skills  A approve  D deny  n invite",
+            "   X revoke  Conflicts: [ ] part  f files  o/t  e edit",
+            "   Enter save  x abandon  Ctrl-C quit  ? help  q quit",
+        ] { assert frame.contains(line) }
+    }
+    s.modal = ""
+    // Details modal stays below header and above footer at 60x18.
+    s.modal = "details"
+    let small = tui.TestApp.new<Msg>(60,18)
+    let _ = small.draw { v => draw(mut s,mut v) }
+    assert small.row(0).contains("transfuse")
+    assert small.row(17).contains("Esc close")
+    assert tui.audit_frame(small.rt.view.decl,small.rt.laid,small.rt.grid).len() == 0
+    s.modal = ""
+
+    // Active filter badges on tabs 2-4.
+    for tab in [2u64,3,4] {
+        s.tab = tab
+        s.query = "code"
+        s.rows = transfuse.client.search(s.query, [])
+        let frame = tui.TestApp.new<Msg>(80,24)
+        let _ = frame.draw { v => draw(mut s,mut v) }
+        assert frame.contains("/ code") && frame.contains("Esc clear filter")
+    }
+}
+
+test "tab 1 live search keeps the inspector synced" {
+    let s = fixture()
+    s.conn.view.skills.push(transfuse.SkillRow { id: "lint", slug: "lint", kind: "custom", title: "Lint",
+        source_kind: .None, source: .None, version: .None, rev: 1, applied: true, enabled: false,
+        update: .None, error: .None, description: .None })
+    s.skill_id = ""
+    select_rows(mut s)
+    s.skill_id = ""
+    keypress(mut s,.{ code: '/' })
+    keypress(mut s,.{ code: 'l' })
+    keypress(mut s,.{ code: 'i' })
+    keypress(mut s,.{ code: 'n' })
+    keypress(mut s,.{ code: 't' })
+    assert s.rows.len() == 1 && s.skill_id == "lint"
+    assert s.conn.pending.len() == 1 && s.conn.pending[0].method == "skills.get"
+}
+
+test "machines and conflicts layout, recent changes height, and empty messages" {
+    let s = fixture()
+    s.conn.view.skills.push(transfuse.SkillRow { id: "lint", slug: "lint", kind: "custom", title: "Lint",
+        source_kind: .None, source: .None, version: .None, rev: 1, applied: true, enabled: false,
+        update: .None, error: .None, description: .None })
+    s.conn.view.machines.push(transfuse.Presence { id: "two", name: "server", os: "linux", arch: "x86_64",
+        last_seen: 0, last_seq: 2, online: true, revoked_at: .None })
+    s.tab = 3
+    select_rows(mut s)
+    let frame = tui.TestApp.new<Msg>(60,18)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert tui.audit_frame(frame.rt.view.decl,frame.rt.laid,frame.rt.grid).len() == 0
+    assert frame.contains("linux x86_64 online") && frame.contains("macos arm64") && !frame.contains("arm64this")
+
+    // Machines gaps at 60x18 render without collision.
+    let t = fixture()
+    t.tab = 2
+    t.conn.view.targets.push(transfuse.TargetRow { id: "claude", name: "Claude Code", path: "/home/.claude/CLAUDE.md", detected: true,
+        format: "markdown", max_bytes: 32768, bytes: 1824, shadow: false, drift: false, disk_hash: "d2", backup: .None })
+    select_rows(mut t)
+    let agents = tui.TestApp.new<Msg>(60,18)
+    let _ = agents.draw { v => draw(mut t,mut v) }
+    assert tui.audit_frame(agents.rt.view.decl,agents.rt.laid,agents.rt.grid).len() == 0
+    assert agents.contains("Claude Code")
+    assert agents.contains("1.7/32 KB")
+    assert !agents.contains("Code1.7")
+
+    // Recent changes uses the full height instead of half.
+    let c = fixture()
+    c.tab = 4
+    c.section = 2
+    c.conn.view.conflicts.clear()
+    for i in 0..12 {
+        c.conn.view.changes.push(transfuse.History { seq: (i+10).to_i64(), at: 0, actor: "one", kind: "skill", entity_id: "change-${i}", op: "PUT", rev: .Some(1) })
+    }
+    select_rows(mut c)
+    let list = tui.TestApp.new<Msg>(80,24)
+    let _ = list.draw { v => draw(mut c,mut v) }
+    assert tui.audit_frame(list.rt.view.decl,list.rt.laid,list.rt.grid).len() == 0
+    assert list.contains("change-11")
+
+    // Empty outbox has its own message.
+    let o = fixture()
+    o.tab = 4
+    o.section = 1
+    o.conn.view.outbox.clear()
+    select_rows(mut o)
+    let empty = tui.TestApp.new<Msg>(80,24)
+    let _ = empty.draw { v => draw(mut o,mut v) }
+    assert empty.contains("Outbox is empty.")
+
+    // Empty conflicts view does not repeat changes[0] and the footer matches zero conflicts.
+    let e = fixture()
+    e.tab = 4
+    e.section = 0
+    e.conn.view.conflicts.clear()
+    e.conn.view.changes.push(transfuse.History { seq: 9, at: 0, actor: "one", kind: "skill", entity_id: "only-change", op: "PUT", rev: .Some(1) })
+    e.conn.view.changes.push(transfuse.History { seq: 8, at: 0, actor: "one", kind: "skill", entity_id: "second-change", op: "PUT", rev: .Some(1) })
+    select_rows(mut e)
+    let cf = tui.TestApp.new<Msg>(80,24)
+    let _ = cf.draw { v => draw(mut e,mut v) }
+    assert occurrences(cf.text(),"only-change") == 1
+    assert cf.contains("Left/Right section  r sync  V app update")
+    assert !cf.contains("[ ] part")
+}
+
+test "approve and deny use the same modal, and modals show targets and counts" {
+    let s = fixture()
+    s.tab = 3
+    select_rows(mut s)
+    keypress(mut s,.{ code: 'A' })
+    let a = tui.TestApp.new<Msg>(80,24)
+    let _ = a.draw { v => draw(mut s,mut v) }
+    assert a.contains("approve") && a.contains("Approve server?  y confirm  Esc cancel")
+    keypress(mut s,.{ code: terminal.KEY_ESCAPE })
+    keypress(mut s,.{ code: 'D' })
+    let d = tui.TestApp.new<Msg>(80,24)
+    let _ = d.draw { v => draw(mut s,mut v) }
+    assert d.contains("Deny server?  y confirm  Esc cancel")
+    keypress(mut s,.{ code: terminal.KEY_ESCAPE })
+
+    // Many machines/skills show target labels and a bounded scroll range.
+    for i in 0..12 {
+        s.conn.view.machines.push(transfuse.Presence { id: "m${i}", name: "node-${i}", os: "linux", arch: "x86_64",
+            last_seen: 0, last_seq: 0, online: true, revoked_at: .None })
+        s.conn.view.skills.push(transfuse.SkillRow { id: "s${i}", slug: "skill-${i}", kind: "custom", title: "Skill ${i}",
+            source_kind: .None, source: .None, version: .None, rev: 1, applied: true, enabled: false,
+            update: .None, error: .None, description: .None })
+    }
+    s.tab = 1
+    select_rows(mut s)
+    keypress(mut s,.{ code: 'm' })
+    let sm = tui.TestApp.new<Msg>(60,18)
+    let _ = sm.draw { v => draw(mut s,mut v) }
+    assert sm.contains("Skill  review") && sm.contains("1-8 of 13")
+    assert tui.audit_frame(sm.rt.view.decl,sm.rt.laid,sm.rt.grid).len() == 0
+    keypress(mut s,.{ code: terminal.KEY_ESCAPE })
+    s.tab = 3
+    select_rows(mut s)
+    s.option = 0
+    keypress(mut s,.{ code: terminal.KEY_ENTER })
+    assert s.modal == "machine skills" && s.machine_id == "one"
+    let ms = tui.TestApp.new<Msg>(60,18)
+    let _ = ms.draw { v => draw(mut s,mut v) }
+    assert ms.contains("Machine  desk") && ms.contains("1-8 of 13")
+}
+
+test "app update modal and update-all status reflect up to date state" {
+    let s = fixture()
+    s.conn.view.skills[0].update = .None
+    keypress(mut s,.{ code: 'U' })
+    assert s.message == "All skills are up to date." && s.conn.pending.len() == 0
+    keypress(mut s,.{ code: 'V' })
+    let idle = tui.TestApp.new<Msg>(80,24)
+    let _ = idle.draw { v => draw(mut s,mut v) }
+    assert idle.contains("Up to date")
+    assert !idle.contains("u / Enter") && !idle.contains("u install/restart")
+    assert !idle.contains("s skip")
+    keypress(mut s,.{ code: terminal.KEY_ESCAPE })
+    s.conn.view.app_update = transfuse.AppUpdateRow { state: "available", policy: "notify", current_version: "0.1.0",
+        latest_version: .Some("0.2.0"), install_method: "self" }
+    keypress(mut s,.{ code: 'V' })
+    let avail = tui.TestApp.new<Msg>(80,24)
+    let _ = avail.draw { v => draw(mut s,mut v) }
+    assert avail.contains("u / Enter download") && avail.contains("s skip")
+}
+
+test "conflict resolver shows a scrollable result at 80x24 with counter, navigation and offline errors" {
+    let s = fixture()
+    s.tab = 4
+    s.conn.view.conflicts.push(transfuse.ConflictRow { id: "k", kind: "doc", entity_id: "agents-base", base_rev: 1,
+        head_rev_at_detect: 2, author: "one", created_seq: 4 })
+    let long = ""
+    for i in 0..18 { long.push("result line ${i+1}\n") }
+    long.push("result tail")
+    select_rows(mut s)
+    load_selection(mut s)
+    s.resolver = transfuse.client.Resolver { id: "j", head: 2, files: [transfuse.client.File { path: "", parts: [transfuse.Part { base: "base", ours: "ours", theirs: "theirs", resolved: .Some(long) }], picks: ["clean"], loaded: true }] }
+    let frame = tui.TestApp.new<Msg>(80,24)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    assert tui.audit_frame(frame.rt.view.decl,frame.rt.laid,frame.rt.grid).len() == 0
+    assert frame.contains("Conflict 1 of 2") && frame.contains("Result") && frame.contains("result line 1")
+    keypress(mut s,.{ code: terminal.KEY_PAGE_DOWN })
+    assert s.result_offset > 0
+    let lower = tui.TestApp.new<Msg>(80,24)
+    let _ = lower.draw { v => draw(mut s,mut v) }
+    assert lower.contains("result line 7")
+    for _i in 0..10 { keypress(mut s,.{ code: terminal.KEY_PAGE_DOWN }) }
+    assert s.result_offset == result_max_scroll(s)
+    keypress(mut s,.{ code: 'n' })
+    assert s.index == 1 && s.resolver.id == "k"
+    keypress(mut s,.{ code: 'p' })
+    assert s.index == 0
+
+    // Failed conflict fetch shows the error and a retry cue instead of Loading...
+    s.resolver = transfuse.client.Resolver { id: "j" }
+    s.resolver_error = "Hub unavailable"
+    let err = tui.TestApp.new<Msg>(80,24)
+    let _ = err.draw { v => draw(mut s,mut v) }
+    assert err.contains("Cannot load conflict") && err.contains("Hub unavailable") && err.contains("press r to retry")
+    assert !err.contains("Loading conflict")
+    let before = s.conn.pending.len()
+    keypress(mut s,.{ code: 'r' })
+    assert s.resolver_error == "" && s.conn.pending.len() >= before+1
+}
+
+test "mouse clicks select rows and tabs and the wheel scrolls" {
+    let s = fixture()
+    s.conn.view.skills.push(transfuse.SkillRow { id: "lint", slug: "lint", kind: "custom", title: "Lint",
+        source_kind: .None, source: .None, version: .None, rev: 1, applied: true, enabled: false,
+        update: .None, error: .None, description: .None })
+    select_rows(mut s)
+    let frame = tui.TestApp.new<Msg>(80,24)
+    let _ = frame.draw { v => draw(mut s,mut v) }
+    // Click the second skill row (header rows 0-2, filter 3, rows start 4).
+    let click = frame.click(5,5)
+    if click is .Some(ix) {
+        let msg = frame.rt.msg_at(ix) ?? Msg {}
+        let _ = click_msg(mut s,msg)
+    }
+    assert s.index == 1 && s.skill_id == "lint"
+    // Click the Machines tab label (row 1).
+    let tab_click = frame.click(40,1)
+    if tab_click is .Some(ix) {
+        let msg = frame.rt.msg_at(ix) ?? Msg {}
+        let _ = click_msg(mut s,msg)
+    }
+    assert s.tab == 3
+    // Wheel scrolls AGENTS.md.
+    s.tab = 2
+    select_rows(mut s)
+    s.docs = std.json.Value.parse(r#"{"base":"shared","base_rev":1,"local":"private","local_hash":"abc"}"#)?
+    let lines: Vec<str> = []
+    for i in 0..40 { lines.push("line ${i+1}") }
+    s.preview = std.json.Value.parse("{\"target\":\"codex\",\"text\":${std.json.encode(join_lines(lines))},\"segments\":{\"header_lines\":0,\"base_lines\":40,\"local_lines\":0}}")?
+    let ev = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 60, row: 10, mods: 0 }
+    assert on_key(mut s,ev,"") is .Redraw
+    assert s.scroll > 0
+}
+
+test "disconnect schedules backed-off reconnects that stay bounded" {
+    let s = fixture()
+    s.now = 100
+    s.backoff = 1
+    schedule_reconnect(mut s)
+    assert s.reconnect == 101 && s.backoff == 2
+    s.now = 101
+    schedule_reconnect(mut s)
+    assert s.reconnect == 103 && s.backoff == 4
+    for _i in 0..5 { s.now = s.reconnect; schedule_reconnect(mut s) }
+    assert s.backoff == 10 && s.reconnect == s.now + 10
+}
+
+test "clicking modal rows selects options and wheel moves pickers" {
+    let s = fixture()
+    s.conn.view.machines.push(transfuse.Presence { id: "two", name: "server", os: "linux", arch: "x86_64",
+        last_seen: 0, last_seq: 0, online: true, revoked_at: .None })
+    s.tab = 1
+    select_rows(mut s)
+    keypress(mut s,.{ code: 'm' })
+    assert s.modal == "skill machines"
+    click_msg(mut s,Msg { kind: MSG_ROW, value: 1 })
+    assert s.option == 1
+    let ev = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 5, row: 5, mods: 0 }
+    let _ = on_key(mut s,ev,"")
+    assert s.option == 0
 }

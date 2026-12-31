@@ -1,14 +1,76 @@
 namespace transfuse
 
-fn edit(path: str, initial: str) -> str
+fn pick_editor(saved: str, visual: str, editor: str) -> str {
+    if saved != "" { return saved.clone() }
+    if visual != "" { return visual.clone() }
+    if editor != "" { return editor.clone() }
+    "vi"
+}
+
+fn resolve_editor(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let saved = (std.sys.Fs.read_text("$root/editor") ?? "").trim()
+    let visual = (std.sys.Env.var("VISUAL") ?? "").trim()
+    let editor = (std.sys.Env.var("EDITOR") ?? "").trim()
+    pick_editor(saved,visual,editor)
+}
+
+fn editor_words(command: str) -> Vec<str> fails { Problem } {
+    let words: Vec<str> = []
+    let cur = ""
+    let started = false
+    let quote = 0u8
+    let i = 0u64
+    let n = command.len()
+    while i < n {
+        let b = command.byte(i)
+        if quote == 0 && (b == 32 || b == 9 || b == 10 || b == 13) {
+            if started || cur.len() > 0 { words.push(cur.clone()); cur.clear(); started = false }
+            i += 1
+            continue
+        }
+        if quote == 0 && (b == 39 || b == 34) {
+            quote = if b == 39 { 1 } else { 2 }
+            started = true
+            i += 1
+            continue
+        }
+        if quote == 1 && b == 39 { quote = 0; i += 1; continue }
+        if quote == 2 && b == 34 { quote = 0; i += 1; continue }
+        if b == 92 && quote != 1 && i+1 < n {
+            let next = command.byte(i+1)
+            if next == 34 || next == 92 || next == 39 || next == 32 || next == 9 || next == 10 || next == 13 {
+                cur.push(command[i+1..i+2].clone())
+                started = true
+                i += 2
+                continue
+            }
+        }
+        let cp = command.scalar_at(i)
+        let step = if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
+        let end = if i+step <= n { i+step } else { i+1 }
+        cur.push(command[i..end].clone())
+        started = true
+        i = end
+    }
+    if quote != 0 { fail bad("Unclosed quote in editor command") }
+    if started || cur.len() > 0 { words.push(cur) }
+    words
+}
+
+fn edit(root: str, path: str, initial: str) -> str
 needs { std.sys.Fs, std.sys.Process, std.sys.Env }
 fails { std.sys.IoError, Problem } {
+    let command = resolve_editor(root)
+    let words = editor_words(command)?
+    if words.len() == 0 { fail bad("Set $root/editor, VISUAL or EDITOR to an executable") }
+    defer {
+        if std.sys.Fs.exists(path) ?? false {
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
     write_file(path, initial)?
-    let editor = (std.sys.Env.var("EDITOR") ?? "vi").trim()
-    if editor == "" { fail bad("Set EDITOR to an executable") }
-    let words = editor.replace("\t", " ").split(" ")
     let cmd = std.sys.command(words[0])
-    for i in 1..words.len() { if words[i] != "" { std.sys.arg(mut cmd, words[i]) } }
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
     std.sys.arg(mut cmd, path)
     let child = std.sys.spawn_io(cmd,.{ stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
     let status = std.sys.IoChild.wait(move child)?
@@ -140,11 +202,10 @@ fn editor_action(args: Vec<str>) -> str {
 }
 
 fn editor_command(root: str, args: Vec<str>, call: (str,std.json.Value) -> std.json.Value fails E)
-needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio }
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random }
 fails { std.sys.IoError, std.os.Errno, Problem, E } {
     let action = editor_action(args)
     let path = "$root/edit-${secret()?}.md"
-    errdefer { if std.sys.Fs.exists(path) ?? false { std.sys.Stdio.eprintln("Draft kept at $path") } }
     let op = secret()?
     if action == "resolve" {
         let id = arg(args,1)
@@ -159,7 +220,7 @@ fails { std.sys.IoError, std.os.Errno, Problem, E } {
         params = replace_field(params,"choice",.Str { value: choice.clone() })?
         if choice == "edit" {
             let initial = if info.get_view("paths") is .Some(_) { (info.get("ours") ?? .Null).encode() } else { required(info,"draft")? }
-            let content = edit(path,initial)?
+            let content = edit(root,path,initial)?
             for raw in content.lines() {
                 let line = raw.trim()
                 if line.starts_with("<<<<<<<") || line.starts_with("|||||||") || line.starts_with("=======") || line.starts_with(">>>>>>>") {
@@ -174,14 +235,13 @@ fails { std.sys.IoError, std.os.Errno, Problem, E } {
         let inputs = call("agents.read",std.json.object().finish())?
         let local = action == "edit-local"
         let initial = required(inputs,if local { "local" } else { "base" })?
-        let text = edit(path,initial)?
+        let text = edit(root,path,initial)?
         if text != initial {
             let method = if local { "agents.saveLocal" } else { "agents.saveBase" }
             let params = decode<std.json.Value>("{\"op_id\":\"$op\",\"base_rev\":${number(inputs,"base_rev")},\"local_hash\":${std.json.encode(field(inputs,"local_hash"))},\"text\":${std.json.encode(text)}}")?
             let _ = call(method,params)?
         }
     }
-    std.sys.Fs.remove(path)?
 }
 
 fn commands(c: Client, args: Vec<str>)

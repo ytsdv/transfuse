@@ -20,33 +20,110 @@ fn wrapped(text: str, width: u64) -> Vec<str> {
     chunks
 }
 
-fn effective(s: App, mut v: tui.View<u8>, target: transfuse.TargetRow, left: u64) {
-    let cap = s.height-7
+fn agent_lines(s: App) -> Vec<str> {
+    if s.diff_shown && !s.diff_symlink && s.difference != "" { return s.difference.split("\n") }
+    value(s.preview,"text").split("\n")
+}
+
+fn agent_left(s: App) -> u64 { if s.width < 80 { 25u64 } else { 29u64 } }
+
+fn agent_wrap_width(s: App) -> u64 {
+    let left = agent_left(s)
+    if s.width > left+9 { s.width-left-8 } else { 1 }
+}
+
+fn agent_visual_total(s: App, lines: Vec<str>) -> u64 {
+    let total = 0u64
+    let width = agent_wrap_width(s)
+    for line in lines {
+        if s.wrap { total += wrapped(line,width).len() } else { total += 1 }
+    }
+    total
+}
+
+fn agent_base_cap(s: App) -> u64 {
+    // screen chrome is 5 rows; the tab 2-4 filter badge takes one more.
+    if s.query != "" { if s.height > 8 { s.height-8 } else { 1 } } else { if s.height > 7 { s.height-7 } else { 1 } }
+}
+
+fn agent_cap(s: App, target: transfuse.TargetRow) -> u64 {
+    let cap = agent_base_cap(s)
+    if target.drift {
+        let sym = s.diff_shown && s.diff_symlink
+        let take = if sym { 5u64 } else { 4u64 }
+        cap = if cap > take { cap-take } else { 1 }
+    }
+    if target.shadow && cap > 1 { cap -= 1 }
+    if target.max_bytes > 0 && target.bytes > target.max_bytes && cap > 1 { cap -= 1 }
+    cap
+}
+
+fn agent_max_scroll(s: App) -> u64 {
+    if s.rows.len() == 0 { return 0 }
+    let target = s.conn.view.targets[s.rows[s.index]]
+    if s.diff_shown && s.diff_symlink { return 0 }
+    if value(s.preview,"target") != target.id { return 0 }
+    let lines = agent_lines(s)
+    let total = agent_visual_total(s,lines)
+    let cap = agent_cap(s,target)
+    if total > cap { total-cap } else { 0 }
+}
+
+fn clamp_agent_scroll(mut s: App) {
+    let max = agent_max_scroll(s)
+    if s.scroll > max { s.scroll = max }
+}
+
+fn scroll_agent_by(mut s: App, delta: i64) {
+    let max = agent_max_scroll(s)
+    if delta < 0 { s.scroll -= std.num.min(s.scroll,(-delta).to_u64()) }
+    else { s.scroll += delta.to_u64() }
+    if s.scroll > max { s.scroll = max }
+}
+
+fn scroll_agent(mut s: App, dir: i64) {
+    let page = std.num.max(1u64,(s.height-6)/2).to_i64()
+    scroll_agent_by(mut s,dir*page)
+}
+
+fn effective(s: App, mut v: tui.View<Msg>, target: transfuse.TargetRow, left: u64) {
+    let cap = agent_cap(s,target)
     if target.drift {
         let mark = transfuse.client.Status.Drifted.mark(s.ascii)
-        cell(mut v," $mark Edited outside transfuse. Updates are paused.",0,v.theme().warn)
-        cell(mut v," Backup ${target.backup ?? ""}",s.width-left-1,v.theme().quiet,true)
-        cell(mut v,if s.width < 90 { " u base m local v diff R replace" } else { " u use as Shared  m move to Local  v diff  R replace" })
+        if s.diff_shown && s.diff_symlink {
+            cell(mut v," $mark Symbolic link, not a regular file.",0,v.theme().warn)
+            cell(mut v," Backup ${target.backup ?? ""}",s.width-left-1,v.theme().quiet,true)
+            cell(mut v," Target  ${s.diff_target}",s.width-left-1,v.theme().title,true)
+            cell(mut v," transfuse does not write through links. R replaces it with a synced file.")
+            cell(mut v," v hide diff   R replace   u/m unavailable",0,v.theme().quiet)
+        } else {
+            cell(mut v," $mark Edited outside transfuse. Updates are paused.",0,v.theme().warn)
+            cell(mut v," Backup ${target.backup ?? ""}",s.width-left-1,v.theme().quiet,true)
+            cell(mut v,if s.width < 90 { " u base m local v diff R replace" } else { " u use as Shared  m move to Local  v diff  R replace" })
+        }
         v.divider()
-        cap -= 4
+        if s.diff_shown && s.diff_symlink { return }
     }
-    if target.shadow { cell(mut v," Override file takes priority.",0,v.theme().warn); cap -= 1 }
+    if target.shadow { cell(mut v," Override file takes priority.",0,v.theme().warn) }
     if target.max_bytes > 0 && target.bytes > target.max_bytes {
         cell(mut v," ${target.bytes-target.max_bytes} bytes over. Local can be cut.",0,v.theme().danger)
-        cap -= 1
     }
     if value(s.preview,"target") != target.id { cell(mut v," Loading preview..."); return }
     let ranges = s.preview.get("segments") ?? .Null
     let seam = (num(ranges,"header_lines")+num(ranges,"base_lines")).to_u64()
     let last = seam+num(ranges,"local_lines").to_u64()
-    let lines = if s.difference != "" { s.difference.split("\n") } else { value(s.preview,"text").split("\n") }
-    let from = clamp(s.scroll,lines.len())
+    let lines = agent_lines(s)
+    let width = agent_wrap_width(s)
+    let row_index = 0u64
     let count = 0u64
-    for i in from..lines.len() {
-        let local = i >= seam && i < last && s.difference == ""
+    for i in 0..lines.len() {
+        let local = i >= seam && i < last && !s.diff_shown
         let gutter = if !local { "" } else if s.ascii { "+" } else { "▌" }
-        let chunks: Vec<str> = if s.wrap { wrapped(lines[i],s.width-left-8) } else { [lines[i].clone()] }
+        let chunks: Vec<str> = if s.wrap { wrapped(lines[i],width) } else { [lines[i].clone()] }
         for j in 0..chunks.len() {
+            let at = row_index
+            row_index += 1
+            if at < s.scroll { continue }
             if count >= cap { return }
             v.row(.{ width: .Fill, height: fixed(1) }) { v =>
                 cell(mut v,if j == 0 { "${i+1}" } else { "" },5,v.theme().quiet)
@@ -58,7 +135,7 @@ fn effective(s: App, mut v: tui.View<u8>, target: transfuse.TargetRow, left: u64
     }
 }
 
-fn agents(s: App, mut v: tui.View<u8>) {
+fn agents(s: App, mut v: tui.View<Msg>) {
     let ranges = s.preview.get("segments") ?? .Null
     let base = num(ranges,"base_lines")
     let local = num(ranges,"local_lines")
@@ -70,7 +147,9 @@ fn agents(s: App, mut v: tui.View<u8>) {
     }
     v.divider()
     if s.rows.len() == 0 { cell(mut v," No matching agent."); return }
-    let left = if s.width < 80 { 25u64 } else { 29u64 }
+    let left = agent_left(s)
+    let label_w = if left < 29 { 11u64 } else { 12u64 }
+    let name_w = left-2-label_w
     v.row(.{ width: .Fill, height: .Fill }) { v =>
         v.col(.{ width: fixed(left), height: .Fill }) { v =>
             for i in 0..s.rows.len() {
@@ -79,9 +158,11 @@ fn agents(s: App, mut v: tui.View<u8>) {
                 let label = if r.drift { "${transfuse.client.Status.Drifted.mark(s.ascii)} edited" } else { size(r) }
                 v.row(.{ width: .Fill, height: fixed(1) }) { v =>
                     bar(mut v,s,i == s.index)
-                    cell(mut v," ${r.name}",left-13)
-                    cell(mut v,label,12,if r.drift || warning { v.theme().warn } else { v.theme().quiet })
+                    cell(mut v," ${r.name}",name_w)
+                    cell(mut v," ",1)
+                    cell(mut v,label,label_w,if r.drift || warning { v.theme().warn } else { v.theme().quiet })
                 }
+                v.on_click(Msg { kind: MSG_ROW, value: i })
             }
         }
         v.divider(.{ axis: .Vertical })

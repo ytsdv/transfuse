@@ -13,7 +13,12 @@ fn source(r: transfuse.SkillRow) -> str {
     url.strip_prefix("https://github.com/") ?? url.clone()
 }
 
-fn inspector(s: App, mut v: tui.View<u8>, wide: bool, width: u64) {
+fn agent_label(s: App, id: str) -> str {
+    for t in s.conn.view.targets { if t.id == id { return t.name.clone() } }
+    id.clone()
+}
+
+fn inspector(s: App, mut v: tui.View<Msg>, wide: bool, width: u64) {
     if s.rows.len() == 0 { return }
     let row = s.conn.view.skills[s.rows[s.index]]
     let on = if s.conn.enabled(row) { "on" } else { "off" }
@@ -52,25 +57,27 @@ fn inspector(s: App, mut v: tui.View<u8>, wide: bool, width: u64) {
     for i in 0..placed.len() {
         let p = placed.at(i) ?? .Null
         let method = value(p,"method")
-        let name = value(p,"agent")
+        let name = agent_label(s,value(p,"agent"))
         agents.push(" $name ($method)")
         if wide && i+12 < s.height {
-            cell(mut v," ${value(p,"path")} ($method)",width,v.theme().quiet,true)
+            cell(mut v," $name  ${value(p,"path")} ($method)",width,v.theme().quiet,true)
         }
     }
     if !wide { cell(mut v,agents,width,v.theme().quiet,true) }
 }
 
-fn skill_row(s: App, mut v: tui.View<u8>, row: transfuse.SkillRow, selected: bool, width: u64) {
+fn skill_row(s: App, mut v: tui.View<Msg>, row: transfuse.SkillRow, selected: bool, width: u64) {
     let state = s.conn.status(row)
     let src = if s.width >= 80 && s.height >= 24 { 26u64 } else { 0u64 }
-    let slug = width-5-src-9-11
+    let used = 5+1+src+9+11
+    let slug = if width > used+1 { width-used } else { 1 }
     let check = if s.conn.enabled(row) { "[x]" } else { "[ ]" }
     let bg = if selected { v.theme().selected } else { ui.tokens.PackedColor.default() }
     v.row(.{ width: .Fill, height: fixed(1), background: bg }) { v =>
         bar(mut v,s,selected)
         cell(mut v,check,4,v.theme().accent)
         cell(mut v,row.slug,slug)
+        cell(mut v," ",1)
         if src > 0 {
             cell(mut v,source(row),24,v.theme().quiet,true)
             cell(mut v," ",2)
@@ -86,7 +93,7 @@ fn skill_capacity(s: App) -> u64 {
     s.height-6-(if detail { 6 } else { 0 })-(if found { 1 } else { 0 })
 }
 
-fn skills(s: App, mut v: tui.View<u8>) {
+fn skills(s: App, mut v: tui.View<Msg>) {
     let data = s.conn.view
     let wide = s.width >= 120
     let detail = !wide && s.height >= 22 && s.rows.len() > 0
@@ -113,7 +120,9 @@ fn skills(s: App, mut v: tui.View<u8>) {
         v.row(.{ width: .Fill, height: fixed(1) }) { v =>
             let n = data.discoveries.len()
             let phrase = if n == 1 { "1 skill on this machine is not synced" } else { "$n skills on this machine are not synced" }
-            cell(mut v," + $phrase  $names")
+            let left_w = if s.width > 12 { s.width-12 } else { 1 }
+            cell(mut v," + $phrase  $names",left_w)
+            cell(mut v," ",1)
             cell(mut v,"i review",10,v.theme().title)
         }
     }
@@ -121,7 +130,10 @@ fn skills(s: App, mut v: tui.View<u8>) {
     v.row(.{ width: .Fill, height: .Fill }) { v =>
         v.col(.{ width: fixed(width), height: .Fill }) { v =>
             if s.rows.len() == 0 { cell(mut v,if data.skills.len() == 0 { " No skills yet. Press a to add one." } else { " No matches. Esc clears the filter." }) }
-            for i in from..end { skill_row(s,mut v,data.skills[s.rows[i]],i == s.index,width) }
+            for i in from..end {
+                skill_row(s,mut v,data.skills[s.rows[i]],i == s.index,width)
+                v.on_click(Msg { kind: MSG_ROW, value: i })
+            }
         }
         if wide {
             v.divider(.{ axis: .Vertical })

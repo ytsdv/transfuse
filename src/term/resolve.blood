@@ -2,6 +2,6 @@ namespace transfuse.term
 
 fn receive_parts(mut s: App, event: transfuse.client.Event) {
     try { transfuse.client.receive_parts(mut s.resolver,mut s.conn,event)? } catch {
-        transfuse.Problem { message, .. } => s.message = message,
+        transfuse.Problem { message, .. } => { s.message = message.clone(); s.resolver_error = message }
     }
 }

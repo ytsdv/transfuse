@@ -1,7 +1,12 @@
 namespace transfuse.term
 
-fn picker(s: App, mut v: tui.View<u8>, rows: Vec<str>, hint: str) {
-    let count = std.num.min(10u64,s.height-7)
+fn dialog_height(s: App) -> u64 {
+    if s.height > 6 { s.height-4 } else { s.height }
+}
+
+fn picker(s: App, mut v: tui.View<Msg>, rows: Vec<str>, hint: str) {
+    let max_h = dialog_height(s)
+    let count = std.num.min(10u64,if max_h > 7 { max_h-7 } else { 1 })
     let from = start(clamp(s.option,rows.len()),count)
     for i in from..std.num.min(from+count,rows.len()) {
         v.row(.{ width: .Fill, height: fixed(1) }) { v =>
@@ -12,30 +17,34 @@ fn picker(s: App, mut v: tui.View<u8>, rows: Vec<str>, hint: str) {
     cell(mut v,hint,0,v.theme().quiet)
 }
 
-fn overlay(s: App, mut v: tui.View<u8>) {
+fn overlay(mut s: App, mut v: tui.View<Msg>) {
     let width = std.num.min(72u64,s.width-2)
+    let max_h = dialog_height(s).to_u16()
     let title = if s.field == "source" { "Add a skill" } else if s.modal == "help" { "Keys" } else { s.modal.clone() }
-    v.overlay("dialog",.{ width: fixed(width), border: .Rounded, background: v.theme().overlay, border_color: v.theme().border_focus }) { v =>
+    v.overlay("dialog",.{ width: fixed(width), max_height: max_h, border: .Rounded, background: v.theme().overlay, border_color: v.theme().border_focus }) { v =>
         cell(mut v," $title",0,v.theme().title)
         v.divider()
         if s.field == "source" {
             cell(mut v," Enter owner/repo@ref or a Git URL")
-            cell(mut v," ${s.input.text()}_")
+            let inner = std.num.max(1u64,width-4)
+            s.input.sync_scroll(inner.to_u16(),1u16)
+            tui.text_input_themed(mut v,"source",mut s.input,"owner/repo@ref or Git URL",
+                tui.TextInputOptions { width: .Fill, height: fixed(1), padding: .x(1) })
             cell(mut v," Enter inspect  Esc close")
         } else {
             match s.modal {
                 "help" => {
                     for line in [
-                        " j k Up Down move    g G first/last   Ctrl-d/u half page",
-                        " 1 2 3 4 or Tab switch tab   / filter   Esc clear/close",
-                        " Space on/off here   m machines   Enter details",
-                        " u U update one/all  a add   i review (Enter adopt, d skip)",
-                        " b e edit Base/Local    PgUp/Dn text    w wrap",
-                        " m move to Local    v diff    R replace",
-                        " Machine Enter skills   A approve   D deny   n invite   X revoke",
-                        " [ ] part   o edit side   t hub   e write   f files",
-                        " Enter save   x abandon   Left/Right sync sections",
-                        " Outbox  t retry   x clear failed     r sync   V app update   ? keys   q quit",
+                        " j/k move  g/G ends  Ctrl-d/u page  / filter  Esc",
+                        " 1-4/Tab tab  Left/Right chip/section  ? keys  q quit",
+                        " Skills: Space toggle  m machines  Enter details  a add",
+                        "   u update  U update all  i review  r sync  V update",
+                        " AGENTS.md: b/e edit Base/Local  w wrap  d discard draft",
+                        "   PgUp/PgDn or Ctrl-d/u scroll  u Shared  v diff",
+                        "   m to Local  R replace (u/m off on symlink edits)",
+                        " Machines: Enter skills  A approve  D deny  n invite",
+                        "   X revoke  Conflicts: [ ] part  f files  o/t  e edit",
+                        "   Enter save  x abandon  Ctrl-C quit  ? help  q quit",
                     ] { cell(mut v,line) }
                 },
                 "details" => inspector(s,mut v,true,width-2),
@@ -64,10 +73,14 @@ fn overlay(s: App, mut v: tui.View<u8>) {
                 },
                 "skill machines" => {
                     let machines = active_machines(s)
-                    let count = std.num.min(10u64,s.height-7)
-                    let from = start(clamp(s.option,machines.len()),count)
+                    let rows_cap = std.num.min(10u64,std.num.max(1u64,dialog_height(s)-6))
+                    let from = start(clamp(s.option,machines.len()),rows_cap)
+                    let end = std.num.min(from+rows_cap,machines.len())
+                    let slug = s.skill_id.clone()
+                    for row in s.conn.view.skills { if row.id == s.skill_id { slug = row.slug.clone(); break } }
+                    cell(mut v," Skill  $slug",0,v.theme().title)
                     if machines.len() == 0 { cell(mut v," No active machines.") }
-                    for i in from..std.num.min(from+count,machines.len()) {
+                    for i in from..end {
                         let m = machines[i]
                         let check = if s.conn.enabled_on(s.skill_id,m.id) { "[x]" } else { "[ ]" }
                         let here = m.id == s.conn.view.session.machine_id
@@ -83,17 +96,23 @@ fn overlay(s: App, mut v: tui.View<u8>) {
                             else { "${transfuse.client.Status.Offline.mark(s.ascii)} offline" }
                             cell(mut v,status,0,v.theme().quiet)
                         }
+                        v.on_click(Msg { kind: MSG_ROW, value: i })
                     }
-                    cell(mut v," Space toggle   Esc close",0,v.theme().quiet)
+                    let range = if machines.len() == 0 { "0 of 0" } else { "${from+1}-$end of ${machines.len()}" }
+                    cell(mut v," $range   j/k move   Space toggle   Esc close",0,v.theme().quiet)
                 },
                 "machine skills" => {
                     let list = s.conn.view.skills
-                    let count = std.num.min(10u64,s.height-7)
-                    let from = start(clamp(s.option,list.len()),count)
+                    let rows_cap = std.num.min(10u64,std.num.max(1u64,dialog_height(s)-6))
+                    let from = start(clamp(s.option,list.len()),rows_cap)
+                    let end = std.num.min(from+rows_cap,list.len())
+                    let machine = s.machine_id.clone()
+                    for m in s.conn.view.machines { if m.id == s.machine_id { machine = m.name.clone(); break } }
+                    cell(mut v," Machine  $machine",0,v.theme().title)
                     if list.len() == 0 { cell(mut v," No skills yet.") }
                     let remote = s.machine_id != s.conn.view.session.machine_id
                     let pen = if remote { v.theme().link } else { v.theme().accent }
-                    for i in from..std.num.min(from+count,list.len()) {
+                    for i in from..end {
                         let row = list[i]
                         let check = if s.conn.enabled_on(row.id,s.machine_id) { "[x]" } else { "[ ]" }
                         v.row(.{ width: .Fill, height: fixed(1) }) { v =>
@@ -102,8 +121,10 @@ fn overlay(s: App, mut v: tui.View<u8>) {
                             cell(mut v,row.slug,22,pen)
                             cell(mut v,row.title,0,v.theme().quiet)
                         }
+                        v.on_click(Msg { kind: MSG_ROW, value: i })
                     }
-                    cell(mut v," Space toggle   Esc close",0,v.theme().quiet)
+                    let range = if list.len() == 0 { "0 of 0" } else { "${from+1}-$end of ${list.len()}" }
+                    cell(mut v," $range   j/k move   Space toggle   Esc close",0,v.theme().quiet)
                 },
                 "invite" => {
                     cell(mut v," 1 ten minutes   2 one hour   3 one day")
@@ -140,9 +161,17 @@ fn overlay(s: App, mut v: tui.View<u8>) {
                     cell(mut v,action_hint,0,v.theme().quiet)
                 },
                 _ => {
-                    cell(mut v," ${s.modal} ${s.confirm_name}?")
-                    if s.modal == "revoke" { cell(mut v," Sync stops. Files stay on the machine.") }
-                    cell(mut v," y confirm   Esc cancel")
+                    if s.modal == "discard draft" {
+                        cell(mut v," Discard the unsaved draft and quit?")
+                        cell(mut v," y discard and quit   Esc cancel")
+                    } else if s.modal == "discard draft here" || s.modal == "discard draft for update" {
+                        cell(mut v," Discard the unsaved draft?")
+                        cell(mut v," y discard draft   Esc cancel")
+                    } else {
+                        let verb = match s.modal { "approve" => "Approve", "deny" => "Deny", "revoke" => "Revoke", "abandon" => "Abandon", "clear" => "Clear", _ => s.modal.clone() }
+                        cell(mut v," $verb ${s.confirm_name}?  y confirm  Esc cancel")
+                        if s.modal == "revoke" { cell(mut v," Sync stops. Files stay on the machine.") }
+                    }
                 },
             }
         }

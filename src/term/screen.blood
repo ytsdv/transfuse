@@ -12,31 +12,44 @@ fn skin(base: tui.Theme) -> tui.Theme {
 
 fn fixed(n: u64) -> tui.Sizing { tui.Sizing.fixed(n.to_u16()) }
 
-fn cell(mut v: tui.View<u8>, text: str, width: u64 = 0, pen: tui.InkPen = tui.InkPen {}, middle: bool = false) {
+fn cell(mut v: tui.View<Msg>, text: str, width: u64 = 0, pen: tui.InkPen = tui.InkPen {}, middle: bool = false) {
     let size = if width == 0 { tui.Sizing.Fill } else { fixed(width) }
     let clean = terminal.sanitize(text).replace("\n"," ").replace("\r"," ")
     let label = if width == 0 { clean } else { ui.tokens.fit(clean,width,if middle { .Middle } else { .Right }) }
     v.text_untrusted(label,.{ width: size, height: fixed(1), foreground: pen.foreground, attributes: pen.attributes })
 }
 
-fn center(mut v: tui.View<u8>, text: str, bold: bool = false) {
+fn center(mut v: tui.View<Msg>, text: str, bold: bool = false) {
     v.text_untrusted(terminal.sanitize(text).replace("\n"," "),.{ width: .Fill, height: fixed(1), align: .Center, bold })
 }
 
-fn spacer(mut v: tui.View<u8>) { v.box(.{ height: .Fill }) { _ => } }
+fn center_pen(mut v: tui.View<Msg>, text: str, pen: tui.InkPen) {
+    v.text_untrusted(terminal.sanitize(text).replace("\n"," "),.{ width: .Fill, height: fixed(1), align: .Center, foreground: pen.foreground, attributes: pen.attributes })
+}
 
-fn bar(mut v: tui.View<u8>, s: App, selected: bool) {
+fn input_row(mut s: App, mut v: tui.View<Msg>, key: str, placeholder: str, width: u64) {
+    v.row(.{ width: .Fill, height: fixed(1), justify: .Center }) { v =>
+        let inner = std.num.max(1u64,width-2)
+        s.input.sync_scroll(inner.to_u16(),1u16)
+        tui.text_input_themed(mut v,key,mut s.input,placeholder,
+            tui.TextInputOptions { width: fixed(width), height: fixed(1), padding: .x(1) })
+    }
+}
+
+fn spacer(mut v: tui.View<Msg>) { v.box(.{ height: .Fill }) { _ => } }
+
+fn bar(mut v: tui.View<Msg>, s: App, selected: bool) {
     cell(mut v,if !selected { " " } else if s.ascii { ">" } else { "▍" },1,v.theme().title)
 }
 
-fn ink(v: tui.View<u8>, status: transfuse.client.Status) -> tui.InkPen {
+fn ink(v: tui.View<Msg>, status: transfuse.client.Status) -> tui.InkPen {
     match status {
         .Conflict | .Failed | .Revoked => v.theme().danger,
         .Drifted => v.theme().warn, .Update => v.theme().link, _ => v.theme().quiet,
     }
 }
 
-fn header(s: App, mut v: tui.View<u8>) {
+fn header(s: App, mut v: tui.View<Msg>) {
     let data = s.conn.view
     let link = transfuse.client.Link.of(data.sync.transport,data.sync.error is .Some(_))
     let state = if data.sync.transport == "connecting" { "connecting" }
@@ -45,13 +58,14 @@ fn header(s: App, mut v: tui.View<u8>) {
     let dot = if s.ascii { "o" } else { "●" }
     let tail = "$dot here   "
     let left = "hub ${line.strip_suffix(dot) ?? ""}"
-    let used_width = 15+left.str_width()+tail.str_width()+state.len()
-    let available = std.num.max(s.width,used_width+1)-used_width
+    let used_width = 12+1+left.str_width()+tail.str_width()+state.len()+1
+    let available = if s.width > used_width { s.width-used_width } else { 0 }
     let name = data.session.name ?? s.name.clone()
     let n = std.num.min(available,name.str_width())
     v.row(.{ width: .Fill, height: fixed(1) }) { v =>
         cell(mut v," transfuse",12,v.theme().title)
         if n > 0 { cell(mut v,name,n,v.theme().accent) }
+        cell(mut v," ",1)
         cell(mut v,left,left.str_width())
         cell(mut v,tail,tail.str_width(),v.theme().accent)
         cell(mut v,state,state.len()+1)
@@ -76,6 +90,7 @@ fn header(s: App, mut v: tui.View<u8>) {
         for i in 0..4 {
             let pen = if i+1 == s.tab { v.theme().title } else { v.theme().quiet }
             cell(mut v,labels[i],labels[i].len(),pen)
+            v.on_click(Msg { kind: MSG_TAB, value: i+1 })
             if i < 3 { cell(mut v," ",gap) }
         }
         if badge != "" && s.width >= used + 2 {
@@ -87,21 +102,64 @@ fn header(s: App, mut v: tui.View<u8>) {
     v.divider()
 }
 
+fn app_update_keys(u: transfuse.AppUpdateRow) -> str {
+    if u.state == "staged" { return " u/Enter restart  c check  p policy  o on quit  Esc close" }
+    if u.state == "available" && u.install_method == "self" { return " u/Enter download  s skip  c check  p policy  Esc close" }
+    " c check  p policy  o on quit  Esc close"
+}
+
 fn keys(s: App) -> str {
-    if s.field != "" { return " Enter accept  Esc cancel" }
-    if s.modal == "skill machines" || s.modal == "machine skills" { return " j/k move  Space toggle  Esc close" }
-    if s.modal == "app update" { return " c check  u install/restart  p policy  s skip  Esc close" }
+    if s.field == "search" { return " Enter apply  Esc clear" }
+    if s.field == "source" { return " Enter inspect  Esc close" }
+    if s.field == "hub" { return " Enter pair  Tab invite code  Esc done" }
+    if s.field == "code" { return " Enter redeem  Tab hub URL  Esc done" }
+    if s.modal == "discard draft" { return " y discard and quit  Esc cancel" }
+    if s.modal == "discard draft here" { return " y discard draft  Esc cancel" }
+    if s.modal == "approve" || s.modal == "deny" || s.modal == "revoke" || s.modal == "abandon" || s.modal == "clear" { return " y confirm  Esc cancel" }
+    if s.modal == "skill machines" || s.modal == "machine skills" {
+        return if s.width < 80 { " Space toggle  Esc close" } else { " j/k move  Space toggle  Esc close" }
+    }
+    if s.modal == "app update" {
+        let u = s.conn.view.app_update
+        if s.width < 80 {
+            if u.state == "staged" { return " u/Enter restart  c check  p policy  Esc close" }
+            if u.state == "available" && u.install_method == "self" { return " u/Enter get  s skip  c check  p  Esc close" }
+            return " c check  p policy  o on quit  Esc close"
+        }
+        return app_update_keys(u)
+    }
     if s.modal != "" { return " Esc close" }
     if s.mismatch { return " R restart daemon  q quit" }
-    if s.code != "" { return " c copy command  i use an invite  Esc back  q quit" }
-    if s.conn.view.session.state != "ready" { return " Enter hub address  i use an invite  Esc back  q quit" }
+    if s.conn.view.session.state != "ready" {
+        if s.code != "" { return " c copy command  i use an invite  Esc back  q quit" }
+        return " p/Enter edit hub  i invite code  q quit"
+    }
+    let narrow = s.width < 80
     match s.tab {
-        1 => " Space on/off  m machines  / filter  u update  a add  r sync  ? keys  q quit",
-        2 => " j/k agent  b edit base  e edit local  w wrap  r sync  ? keys  q quit",
-        3 => " j/k move  Enter skills  A approve  D deny  n invite  X revoke  ? keys  q quit",
-        _ => if s.section == 1 { " t retry  x clear failed  Left/Right section  ? keys  q quit" }
-             else if s.section == 2 { " j/k move  Left/Right section  ? keys  q quit" }
-             else { " [ ] part  o use edit  t keep hub  e write  Enter save  x abandon  f files  ?" },
+        1 => if narrow { " Space toggle  m machines  / filter  u update  ?  q quit" }
+             else { " Space on/off  m machines  / filter  u update  a add  r sync  ? keys  q quit" },
+        2 => if s.draft is .Some(_) {
+                if narrow { " j/k  b/e  d discard  w wrap  Ctrl-d/u  r sync  ?  q" }
+                else { " j/k agent  b/e edit  d discard draft  w wrap  Ctrl-d/u scroll  r sync  ?  q" }
+             } else {
+                if narrow { " j/k agent  b/e edit  w wrap  Ctrl-d/u  r sync  ?  q" }
+                else { " j/k agent  b/e edit  w wrap  Ctrl-d/u scroll  r sync  ? keys  q quit" }
+             },
+        3 => if narrow { " Enter skills  A/D decide  n invite  X revoke  ?  q quit" }
+             else { " j/k move  Enter skills  A approve  D deny  n invite  X revoke  ? keys  q quit" },
+        _ => if s.section == 1 {
+                if narrow { " t retry  x clear  Left/Right  r sync  ?  q quit" }
+                else { return " t retry  x clear failed  Left/Right section  r sync  ? keys  q quit" }
+             } else if s.section == 2 {
+                if narrow { return " j/k  Left/Right section  r sync  ?  q quit" }
+                else { return " j/k move  Left/Right section  r sync  ? keys  q quit" }
+             } else if s.rows.len() == 0 {
+                if narrow { return " Left/Right  r sync  V update  ?  q quit" }
+                else { return " Left/Right section  r sync  V app update  ? keys  q quit" }
+             } else {
+                if narrow { return " [ ] part  o/t  e edit  n/p  PgUp/Dn result  r  x  ?" }
+                else { return " [ ] part  o/t pick  e edit  n/p conflict  PgUp/Dn result  r sync  x abandon  ?" }
+             },
     }
 }
 
@@ -112,7 +170,7 @@ fn countdown(expires: i64, now: i64) -> str {
     "${left/60}:$pad$sec"
 }
 
-fn signin(s: App, mut v: tui.View<u8>) {
+fn signin(mut s: App, mut v: tui.View<Msg>) {
     let revoked = s.conn.view.session.state == "revoked"
     cell(mut v,if revoked { " transfuse    This machine was removed. Local skills still work." } else { " transfuse    not signed in" })
     spacer(mut v)
@@ -127,22 +185,36 @@ fn signin(s: App, mut v: tui.View<u8>) {
         center(mut v,"Open transfuse on another machine, or run there")
         center(mut v,"transfuse machines approve ${s.code}",true)
         center(mut v,"Waiting for ${s.hub}   ${countdown(s.expires,s.now)} left")
+    } else if s.field == "hub" {
+        let field_w = std.num.min(48u64,std.num.max(20u64,s.width-4))
+        center(mut v,"Pair this machine",true)
+        center(mut v,"Hub URL")
+        input_row(mut s,mut v,"hub","https://hub.example",field_w)
+        if s.input_error != "" { center_pen(mut v," ${s.input_error}",v.theme().danger) }
+        center(mut v,"Use HTTPS or a loopback address.")
+        center(mut v,"Enter pair   Tab invite code   Esc done")
     } else if s.field == "code" {
-        center(mut v,"Enter an invite or bootstrap code",true)
-        center(mut v,"${s.hub}")
-        center(mut v,"${s.input.text()}_")
+        let field_w = std.num.min(48u64,std.num.max(20u64,s.width-4))
+        center(mut v,"Use an invite code",true)
+        if s.hub.trim() == "" { center_pen(mut v," Hub URL not set — press Tab to enter it",v.theme().warn) }
+        else { center(mut v,"Hub  ${s.hub.trim()}") }
+        input_row(mut s,mut v,"code","BOOT-... or INV-...",field_w)
+        if s.input_error != "" { center_pen(mut v," ${s.input_error}",v.theme().danger) }
         center(mut v,"For the first machine, use BOOT-... from the hub log.")
+        center(mut v,"Enter redeem   Tab hub URL   Esc done")
     } else {
         center(mut v,"Sign in to transfuse",true)
-        center(mut v,"Hub URL")
-        center(mut v,if s.field == "hub" { "${s.input.text()}_" } else { s.hub.clone() })
-        center(mut v,"Use HTTPS or a loopback address.")
-        center(mut v,"Enter to pair. Esc then i to use an invite.")
+        if s.hub.trim() == "" { center_pen(mut v," Hub URL not set",v.theme().warn) }
+        else { center(mut v,"Hub URL  ${s.hub.trim()}") }
+        if s.input_error != "" { center_pen(mut v," ${s.input_error}",v.theme().danger) }
+        center(mut v,"p or Enter  enter hub URL and pair")
+        center(mut v,"i  use an invite code")
+        center(mut v,"q  quit")
     }
     spacer(mut v)
 }
 
-fn screen(s: App, mut v: tui.View<u8>) {
+fn screen(mut s: App, mut v: tui.View<Msg>) {
     v.col(.{ width: .Fill, height: .Fill }) { v =>
         if s.width < 60 || s.height < 16 {
             center(mut v,if s.ascii { "Make the window larger (60x16)." } else { "Make the window larger (60×16)." })
@@ -155,24 +227,29 @@ fn screen(s: App, mut v: tui.View<u8>) {
             } else if s.conn.wire.fd < 0 {
                 spacer(mut v)
                 center(mut v,"The sync service is not running.",true)
+                center(mut v,"Reconnecting automatically...")
                 center(mut v,"s start it   r retry   q quit")
                 spacer(mut v)
             } else if s.conn.view.session.state == "starting" {
                 spacer(mut v)
                 center(mut v,"Connecting to the sync service...")
                 spacer(mut v)
-            } else if s.conn.view.session.state != "ready" { signin(s,mut v) }
+            } else if s.conn.view.session.state != "ready" { signin(mut s,mut v) }
             else {
                 header(s,mut v)
                 v.col(.{ width: .Fill, height: .Fill, clip: true }) { v =>
+                    if s.tab >= 2 && s.query != "" {
+                        v.row(.{ width: .Fill, height: fixed(1) }) { v =>
+                            cell(mut v," / ${s.query}   Esc clear filter",s.width,v.theme().accent)
+                        }
+                    }
                     match s.tab {
                         1 => skills(s,mut v), 2 => agents(s,mut v),
                         3 => machines(s,mut v), _ => conflicts(s,mut v),
                     }
                 }
             }
-            let message = if s.modal == "approve" { "Approve ${s.confirm_name}?  y confirm  Esc cancel" }
-                else if s.field == "search" { "/ ${s.query}_" }
+            let message = if s.field == "search" { "/ ${s.query}" }
                 else if s.conn.view.sync.running { "Syncing..." } else { s.message.clone() }
             v.row(.{ width: .Fill, height: fixed(1) }) { v =>
                 cell(mut v," $message")
@@ -185,15 +262,15 @@ fn screen(s: App, mut v: tui.View<u8>) {
                     }
                 }
             }
-            cell(mut v,if s.conn.wire.fd < 0 { " s start daemon  r retry  q quit" } else { keys(s) },0,v.theme().quiet)
-            if s.modal != "" && s.modal != "approve" || s.field == "source" { overlay(s,mut v) }
+            cell(mut v,if s.conn.wire.fd < 0 && s.modal == "" && s.field == "" { " s start daemon  r retry  q quit" } else { keys(s) },0,v.theme().quiet)
+            if s.modal != "" || s.field == "source" { overlay(mut s,mut v) }
         }
     }
 }
 
-fn draw(mut s: App, mut v: tui.View<u8>) {
+fn draw(mut s: App, mut v: tui.View<Msg>) {
     s.width = v.width().to_u64()
     s.height = v.height().to_u64()
     let themed = skin(v.theme())
-    v.with_theme(themed) { v => screen(s,mut v) }
+    v.with_theme(themed) { v => screen(mut s,mut v) }
 }

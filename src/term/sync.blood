@@ -6,9 +6,10 @@ fn age(t: i64, now: i64) -> str {
     if mins < 1440 { "${mins/60} h ago" } else { "${mins/1440} d ago" }
 }
 
-fn machines(s: App, mut v: tui.View<u8>) {
+fn machines(s: App, mut v: tui.View<Msg>) {
     let data = s.conn.view
-    let cap = s.height-6
+    let cap = if s.height > 6 { s.height-6 } else { 1 }
+    if s.query != "" && cap > 1 { cap -= 1 }
     for a in data.approvals {
         if a.expires_at <= s.now { continue }
         v.row(.{ width: .Fill, height: fixed(1) }) { v =>
@@ -23,17 +24,23 @@ fn machines(s: App, mut v: tui.View<u8>) {
             cell(mut v,"A approve   D deny",21,v.theme().title)
         }
         v.divider()
-        cap -= 6
+        if cap > 6 { cap -= 6 } else { cap = 1 }
         break
     }
-    let name = if s.width < 80 { 15u64 } else { 20u64 }
-    let system = if s.width < 80 { 12u64 } else { 18u64 }
-    let skills_w = if s.width < 80 { 7u64 } else { 8u64 }
+    let compact = s.width < 80
+    let name_w = if compact { 13u64 } else { 20u64 }
+    let skills_w = if compact { 6u64 } else { 7u64 }
+    let system_w = if compact { 12u64 } else { 17u64 }
+    let status_w = 16u64
     v.row(.{ width: .Fill, height: fixed(1) }) { v =>
-        cell(mut v," Machine",name+1)
+        cell(mut v," Machine",name_w+1)
+        cell(mut v," ",1)
         cell(mut v,"Skills",skills_w)
-        cell(mut v,"System",system)
-        cell(mut v,"Last seen",16)
+        cell(mut v," ",1)
+        cell(mut v,"System",system_w)
+        cell(mut v," ",1)
+        cell(mut v,"Last seen",status_w)
+        cell(mut v," ",1)
         cell(mut v,"Synced to")
     }
     let total = data.skills.len()
@@ -50,12 +57,17 @@ fn machines(s: App, mut v: tui.View<u8>) {
         let enabled = if r.revoked_at is .Some(_) { "" } else { "${s.conn.machine_skill_count(r.id)}/$total" }
         v.row(.{ width: .Fill, height: fixed(1) }) { v =>
             bar(mut v,s,i == s.index)
-            cell(mut v,r.name,name,pen)
+            cell(mut v,r.name,name_w,pen)
+            cell(mut v," ",1)
             cell(mut v,enabled,skills_w)
-            cell(mut v,"${r.os} ${r.arch}",system)
-            cell(mut v,status,16,pen)
+            cell(mut v," ",1)
+            cell(mut v,"${r.os} ${r.arch}",system_w)
+            cell(mut v," ",1)
+            cell(mut v,status,status_w,pen)
+            cell(mut v," ",1)
             cell(mut v,if r.revoked_at is .Some(_) { "" } else { seq.clone() })
         }
+        v.on_click(Msg { kind: MSG_ROW, value: i })
     }
 }
 
@@ -66,14 +78,18 @@ fn change(s: App, r: transfuse.History) -> str {
     "${r.seq}  $actor  ${r.entity_id} $rev  ${age(r.at,s.now)}"
 }
 
-fn sync_list(s: App, mut v: tui.View<u8>) {
+fn sync_list(s: App, mut v: tui.View<Msg>) {
     let data = s.conn.view
     cell(mut v,if s.section == 1 { " Conflicts   [Outbox]   Recent changes    Left/Right section" }
         else { " Conflicts   Outbox   [Recent changes]    Left/Right section" },0,v.theme().title)
     v.divider()
-    let count = (s.height-7)/2
+    let base = if s.height > 11 { s.height-10 } else { 1 }
+    let rows_area = if s.query != "" && base > 1 { base-1 } else { base }
+    let count = if s.section == 1 { std.num.max(1u64,rows_area/2) } else { rows_area }
     let from = start(s.index,count)
-    if s.rows.len() == 0 { cell(mut v," No changes.") }
+    if s.rows.len() == 0 {
+        cell(mut v,if s.section == 1 { " Outbox is empty." } else { " No changes." })
+    }
     for i in from..std.num.min(from+count,s.rows.len()) {
         let idx = s.rows[i]
         v.row(.{ width: .Fill, height: fixed(1) }) { v =>
@@ -84,17 +100,19 @@ fn sync_list(s: App, mut v: tui.View<u8>) {
                 cell(mut v,"${status.mark(s.ascii)} ${r.state}   ${r.action} ${r.subject}",0,ink(v,status))
             } else { cell(mut v,change(s,data.changes[idx])) }
         }
+        v.on_click(Msg { kind: MSG_ROW, value: i })
         if s.section == 1 {
             let r = data.outbox[idx]
             let retry = if r.next_retry is .Some(t) { "retry in ${countdown(t,s.now)}" } else { (r.error ?? "").clone() }
             let attempts = r.attempts ?? 0
             let noun = if attempts == 1 { "attempt" } else { "attempts" }
             cell(mut v,"   $attempts $noun   $retry",0,v.theme().quiet)
+            v.on_click(Msg { kind: MSG_ROW, value: i })
         }
     }
 }
 
-fn column(mut v: tui.View<u8>, title: str, text: str, width: u64, height: u64, ascii: bool, offset: u64) {
+fn column(mut v: tui.View<Msg>, title: str, text: str, width: u64, height: u64, ascii: bool, offset: u64) {
     cell(mut v," $title",0,v.theme().title)
     let mark = if ascii { "|" } else { "│" }
     let used = 1u64
@@ -109,11 +127,80 @@ fn column(mut v: tui.View<u8>, title: str, text: str, width: u64, height: u64, a
     }
 }
 
-fn resolver(s: App, mut v: tui.View<u8>) {
-    let r = s.resolver
-    if r.files.len() == 0 { cell(mut v," Loading conflict..."); return }
+fn resolver_error_text(s: App) -> str {
+    if s.resolver_error != "" { return s.resolver_error.clone() }
+    if s.conn.view.sync.error is .Some(error) { return error.clone() }
+    ""
+}
+
+fn resolver_body_height(s: App) -> u64 {
+    let content = if s.height > 5 { s.height-5 } else { 1 }
+    let footer = if s.height >= 18 { 3u64 } else { 0u64 }
+    let query = if s.query != "" { 1u64 } else { 0u64 }
+    if content > footer+query+2 { content-footer-query-2 } else { 1 }
+}
+
+fn resolver_preview_rows(s: App) -> u64 {
+    let body = resolver_body_height(s)
+    let p = if body > 6 { body/2 - 1 } else { 2 }
+    std.num.max(2u64,std.num.min(10u64,p))
+}
+
+fn resolver_column_rows(s: App) -> u64 {
+    let body = resolver_body_height(s)
+    let p = resolver_preview_rows(s)
+    if body > 2+p { body-2-p } else { 2 }
+}
+
+fn result_lines(r: transfuse.client.Resolver) -> Vec<str> {
+    let lines: Vec<str> = []
+    if r.files.len() == 0 { return lines }
     let f = r.files[r.file]
-    if !f.loaded || r.part >= f.parts.len() { cell(mut v," Loading ${f.path}..."); return }
+    for p in f.parts {
+        let text = p.resolved ?? "? Waiting for your choice"
+        for line in text.split("\n") { lines.push(line.clone()) }
+    }
+    lines
+}
+
+fn result_max_scroll(s: App) -> u64 {
+    let lines = result_lines(s.resolver)
+    let cap = resolver_preview_rows(s)
+    if lines.len() > cap { lines.len()-cap } else { 0 }
+}
+
+fn scroll_result_by(mut s: App, delta: i64) {
+    let max = result_max_scroll(s)
+    if delta < 0 { s.result_offset -= std.num.min(s.result_offset,(-delta).to_u64()) }
+    else { s.result_offset += delta.to_u64() }
+    if s.result_offset > max { s.result_offset = max }
+}
+
+fn scroll_result(mut s: App, dir: i64) {
+    let page = std.num.max(1u64,resolver_preview_rows(s)).to_i64()
+    scroll_result_by(mut s,dir*page)
+}
+
+fn resolver(s: App, mut v: tui.View<Msg>) {
+    let r = s.resolver
+    let err = resolver_error_text(s)
+    if r.files.len() == 0 || s.resolver_error != "" {
+        if err != "" {
+            cell(mut v," Cannot load conflict.",0,v.theme().danger)
+            cell(mut v," $err",0,v.theme().danger)
+            cell(mut v," Check the connection, then press r to retry.")
+        } else { cell(mut v," Loading conflict...") }
+        return
+    }
+    let f = r.files[r.file]
+    if !f.loaded || r.part >= f.parts.len() {
+        if err != "" {
+            cell(mut v," Cannot load ${f.path}.",0,v.theme().danger)
+            cell(mut v," $err",0,v.theme().danger)
+            cell(mut v," Check the connection, then press r to retry.")
+        } else { cell(mut v," Loading ${f.path}...") }
+        return
+    }
     let row = s.conn.view.conflicts[s.rows[s.index]]
     let path = if row.kind == "doc" { "base/AGENTS.md" } else { "${row.entity_id}/${f.path}" }
     let mark = transfuse.client.Status.Conflict.mark(s.ascii)
@@ -124,47 +211,44 @@ fn resolver(s: App, mut v: tui.View<u8>) {
     for i in 0..f.picks.len() {
         if f.picks[i] != "clean" { count += 1; if i <= r.part { index += 1 } }
     }
+    let right = "Conflict ${s.index+1} of ${s.rows.len()}   part $index of $count"
+    let right_w = right.str_width()
+    let left_w = if s.width > right_w+1 { s.width-right_w-1 } else { 0 }
     v.row(.{ width: .Fill, height: fixed(1) }) { v =>
-        cell(mut v," $mark $path  $name's edit of r${row.base_rev} overlaps hub r${r.head}",0,v.theme().danger)
-        cell(mut v,"part $index of $count",15)
+        if left_w > 0 {
+            cell(mut v," $mark $path  $name's edit of r${row.base_rev} overlaps hub r${r.head}",left_w,v.theme().danger)
+            cell(mut v," ",1)
+        }
+        cell(mut v,right,right_w,v.theme().quiet)
     }
     v.divider()
     let ours = "$name's edit  ours"
     let before = "Before both  r${row.base_rev}"
     let theirs = "Hub now  theirs, r${r.head}"
-    let h = if s.height < 18 { s.height-8 } else { s.height-11 }
-    if s.width >= 120 {
-        let w = (s.width-2)/3
-        let cap = std.num.min(10u64,h-1)
-        v.row(.{ width: .Fill, height: fixed(cap) }) { v =>
-            v.col(.{ width: fixed(w) }) { v => column(mut v,ours,part.ours,w,cap,s.ascii,s.offset) }
-            v.divider(.{ axis: .Vertical })
-            v.col(.{ width: fixed(w) }) { v => column(mut v,before,part.base,w,cap,s.ascii,s.offset) }
-            v.divider(.{ axis: .Vertical })
-            v.col(.{ width: .Fill }) { v => column(mut v,theirs,part.theirs,w,cap,s.ascii,s.offset) }
-        }
-        v.divider()
-    } else {
-        let cap = h/3
-        column(mut v,ours,part.ours,s.width,cap,s.ascii,s.offset)
-        column(mut v,theirs,part.theirs,s.width,cap,s.ascii,s.offset)
-        column(mut v,before,part.base,s.width,cap,s.ascii,s.offset)
+    let col_h = resolver_column_rows(s)
+    let w = if s.width > 2 { (s.width-2)/3 } else { 1 }
+    v.row(.{ width: .Fill, height: fixed(col_h) }) { v =>
+        v.col(.{ width: fixed(w), height: .Fill }) { v => column(mut v,ours,part.ours,w,col_h,s.ascii,s.offset) }
+        v.divider(.{ axis: .Vertical })
+        v.col(.{ width: fixed(w), height: .Fill }) { v => column(mut v,before,part.base,w,col_h,s.ascii,s.offset) }
+        v.divider(.{ axis: .Vertical })
+        v.col(.{ width: .Fill, height: .Fill }) { v => column(mut v,theirs,part.theirs,s.width-w*2-2,col_h,s.ascii,s.offset) }
     }
+    v.divider()
+    let lines = result_lines(r)
+    let cap = resolver_preview_rows(s)
+    let max = if lines.len() > cap { lines.len()-cap } else { 0 }
+    let from = std.num.min(s.result_offset,max)
     let pick = f.picks[r.part]
-    cell(mut v,if pick == "" { " Result  open. Pick o or t, or write it with e." } else { " Result  $pick" },0,v.theme().title)
-    if s.height >= 30 && s.width >= 120 {
-        let n = 0u64
-        for p in f.parts {
-            for line in (p.resolved ?? "? Waiting for your choice").split("\n") {
-                if n >= h-12 { return }
-                cell(mut v," ${n+1}  $line")
-                n += 1
-            }
-        }
+    let heading = if pick == "" { "Result  open. Pick o or t, or edit with e." } else { "Result  $pick" }
+    let range = if lines.len() > 0 { "${from+1}-${std.num.min(from+cap,lines.len())} of ${lines.len()}" } else { "0 of 0" }
+    cell(mut v," $heading   $range",0,v.theme().title)
+    for i in from..std.num.min(from+cap,lines.len()) {
+        cell(mut v," ${i+1}  ${lines[i]}",s.width)
     }
 }
 
-fn conflicts(s: App, mut v: tui.View<u8>) {
+fn conflicts(s: App, mut v: tui.View<Msg>) {
     let data = s.conn.view
     if s.section != 0 { sync_list(s,mut v); return }
     v.col(.{ width: .Fill, height: .Fill, clip: true }) { v =>
@@ -174,11 +258,15 @@ fn conflicts(s: App, mut v: tui.View<u8>) {
             cell(mut v," ${data.session.hub}   ${data.sync.transport}   sequence ${data.sync.seq}")
             if data.sync.error is .Some(error) { cell(mut v," $error",0,v.theme().danger) }
             v.divider()
-            for i in 0..std.num.min(data.changes.len(),s.height-12) { cell(mut v," ${change(s,data.changes[i])}") }
+            let avail = if s.height > 12 { s.height-12 } else { 1 }
+            let limit = if s.query != "" && avail > 1 { avail-1 } else { avail }
+            for i in 0..std.num.min(data.changes.len(),limit) { cell(mut v," ${change(s,data.changes[i])}") }
         }
     }
     if s.height < 18 { return }
     v.divider()
     cell(mut v,if data.outbox.len() == 0 { " Outbox    empty" } else { " Outbox    ${data.outbox.len()} waiting   Right to review" })
-    cell(mut v,if data.changes.len() == 0 { " Last      no changes" } else { " Last      ${change(s,data.changes[0])}" })
+    if s.rows.len() > 0 && data.changes.len() > 0 {
+        cell(mut v," Last      ${change(s,data.changes[0])}")
+    }
 }
