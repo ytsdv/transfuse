@@ -111,7 +111,7 @@ jobs:
           $expectedVersion = $Matches[1]
           $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
           if ($vi.ProductName -ne "transfuse") { throw "Unexpected ProductName: $($vi.ProductName)" }
-          if ($vi.FileDescription -ne "Cross-machine sync for AI coding agent skills and AGENTS.md") { throw "Unexpected FileDescription: $($vi.FileDescription)" }
+          if ($vi.FileDescription -ne "Transfuse") { throw "Unexpected FileDescription: $($vi.FileDescription)" }
           if ($vi.FileVersion -ne $expectedVersion) { throw "Unexpected FileVersion: $($vi.FileVersion) (expected $expectedVersion)" }
           if ($vi.ProductVersion -ne $expectedVersion) { throw "Unexpected ProductVersion: $($vi.ProductVersion) (expected $expectedVersion)" }
           Add-Type -TypeDefinition @"
@@ -187,7 +187,7 @@ jobs:
           $expectedVersion = $Matches[1]
           $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
           if ($vi.ProductName -ne "transfuse") { throw "Unexpected ProductName: $($vi.ProductName)" }
-          if ($vi.FileDescription -ne "transfuse desktop app for AI coding agent skills and AGENTS.md") { throw "Unexpected FileDescription: $($vi.FileDescription)" }
+          if ($vi.FileDescription -ne "Transfuse Desktop") { throw "Unexpected FileDescription: $($vi.FileDescription)" }
           if ($vi.FileVersion -ne $expectedVersion) { throw "Unexpected FileVersion: $($vi.FileVersion) (expected $expectedVersion)" }
           if ($vi.ProductVersion -ne $expectedVersion) { throw "Unexpected ProductVersion: $($vi.ProductVersion) (expected $expectedVersion)" }
           Add-Type -TypeDefinition @"

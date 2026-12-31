@@ -5,7 +5,7 @@ Package {
     windows: Windows {
         icon: "assets/icon.ico"
         product: "transfuse"
-        description: "Cross-machine sync for AI coding agent skills and AGENTS.md"
+        description: "Transfuse"
     }
     ffi: Ffi {
         symbols: ["tf_vault", "tf_private", "tf_junction"]
