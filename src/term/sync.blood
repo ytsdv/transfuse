@@ -117,8 +117,9 @@ fn column(mut v: tui.View<Msg>, title: str, text: str, width: u64, height: u64, 
     let mark = if ascii { "|" } else { "│" }
     let used = 1u64
     let skip = offset
+    let wrap_w = if width > 3 { width-3 } else { 1 }
     for line in text.split("\n") {
-        for chunk in wrapped(line,width-3) {
+        for chunk in wrapped(line,wrap_w) {
             if skip > 0 { skip -= 1; continue }
             if used >= height { return }
             cell(mut v," $mark $chunk")
@@ -152,21 +153,56 @@ fn resolver_column_rows(s: App) -> u64 {
     if body > 2+p { body-2-p } else { 2 }
 }
 
-fn result_lines(r: transfuse.client.Resolver) -> Vec<str> {
-    let lines: Vec<str> = []
-    if r.files.len() == 0 { return lines }
+fn result_text(r: transfuse.client.Resolver) -> str {
+    let out = ""
+    if r.files.len() == 0 { return out }
     let f = r.files[r.file]
-    for p in f.parts {
-        let text = p.resolved ?? "? Waiting for your choice"
-        for line in text.split("\n") { lines.push(line.clone()) }
-    }
-    lines
+    for p in f.parts { out.push(p.resolved ?? "? Waiting for your choice") }
+    out
+}
+
+fn result_lines(r: transfuse.client.Resolver) -> Vec<str> {
+    result_text(r).split("\n")
 }
 
 fn result_max_scroll(s: App) -> u64 {
     let lines = result_lines(s.resolver)
     let cap = resolver_preview_rows(s)
     if lines.len() > cap { lines.len()-cap } else { 0 }
+}
+
+fn column_line_count(text: str, width: u64) -> u64 {
+    let count = 0u64
+    let wrap_w = if width > 3 { width-3 } else { 1 }
+    for line in text.split("\n") { count += wrapped(line,wrap_w).len() }
+    count
+}
+
+fn resolver_column_max_scroll(s: App) -> u64 {
+    let r = s.resolver
+    if r.files.len() == 0 || r.file >= r.files.len() { return 0 }
+    let f = r.files[r.file]
+    if !f.loaded || r.part >= f.parts.len() { return 0 }
+    let part = f.parts[r.part]
+    let w = if s.width > 2 { (s.width-2)/3 } else { 1 }
+    let w3 = if s.width > w*2+2 { s.width-w*2-2 } else { 1 }
+    let total = std.num.max(column_line_count(part.ours,w),std.num.max(column_line_count(part.base,w),column_line_count(part.theirs,w3)))
+    let rows = resolver_column_rows(s)
+    let visible = if rows > 1 { rows-1 } else { 1 }
+    if total > visible { total-visible } else { 0 }
+}
+
+fn scroll_columns_by(mut s: App, delta: i64) {
+    let max = resolver_column_max_scroll(s)
+    if delta < 0 { s.offset -= std.num.min(s.offset,(-delta).to_u64()) }
+    else { s.offset += delta.to_u64() }
+    if s.offset > max { s.offset = max }
+}
+
+fn scroll_columns(mut s: App, dir: i64) {
+    let rows = resolver_column_rows(s)
+    let page = if rows > 1 { rows-1 } else { 1 }
+    scroll_columns_by(mut s,dir*page.to_i64())
 }
 
 fn scroll_result_by(mut s: App, delta: i64) {
@@ -227,12 +263,13 @@ fn resolver(s: App, mut v: tui.View<Msg>) {
     let theirs = "Hub now  theirs, r${r.head}"
     let col_h = resolver_column_rows(s)
     let w = if s.width > 2 { (s.width-2)/3 } else { 1 }
+    let col_offset = std.num.min(s.offset,resolver_column_max_scroll(s))
     v.row(.{ width: .Fill, height: fixed(col_h) }) { v =>
-        v.col(.{ width: fixed(w), height: .Fill }) { v => column(mut v,ours,part.ours,w,col_h,s.ascii,s.offset) }
+        v.col(.{ width: fixed(w), height: .Fill }) { v => column(mut v,ours,part.ours,w,col_h,s.ascii,col_offset) }
         v.divider(.{ axis: .Vertical })
-        v.col(.{ width: fixed(w), height: .Fill }) { v => column(mut v,before,part.base,w,col_h,s.ascii,s.offset) }
+        v.col(.{ width: fixed(w), height: .Fill }) { v => column(mut v,before,part.base,w,col_h,s.ascii,col_offset) }
         v.divider(.{ axis: .Vertical })
-        v.col(.{ width: .Fill, height: .Fill }) { v => column(mut v,theirs,part.theirs,s.width-w*2-2,col_h,s.ascii,s.offset) }
+        v.col(.{ width: .Fill, height: .Fill }) { v => column(mut v,theirs,part.theirs,s.width-w*2-2,col_h,s.ascii,col_offset) }
     }
     v.divider()
     let lines = result_lines(r)

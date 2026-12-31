@@ -119,18 +119,20 @@ pixels and up, `icon-32` and `icon-16` for smaller sizes, and
 ### Use the terminal app
 
 Run `transfuse` without arguments in an interactive terminal. If the daemon
-is offline, press `s` to start it or `r` to retry. Enter the hub URL and
-compare the code on another enrolled machine. To use an invite or a bootstrap code,
-press `i` on the approval screen. With redirected input or output, the same
-command prints CLI usage.
+is offline, it reconnects automatically; press `s` to start it or `r` to retry.
+On the sign-in screen, press `p` or `Enter` to enter the hub URL and pair, or
+`i` to use an invite or bootstrap code. Compare the approval code on another
+enrolled machine. With redirected input or output, the same command prints CLI
+usage.
 
 Press `1` through `4` to select Skills, AGENTS.md, Machines, or Conflicts.
 Press `?` for help. Use Left and Right for skill filters or to open the
-outbox and recent changes on the Conflicts tab. Orange identifies this
-machine. Press `m` on a skill to toggle it across machines, or `Enter` on a
-machine to toggle its skills. Use `b` and `e` to edit Base and Local in
-`$EDITOR`. The app sends changes to the daemon and keeps a rejected draft in
-memory.
+outbox and recent changes on the Conflicts tab. Mouse clicks select rows and
+tabs, and the wheel scrolls. Orange identifies this machine. Press `m` on a
+skill to toggle it across machines, or `Enter` on a machine to toggle its
+skills. Use `b` and `e` to edit Base and Local; the editor command resolves
+`$root/editor`, then `VISUAL`, `EDITOR`, and `vi`. The app sends changes to the
+daemon and keeps a rejected draft in memory, where `d` discards it.
 
 The shared client in `gui/client/src` handles subscriptions and tracks changes.
 The terminal app in `src/term` uses Blood's terminal packages and has no GPU
@@ -307,7 +309,8 @@ transfuse conflicts
 transfuse resolve ID --edit
 ```
 
-Set `EDITOR` to an executable with optional arguments, such as `code --wait`.
+Set the editor in `$root/editor`, `VISUAL`, or `EDITOR` (checked in that order,
+then `vi`) to an executable with optional arguments, such as `code --wait`.
 Use `transfuse edit-local` as a shortcut for `transfuse agents edit-local`.
 Any peer can change the shared base.
 Use `--effective --agent ID` to see the compiled file, which is pure Markdown

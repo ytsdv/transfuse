@@ -28,8 +28,11 @@ APP_VERSION = re.search(
 
 
 def environment(home):
-    return dict(os.environ, HOME=str(home), CODEX_HOME=str(home / ".codex"),
+    env = dict(os.environ, HOME=str(home), CODEX_HOME=str(home / ".codex"),
                CLAUDE_CONFIG_DIR=str(home / ".claude"))
+    env.pop("VISUAL", None)
+    env.pop("EDITOR", None)
+    return env
 
 
 def cli(home, *args):
@@ -680,7 +683,7 @@ def daemon_tests(root, a, b, full):
 
         editor.write_text('#!/bin/sh\nprintf recovered > "$1"\nprintf external > "$HOME/.config/transfuse/AGENTS.local.md"\n')
         error = rejected(a, "edit-local", editor=str(editor))
-        assert "Draft kept" not in error
+        assert "recovered" in error
         assert rpc.call("agents.read")["local"] == "external"
         assert not list((a / ".config/transfuse").glob("edit-*.md"))
         staged = root / "temp-skill"

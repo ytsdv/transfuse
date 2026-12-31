@@ -11,6 +11,8 @@ fails { std.os.Errno, std.sys.IoError, transfuse.Problem } {
     }
 }
 
+fn reconnect_due(s: App) -> bool { s.conn.wire.fd < 0 && s.now >= s.reconnect }
+
 fn schedule_reconnect(mut s: App) {
     s.reconnect = s.now + std.num.max(1i64,s.backoff)
     s.backoff = std.num.min(s.backoff*2,10i64)
@@ -23,7 +25,7 @@ fn tick(mut s: App) needs { transfuse.Transport, std.sys.Clock, std.sys.Stdio } 
         s.copy = ""
     }
     if s.conn.wire.fd < 0 {
-        if s.now < s.reconnect { return }
+        if !reconnect_due(s) { return }
         if (try s.conn.connect(s.root)) is .Err(_) {
             s.conn.close()
             schedule_reconnect(mut s)

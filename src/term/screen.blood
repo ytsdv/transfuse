@@ -116,6 +116,10 @@ fn keys(s: App) -> str {
     if s.modal == "discard draft" { return " y discard and quit  Esc cancel" }
     if s.modal == "discard draft here" { return " y discard draft  Esc cancel" }
     if s.modal == "approve" || s.modal == "deny" || s.modal == "revoke" || s.modal == "abandon" || s.modal == "clear" { return " y confirm  Esc cancel" }
+    if s.modal == "details" {
+        let total = detail_rows(s).len()
+        return if total > detail_cap(s) { " j/k scroll  Esc close" } else { " Esc close" }
+    }
     if s.modal == "skill machines" || s.modal == "machine skills" {
         return if s.width < 80 { " Space toggle  Esc close" } else { " j/k move  Space toggle  Esc close" }
     }
@@ -157,8 +161,8 @@ fn keys(s: App) -> str {
                 if narrow { return " Left/Right  r sync  V update  ?  q quit" }
                 else { return " Left/Right section  r sync  V app update  ? keys  q quit" }
              } else {
-                if narrow { return " [ ] part  o/t  e edit  n/p  PgUp/Dn result  r  x  ?" }
-                else { return " [ ] part  o/t pick  e edit  n/p conflict  PgUp/Dn result  r sync  x abandon  ?" }
+                if narrow { return " [ ] pt f files o/t e edit Enter save x n/p ^u/^d PgUp/Dn ?" }
+                else { return " [ ] part f files o/t e edit Enter save x n/p ^u/^d cols PgUp/Dn result ?" }
              },
     }
 }
@@ -271,6 +275,7 @@ fn screen(mut s: App, mut v: tui.View<Msg>) {
 fn draw(mut s: App, mut v: tui.View<Msg>) {
     s.width = v.width().to_u64()
     s.height = v.height().to_u64()
+    if s.tab == 2 && s.conn.view.session.state == "ready" { clamp_agent_scroll(mut s) }
     let themed = skin(v.theme())
     v.with_theme(themed) { v => screen(mut s,mut v) }
 }

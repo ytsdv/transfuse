@@ -38,7 +38,7 @@ fn editor_words(command: str) -> Vec<str> fails { Problem } {
         if quote == 2 && b == 34 { quote = 0; i += 1; continue }
         if b == 92 && quote != 1 && i+1 < n {
             let next = command.byte(i+1)
-            if next == 34 || next == 92 || next == 39 || next == 32 || next == 9 || next == 10 || next == 13 {
+            if next == 34 || next == 39 || next == 32 || next == 9 || next == 10 || next == 13 {
                 cur.push(command[i+1..i+2].clone())
                 started = true
                 i += 2
@@ -202,11 +202,14 @@ fn editor_action(args: Vec<str>) -> str {
 }
 
 fn editor_command(root: str, args: Vec<str>, call: (str,std.json.Value) -> std.json.Value fails E)
-needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random }
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio }
 fails { std.sys.IoError, std.os.Errno, Problem, E } {
     let action = editor_action(args)
     let path = "$root/edit-${secret()?}.md"
     let op = secret()?
+    let edited = ""
+    let has_edited = false
+    errdefer { if has_edited { std.sys.Stdio.eprintln("Unsaved edit (temporary file removed):\n$edited") } }
     if action == "resolve" {
         let id = arg(args,1)
         let choice = arg(args,2).strip_prefix("--") ?? ""
@@ -221,6 +224,8 @@ fails { std.sys.IoError, std.os.Errno, Problem, E } {
         if choice == "edit" {
             let initial = if info.get_view("paths") is .Some(_) { (info.get("ours") ?? .Null).encode() } else { required(info,"draft")? }
             let content = edit(root,path,initial)?
+            edited = content.clone()
+            has_edited = true
             for raw in content.lines() {
                 let line = raw.trim()
                 if line.starts_with("<<<<<<<") || line.starts_with("|||||||") || line.starts_with("=======") || line.starts_with(">>>>>>>") {
@@ -237,6 +242,8 @@ fails { std.sys.IoError, std.os.Errno, Problem, E } {
         let initial = required(inputs,if local { "local" } else { "base" })?
         let text = edit(root,path,initial)?
         if text != initial {
+            edited = text.clone()
+            has_edited = true
             let method = if local { "agents.saveLocal" } else { "agents.saveBase" }
             let params = decode<std.json.Value>("{\"op_id\":\"$op\",\"base_rev\":${number(inputs,"base_rev")},\"local_hash\":${std.json.encode(field(inputs,"local_hash"))},\"text\":${std.json.encode(text)}}")?
             let _ = call(method,params)?

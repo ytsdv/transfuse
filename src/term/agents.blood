@@ -49,8 +49,7 @@ fn agent_base_cap(s: App) -> u64 {
 fn agent_cap(s: App, target: transfuse.TargetRow) -> u64 {
     let cap = agent_base_cap(s)
     if target.drift {
-        let sym = s.diff_shown && s.diff_symlink
-        let take = if sym { 5u64 } else { 4u64 }
+        let take = if s.diff_symlink { 5u64 } else { 4u64 }
         cap = if cap > take { cap-take } else { 1 }
     }
     if target.shadow && cap > 1 { cap -= 1 }
@@ -61,7 +60,7 @@ fn agent_cap(s: App, target: transfuse.TargetRow) -> u64 {
 fn agent_max_scroll(s: App) -> u64 {
     if s.rows.len() == 0 { return 0 }
     let target = s.conn.view.targets[s.rows[s.index]]
-    if s.diff_shown && s.diff_symlink { return 0 }
+    if s.diff_symlink { return 0 }
     if value(s.preview,"target") != target.id { return 0 }
     let lines = agent_lines(s)
     let total = agent_visual_total(s,lines)
@@ -82,7 +81,8 @@ fn scroll_agent_by(mut s: App, delta: i64) {
 }
 
 fn scroll_agent(mut s: App, dir: i64) {
-    let page = std.num.max(1u64,(s.height-6)/2).to_i64()
+    let avail = if s.height > 6 { s.height-6 } else { 0u64 }
+    let page = std.num.max(1u64,avail/2).to_i64()
     scroll_agent_by(mut s,dir*page)
 }
 
@@ -90,19 +90,22 @@ fn effective(s: App, mut v: tui.View<Msg>, target: transfuse.TargetRow, left: u6
     let cap = agent_cap(s,target)
     if target.drift {
         let mark = transfuse.client.Status.Drifted.mark(s.ascii)
-        if s.diff_shown && s.diff_symlink {
+        if s.diff_symlink {
             cell(mut v," $mark Symbolic link, not a regular file.",0,v.theme().warn)
             cell(mut v," Backup ${target.backup ?? ""}",s.width-left-1,v.theme().quiet,true)
             cell(mut v," Target  ${s.diff_target}",s.width-left-1,v.theme().title,true)
-            cell(mut v," transfuse does not write through links. R replaces it with a synced file.")
-            cell(mut v," v hide diff   R replace   u/m unavailable",0,v.theme().quiet)
+            cell(mut v," transfuse does not write through links. R replaces it; u/m unavailable.")
         } else {
             cell(mut v," $mark Edited outside transfuse. Updates are paused.",0,v.theme().warn)
             cell(mut v," Backup ${target.backup ?? ""}",s.width-left-1,v.theme().quiet,true)
-            cell(mut v,if s.width < 90 { " u base m local v diff R replace" } else { " u use as Shared  m move to Local  v diff  R replace" })
+            if s.diff_loaded {
+                cell(mut v,if s.width < 90 { " u base m local v diff R replace" } else { " u use as Shared  m move to Local  v diff  R replace" })
+            } else {
+                cell(mut v," Checking target...   R replace")
+            }
         }
         v.divider()
-        if s.diff_shown && s.diff_symlink { return }
+        if s.diff_symlink { return }
     }
     if target.shadow { cell(mut v," Override file takes priority.",0,v.theme().warn) }
     if target.max_bytes > 0 && target.bytes > target.max_bytes {

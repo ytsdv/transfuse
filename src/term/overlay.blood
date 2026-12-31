@@ -13,6 +13,7 @@ fn picker(s: App, mut v: tui.View<Msg>, rows: Vec<str>, hint: str) {
             bar(mut v,s,i == s.option)
             cell(mut v,rows[i])
         }
+        v.on_click(Msg { kind: MSG_OPTION, value: i })
     }
     cell(mut v,hint,0,v.theme().quiet)
 }
@@ -20,7 +21,13 @@ fn picker(s: App, mut v: tui.View<Msg>, rows: Vec<str>, hint: str) {
 fn overlay(mut s: App, mut v: tui.View<Msg>) {
     let width = std.num.min(72u64,s.width-2)
     let max_h = dialog_height(s).to_u16()
-    let title = if s.field == "source" { "Add a skill" } else if s.modal == "help" { "Keys" } else { s.modal.clone() }
+    let title = if s.field == "source" { "Add a skill" } else if s.modal == "help" { "Keys" }
+        else if s.modal == "details" {
+            let total = detail_rows(s).len()
+            let cap = detail_cap(s)
+            let from = std.num.min(s.modal_scroll,if total > cap { total-cap } else { 0 })
+            if total > cap { "details  ${from+1}-${std.num.min(from+cap,total)} of $total  (j/k)" } else { "details" }
+        } else { s.modal.clone() }
     v.overlay("dialog",.{ width: fixed(width), max_height: max_h, border: .Rounded, background: v.theme().overlay, border_color: v.theme().border_focus }) { v =>
         cell(mut v," $title",0,v.theme().title)
         v.divider()
@@ -47,7 +54,16 @@ fn overlay(mut s: App, mut v: tui.View<Msg>) {
                         "   Enter save  x abandon  Ctrl-C quit  ? help  q quit",
                     ] { cell(mut v,line) }
                 },
-                "details" => inspector(s,mut v,true,width-2),
+                "details" => {
+                    let rows = detail_rows(s)
+                    if rows.len() == 0 { cell(mut v," No skills.") }
+                    let cap = detail_cap(s)
+                    let max = if rows.len() > cap { rows.len()-cap } else { 0 }
+                    let from = std.num.min(s.modal_scroll,max)
+                    for i in from..std.num.min(from+cap,rows.len()) {
+                        cell(mut v,rows[i].clone(),width-2)
+                    }
+                },
                 "discover" => {
                     let rows: Vec<str> = []
                     for r in s.conn.view.discoveries { rows.push("${r.slug}   ${r.source_kind}   ${r.path}") }
@@ -137,8 +153,9 @@ fn overlay(mut s: App, mut v: tui.View<Msg>) {
                 },
                 "app update" => {
                     let u = s.conn.view.app_update
+                    let inner = std.num.max(1u64,width-2)
                     let cur = if u.current_version == "" { transfuse.APP_VERSION } else { u.current_version }
-                    cell(mut v," Current   v$cur (${u.install_method})",0,v.theme().title)
+                    cell(mut v," Current   v$cur (${u.install_method})",inner,v.theme().title)
                     let status_line = match u.state {
                         "checking" => " Status    Checking for updates...",
                         "available" => " Status    Update available: v${u.latest_version ?? ""}",
@@ -148,17 +165,19 @@ fn overlay(mut s: App, mut v: tui.View<Msg>) {
                         "error" => " Status    ${u.error ?? "Update check failed"}",
                         _ => " Status    Up to date",
                     }
-                    cell(mut v,status_line)
-                    if u.notes_url is .Some(url) { cell(mut v," Notes     $url",0,v.theme().quiet) }
-                    cell(mut v," Policy    ${u.policy}  (p cycle)   On quit: ${if u.install_on_quit { "install" } else { "off" }}  (o toggle)",0,v.theme().quiet)
-                    let action_hint = if u.state == "staged" {
-                        " u / Enter restart to update   c check   p policy   o on quit   Esc close"
+                    cell(mut v,status_line,inner)
+                    if u.notes_url is .Some(url) { cell(mut v," Notes     $url",inner,v.theme().quiet) }
+                    cell(mut v," Policy    ${u.policy}  (p)   On quit: ${if u.install_on_quit { "install" } else { "off" }}  (o)",inner,v.theme().quiet)
+                    if u.state == "staged" {
+                        cell(mut v," u / Enter restart to update   c check",inner,v.theme().quiet)
+                        cell(mut v," p policy   o on quit   Esc close",inner,v.theme().quiet)
                     } else if u.state == "available" && u.install_method == "self" {
-                        " u / Enter download   s skip   c check   p policy   o on quit   Esc close"
+                        cell(mut v," u / Enter download   s skip   c check",inner,v.theme().quiet)
+                        cell(mut v," p policy   o on quit   Esc close",inner,v.theme().quiet)
                     } else {
-                        " c check for updates   p cycle policy   o toggle on quit   Esc close"
+                        cell(mut v," c check for updates   p cycle policy",inner,v.theme().quiet)
+                        cell(mut v," o toggle on quit   Esc close",inner,v.theme().quiet)
                     }
-                    cell(mut v,action_hint,0,v.theme().quiet)
                 },
                 _ => {
                     if s.modal == "discard draft" {

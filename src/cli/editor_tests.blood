@@ -18,6 +18,8 @@ test "editor command parsing keeps quoted arguments and paths" {
     assert win.len() == 2 && win[0] == "C:\\tools\\code.exe" && win[1] == "--wait"
     let quoted_win = editor_words("\"C:\\Program Files\\edit or.exe\" \"a b\"")?
     assert quoted_win.len() == 2 && quoted_win[0] == "C:\\Program Files\\edit or.exe"
+    let unc = editor_words("\\\\server\\share\\edit.exe --wait")?
+    assert unc.len() == 2 && unc[0] == "\\\\server\\share\\edit.exe"
 }
 
 test "edit uses root/editor with spaces in paths, cleans temp files, and cleans on failure" {

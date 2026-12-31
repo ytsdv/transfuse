@@ -18,6 +18,46 @@ fn agent_label(s: App, id: str) -> str {
     id.clone()
 }
 
+
+fn detail_cap(s: App) -> u64 {
+    let h = dialog_height(s)
+    if h > 4 { h-4 } else { 1 }
+}
+
+fn detail_rows(s: App) -> Vec<str> {
+    let lines: Vec<str> = []
+    if s.rows.len() == 0 { return lines }
+    let row = s.conn.view.skills[s.rows[s.index]]
+    let on = if s.conn.enabled(row) { "on" } else { "off" }
+    let details = if value(s.details,"id") == row.id { s.details.clone() } else { std.json.Value.Null }
+    let (fleet_on, fleet_total) = s.conn.skill_fleet_counts(row.id)
+    lines.push(" ${row.slug}   $on for this machine")
+    lines.push(" Machines  $fleet_on/$fleet_total enabled   m toggle")
+    if row.error is .Some(error) { lines.push(" $error") }
+    else if row.update is .Some(candidate) {
+        lines.push(" Update    ${version(row.version ?? "")} to ${version(candidate)}   u updates every machine")
+    } else { lines.push(" ${row.description ?? row.title.clone()}") }
+    let path = value(details,"subpath")
+    let track = value(details,"track_ref")
+    let src = source(row)
+    let suffix = if track == "" { "" } else { "@$track" }
+    lines.push(" Source    $src$suffix  $path")
+    lines.push(" Path      $path")
+    lines.push(" Follows   $track")
+    lines.push(" Bundle    ${value(details,"bundle_hash")}")
+    lines.push(" Revision  r${row.rev}")
+    lines.push(" Placed on disk")
+    let placed = details.get("placements") ?? .Null
+    if placed.len() == 0 { lines.push(" None") }
+    for i in 0..placed.len() {
+        let p = placed.at(i) ?? .Null
+        let method = value(p,"method")
+        let name = agent_label(s,value(p,"agent"))
+        lines.push(" $name  ${value(p,"path")} ($method)")
+    }
+    lines
+}
+
 fn inspector(s: App, mut v: tui.View<Msg>, wide: bool, width: u64) {
     if s.rows.len() == 0 { return }
     let row = s.conn.view.skills[s.rows[s.index]]
