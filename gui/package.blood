@@ -5,7 +5,7 @@ Package {
     windows: Windows {
         icon: "assets/icon.ico"
         product: "transfuse"
-        description: "transfuse desktop app for AI coding agent skills and AGENTS.md"
+        description: "Transfuse Desktop"
     }
     ffi: Ffi {
         windows: Link {
