@@ -103,6 +103,8 @@ try {
         }
     }
 
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'licenses') -Destination $stageDir -Recurse -Force
+
     $licenseCandidates = @(
         (Join-Path $sourceRoot 'LICENSE'),
         (Join-Path $sourceRoot 'LICENSE.txt'),
