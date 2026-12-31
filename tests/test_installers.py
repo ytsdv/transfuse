@@ -28,6 +28,21 @@ def detect_target() -> str:
     raise SystemExit(f"Unsupported test host: {sys_name}/{machine}")
 
 
+def check_archive_licenses(feed_dir: Path, target: str):
+    """The CLI archive carries the AWS-LC and Argon2 texts; the GUI archive links neither."""
+    names = ("LICENSE.argon2", "LICENSE.aws-lc", "NOTICE.aws-lc")
+    release = feed_dir / "releases/v0.1.0"
+    suffix, exe = ("zip", ".exe") if target.startswith("windows-") else ("tar.gz", "")
+    for name, expected in (("transfuse", names), ("transfuse-gui", ())):
+        out = feed_dir.parent / f"unpacked-{name}"
+        shutil.unpack_archive(release / f"{name}-{target}.{suffix}", out)
+        files = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
+        assert files == sorted([name + exe, *(f"licenses/{n}" for n in expected)]), files
+        for n in expected:
+            assert (out / "licenses" / n).read_bytes() == (ROOT / "licenses" / n).read_bytes()
+    print(f"ok: release archives carry the third-party licenses ({target})")
+
+
 def build_fixture(work: Path, target: str) -> tuple[Path, Path]:
     key_path = work / "release.key"
     feed_dir = work / "feed"
@@ -80,6 +95,7 @@ def build_fixture(work: Path, target: str) -> tuple[Path, Path]:
         "--publish-stable",
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+    check_archive_licenses(feed_dir, target)
 
     # Mirror desktop assets uploaded to R2
     assets_dir = feed_dir / "assets"

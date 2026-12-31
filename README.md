@@ -348,6 +348,11 @@ self-hosted feeds or tests, override `TRANSFUSE_UPDATE_URL` (and
 `TRANSFUSE_UPDATE_PUBKEY` alongside a custom URL). Container, Homebrew,
 system-package and read-only installs disable self-update automatically.
 
+`licenses/` holds the license and notice texts of AWS-LC and Argon2, which the
+`transfuse` binary links statically. Every CLI archive, Linux package, Windows
+installer and Docker image includes them. When a Blood upgrade changes the pinned
+versions, copy the new texts from `<blood pkg cache>/native/<sha256>/licenses/`.
+
 To configure releases on Cloudflare R2 with 1Password:
 
 1. Generate an offline Ed25519 keypair once: `python3 scripts/release.py keygen --out release.key`

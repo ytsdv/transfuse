@@ -197,6 +197,7 @@ icon_svg="share/icons/hicolor/scalable/apps/transfuse.svg"
 icon_png="share/icons/hicolor/1024x1024/apps/transfuse.png"
 icon_512_2x="share/icons/hicolor/512x512@2/apps/transfuse.png"
 copyright="share/doc/transfuse/copyright"
+licenses="share/doc/transfuse/licenses"
 
 install -Dm755 "$cli_bin" "$root/usr/bin/transfuse"
 install -Dm755 "$gui_bin" "$root/usr/bin/transfuse-gui"
@@ -210,6 +211,7 @@ fi
 if [ -f "$repo_root/LICENSE" ]; then
   install -Dm644 "$repo_root/LICENSE" "$root/usr/$copyright"
 fi
+install -Dm644 -t "$root/usr/$licenses" "$repo_root"/licenses/*
 
 mkdir -p "$root/usr/share/applications"
 cat > "$root/usr/$desktop" <<'EOF'
@@ -340,6 +342,7 @@ EOF
   if [ -f "$root/usr/$copyright" ]; then
     cmp "$root/usr/$copyright" "$installed/usr/$copyright" || die "deb copyright file mismatch"
   fi
+  diff -r "$repo_root/licenses" "$installed/usr/$licenses" || die "deb third-party license files mismatch"
   built+=("$stem.deb")
 }
 
@@ -380,6 +383,8 @@ cp -a "$root/usr" "%{buildroot}/"
 /usr/$icon_svg
 $png_files
 /usr/$desktop
+%dir /usr/share/doc/transfuse
+%license /usr/$licenses
 $license_files
 
 %post
@@ -416,6 +421,10 @@ EOF
     rpm_licenses=$(rpm -qp --list --licensefiles "$stem.rpm")
     grep -Fxq "/usr/$copyright" <<< "$rpm_licenses" || die "rpm missing license file: /usr/$copyright"
   fi
+  local license
+  for license in "$repo_root"/licenses/*; do
+    grep -Fxq "/usr/$licenses/$(basename "$license")" <<< "$rpm_files" || die "rpm missing license file: $license"
+  done
   built+=("$stem.rpm")
 }
 

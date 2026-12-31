@@ -39,6 +39,7 @@ Source: "{#SourceDir}\transfuse.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\transfuse-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#SourceDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\Transfuse"; Filename: "{app}\transfuse-gui.exe"; WorkingDir: "{app}"; IconFilename: "{app}\transfuse-gui.exe"; IconIndex: 0; Comment: "Cross-machine sync for AI coding agent skills and AGENTS.md"

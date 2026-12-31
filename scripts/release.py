@@ -42,6 +42,8 @@ WIN_ICO_MAX_BYTES = 4_194_304
 WIN_ICO_MAX_ENTRIES = 64
 WIN_PNG_IHDR_PREFIX = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
 DEFAULT_MANIFESTS = ("package.blood", "gui/package.blood")
+# License texts of the native code linked into the transfuse CLI binary.
+LICENSES_DIR = Path(__file__).resolve().parent.parent / "licenses"
 
 # --- Minimal RFC 8032 Ed25519 implementation (pure Python stdlib) ---
 _B = 256
@@ -150,20 +152,35 @@ def load_seed_arg(key_path: str) -> bytes:
     return load_seed(Path(key_path))
 
 
-def make_tar_gz(binary_path: Path, archive_name: str, out_path: Path) -> tuple[int, str]:
-    data = binary_path.read_bytes()
+def license_files() -> list[Path]:
+    files = sorted(LICENSES_DIR.glob("*"))
+    if not files:
+        raise SystemExit(f"Missing third-party license files in {LICENSES_DIR}")
+    return files
+
+
+def make_tar_gz(
+    binary_path: Path,
+    archive_name: str,
+    out_path: Path,
+    licenses: list[Path] | None = None,
+) -> tuple[int, str]:
+    entries = [(archive_name, binary_path, 0o755)]
+    entries += [(f"licenses/{path.name}", path, 0o644) for path in licenses or ()]
     buf = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
-            info = tarfile.TarInfo(name=archive_name)
-            info.size = len(data)
-            info.mode = 0o755
-            info.mtime = 0
-            info.uid = 0
-            info.gid = 0
-            info.uname = ""
-            info.gname = ""
-            tf.addfile(info, io.BytesIO(data))
+            for name, path, mode in entries:
+                data = path.read_bytes()
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                info.mode = mode
+                info.mtime = 0
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                tf.addfile(info, io.BytesIO(data))
     archive_bytes = buf.getvalue()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(archive_bytes)
@@ -175,6 +192,7 @@ def make_zip(
     archive_name: str,
     out_path: Path,
     extra_files: list[Path] | None = None,
+    licenses: list[Path] | None = None,
 ) -> tuple[int, str]:
     data = binary_path.read_bytes()
     buf = io.BytesIO()
@@ -199,6 +217,11 @@ def make_zip(
             extra_mode = 0o100755 if extra_name.lower().endswith(".exe") else 0o100644
             extra_info.external_attr = extra_mode << 16
             zf.writestr(extra_info, extra_path.read_bytes())
+        for path in licenses or ():
+            info = zipfile.ZipInfo(filename=f"licenses/{path.name}", date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o100644 << 16
+            zf.writestr(info, path.read_bytes())
     archive_bytes = buf.getvalue()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(archive_bytes)
@@ -480,9 +503,9 @@ def cmd_package(args):
 
     cli_rel = f"releases/v{version}/transfuse-{args.target}.{ext}"
     if is_win:
-        cli_size, cli_sha = make_zip(cli_path, cli_bin, out_root / cli_rel, extra_files)
+        cli_size, cli_sha = make_zip(cli_path, cli_bin, out_root / cli_rel, extra_files, license_files())
     else:
-        cli_size, cli_sha = make_tar_gz(cli_path, cli_bin, out_root / cli_rel)
+        cli_size, cli_sha = make_tar_gz(cli_path, cli_bin, out_root / cli_rel, license_files())
     target_entry = {
         "cli": {"path": cli_rel, "size": cli_size, "sha256": cli_sha}
     }

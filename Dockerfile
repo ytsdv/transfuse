@@ -13,6 +13,7 @@ FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
     && mkdir /data && chown ubuntu:ubuntu /data
 COPY --from=compiler /usr/local/bin/transfuse /usr/local/bin/transfuse
+COPY licenses/ /usr/share/doc/transfuse/licenses/
 USER ubuntu
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s CMD curl -fsS http://127.0.0.1:8787/healthz || exit 1
