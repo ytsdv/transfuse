@@ -1,0 +1,43 @@
+namespace transfuse
+
+test "editor resolution prefers root editor, then VISUAL, EDITOR and vi" {
+    assert pick_editor("code --wait","nano","vim") == "code --wait"
+    assert pick_editor("","nano","vim") == "nano"
+    assert pick_editor("","","vim") == "vim"
+    assert pick_editor("","","") == "vi"
+}
+
+test "editor command parsing keeps quoted arguments and paths" {
+    let words = editor_words("code  --wait 'my editor' \"a b\" escaped\\ space \\\"q\\\"")?
+    assert words.len() == 6
+    assert words[0] == "code" && words[1] == "--wait" && words[2] == "my editor"
+    assert words[3] == "a b" && words[4] == "escaped space" && words[5] == "\"q\""
+    assert (try editor_words("code 'unclosed")) is .Err(_)
+    assert editor_words("   ")?.len() == 0
+    let win = editor_words("C:\\tools\\code.exe --wait")?
+    assert win.len() == 2 && win[0] == "C:\\tools\\code.exe" && win[1] == "--wait"
+    let quoted_win = editor_words("\"C:\\Program Files\\edit or.exe\" \"a b\"")?
+    assert quoted_win.len() == 2 && quoted_win[0] == "C:\\Program Files\\edit or.exe"
+    let unc = editor_words("\\\\server\\share\\edit.exe --wait")?
+    assert unc.len() == 2 && unc[0] == "\\\\server\\share\\edit.exe"
+}
+
+test "edit uses root/editor with spaces in paths, cleans temp files, and cleans on failure" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let tool = "$root/my editor"
+        std.sys.Fs.symlink("/bin/sh", tool)?
+        write_file("$root/editor", "\"$tool\" -c 'printf edited > \"$1\"' sh")?
+        let path = "$root/draft with spaces.md"
+        assert edit(root,path,"initial")? == "edited"
+        assert !(std.sys.Fs.exists(path)?)
+
+        write_file("$root/editor", "\"$tool\" -c 'exit 7' sh")?
+        let failed: Option<str> = try edit(root,"$root/fail.md","initial")
+        assert failed is .None
+        assert !(std.sys.Fs.exists("$root/fail.md")?)
+    }
+}

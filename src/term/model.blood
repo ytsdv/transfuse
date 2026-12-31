@@ -1,9 +1,16 @@
 namespace transfuse.term
 
+@derive(Copy)
+struct Msg { kind: u8 = 0u8, value: u64 = 0u64 }
+const MSG_TICK: u8 = 0u8
+const MSG_ROW: u8 = 1u8
+const MSG_TAB: u8 = 2u8
+const MSG_OPTION: u8 = 3u8
+
 struct Draft { pane: str, text: str, base_rev: i64, local_hash: str }
 struct App {
     conn: transfuse.client.Connection, root: str = "", name: str = "", now: i64 = 0,
-    ascii: bool = false, width: u64 = 80, height: u64 = 24, reconnect: i64 = 0,
+    ascii: bool = false, width: u64 = 80, height: u64 = 24, reconnect: i64 = 0, backoff: i64 = 1,
     skill_id: str = "", machine_id: str = "", toggle_machine: str = "", tab: u64 = 1, index: u64 = 0, rows: Vec<u64> = [], query: str = "", chip: u64 = 0,
     modal: str = "", option: u64 = 0, field: str = "", input: tui.TextInputState = tui.TextInputState.single_line(),
     message: str = "", confirm_id: str = "", confirm_name: str = "",
@@ -12,7 +19,11 @@ struct App {
     difference: str = "", scroll: u64 = 0, wrap: bool = false,
     handoff: str = "", draft: Option<Draft> = .None, resolver: transfuse.client.Resolver = transfuse.client.Resolver {},
     hub: str = "", attempt: str = "", code: str = "", expires: i64 = 0, invite: str = "",
-    ttl: i64 = 600, section: u64 = 0, copy: str = "", offset: u64 = 0, mismatch: bool = false
+    code_input: str = "", input_error: str = "", signin_mode: str = "",
+    ttl: i64 = 600, section: u64 = 0, copy: str = "", offset: u64 = 0, result_offset: u64 = 0,
+    resolver_error: str = "", mismatch: bool = false, modal_scroll: u64 = 0,
+    diff_key: str = "", diff_loaded: bool = false,
+    diff_shown: bool = false, diff_symlink: bool = false, diff_target: str = ""
 }
 
 fn app_update_visible(u: transfuse.AppUpdateRow) -> bool {
@@ -115,8 +126,34 @@ fn preview(mut s: App) {
     if s.rows.len() == 0 || s.docs.is_null() { return }
     let target = s.conn.view.targets[s.rows[s.index]]
     let id = target.id
-    if !target.drift || id != value(s.preview,"target") { s.difference = "" }
+    let key = "${id}:${target.disk_hash}"
+    let refresh_diff = s.diff_key != key
+    if refresh_diff {
+        s.diff_key = key
+        s.diff_loaded = false
+        s.diff_shown = false
+        s.diff_symlink = false
+        s.diff_target = ""
+        s.difference = ""
+    } else if !target.drift || id != value(s.preview,"target") {
+        s.difference = ""
+        s.diff_shown = false
+    }
     send(mut s,"agents.preview","{\"generation\":${s.generation},\"target\":${quoted(id)},\"base\":${quoted(value(s.docs,"base"))},\"local\":${quoted(value(s.docs,"local"))}}")
+    if refresh_diff && target.drift {
+        send(mut s,"agents.diff","{\"target\":${quoted(id)},\"disk_hash\":${quoted(target.disk_hash)}}")
+    }
+}
+
+fn resolver_busy(s: App) -> bool {
+    for p in s.conn.pending { if p.method == "conflicts.get" || p.method == "conflicts.file" { return true } }
+    false
+}
+
+fn resolver_incomplete(s: App) -> bool {
+    if s.resolver.files.len() == 0 { return true }
+    for f in s.resolver.files { if !f.loaded { return true } }
+    false
 }
 
 fn load_selection(mut s: App) {
@@ -133,6 +170,14 @@ fn load_selection(mut s: App) {
             let id = s.conn.view.conflicts[i].id
             if s.resolver.id != id {
                 s.resolver = transfuse.client.Resolver { id: id.clone() }
+                s.resolver_error = ""
+                s.offset = 0
+                s.result_offset = 0
+                send(mut s,"conflicts.get",id_arg(id))
+            } else if !resolver_busy(s) && resolver_incomplete(s) {
+                s.resolver_error = ""
+                s.offset = 0
+                s.result_offset = 0
                 send(mut s,"conflicts.get",id_arg(id))
             }
         },
@@ -149,11 +194,13 @@ fn focus(mut s: App, field: str, initial: str = "") {
     s.field = field.clone()
     s.input = tui.TextInputState.single_line().with_text(initial.clone())
     s.message = ""
+    s.input_error = ""
 }
 
 fn show(mut s: App, modal: str) {
     s.modal = modal.clone()
     s.option = 0
+    s.modal_scroll = 0
     s.message = ""
 }
 
@@ -165,13 +212,18 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
             s.mismatch = true
             s.message = "Check that the app and daemon use the same version. Press R to restart daemon."
         }
-        if event.method.starts_with("agents.save") { s.message = "Draft kept. Reopen with b or e.  ${event.error}" }
+        if event.method.starts_with("agents.save") { s.message = "Draft kept. Press b/e to reopen or d to discard.  ${event.error}" }
+        if event.method == "agents.diff" { s.diff_key = ""; s.diff_loaded = false }
         if event.method == "conflicts.resolve" && event.code == -32004 {
             s.message = "Hub changed. Check the new parts."
             send(mut s,"conflicts.get",id_arg(event.entity))
         }
-        if event.method == "login.start" { focus(mut s,"hub",s.hub.clone()); s.message = event.error.clone() }
-        if event.method == "login.redeem" { focus(mut s,"code"); s.message = event.error.clone() }
+        if (event.method == "conflicts.get" || event.method == "conflicts.file") && (event.entity == "" || event.entity == s.resolver.id) {
+            s.resolver_error = event.error.clone()
+            s.message = event.error.clone()
+        }
+        if event.method == "login.start" { focus(mut s,"hub",s.hub.clone()); s.input_error = event.error.clone() }
+        if event.method == "login.redeem" { focus(mut s,"code",s.code_input.clone()); s.input_error = event.error.clone() }
         if event.method == "skills.setEnabled" { s.toggle_machine = "" }
         return
     }
@@ -192,10 +244,22 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
             s.chip = 0
             s.index = 0
             s.input.clear()
+            s.code_input = ""
+            s.input_error = ""
+            s.signin_mode = ""
             s.resolver = transfuse.client.Resolver {}
+            s.resolver_error = ""
+            s.offset = 0
+            s.result_offset = 0
+            s.modal_scroll = 0
             s.docs = .Null
             s.preview = .Null
             s.details = .Null
+            s.diff_key = ""
+            s.diff_loaded = false
+            s.diff_shown = false
+            s.diff_symlink = false
+            s.diff_target = ""
             s.rows.clear()
         },
         "view.subscribe" | "view.changed" => {
@@ -203,10 +267,13 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
             let state = s.conn.view.session.state
             if state == "ready" {
                 if s.field == "hub" || s.field == "code" { s.field = "" }
+                s.input_error = ""
+                s.signin_mode = ""
                 if !s.conn.view.sync.running { refresh(mut s) } else { select_rows(mut s) }
             } else if s.attempt == "" && s.field == "" {
                 s.hub = s.conn.view.session.hub.clone()
-                focus(mut s,"hub",s.hub.clone())
+                s.signin_mode = ""
+                s.input.clear()
             }
         },
         "login.start" => {
@@ -234,17 +301,33 @@ fn on_reply(mut s: App, event: transfuse.client.Event) {
         "agents.read" => { s.docs = j.clone(); if s.tab == 2 { preview(mut s) } },
         "agents.preview" => {
             if num(j,"generation") != s.generation { return }
-            let ranges = j.get("segments") ?? .Null
-            let seam = num(ranges,"header_lines")+num(ranges,"base_lines")
-            if value(s.preview,"target") != value(j,"target") || value(s.preview,"text") != value(j,"text") { s.scroll = std.num.max(0i64,seam-7).to_u64() }
+            if value(s.preview,"target") != value(j,"target") || value(s.preview,"text") != value(j,"text") { s.scroll = 0 }
             s.preview = j.clone()
         },
         "agents.diff" => {
-            if event.entity != value(s.preview,"target") { return }
-            s.difference = diff.format_unified(value(j,"before"),value(j,"after"),"managed","on disk",3).to_str() ?? ""
-            s.scroll = 0
+            let expected = value(s.preview,"target").clone()
+            if s.tab == 2 && s.rows.len() > 0 && s.rows[s.index] < s.conn.view.targets.len() {
+                expected = s.conn.view.targets[s.rows[s.index]].id.clone()
+            }
+            if event.entity != expected { return }
+            let link = (j.get("symlink") ?? .Null).as_bool() ?? false
+            s.diff_loaded = true
+            s.diff_symlink = link
+            s.diff_target = if link { value(j,"after") } else { "" }
+            s.difference = if link { "" } else { diff.format_unified(value(j,"before"),value(j,"after"),"managed","on disk",3).to_str() ?? "" }
+            if s.diff_shown { s.scroll = 0 }
         },
-        "conflicts.get" | "conflicts.file" => { if s.resolver.id == event.entity { receive_parts(mut s,event) } },
+        "conflicts.get" => {
+            if s.resolver.id == event.entity {
+                s.resolver_error = ""
+                s.offset = 0
+                s.result_offset = 0
+                receive_parts(mut s,event)
+            }
+        },
+        "conflicts.file" => {
+            if s.resolver.id == event.entity { receive_parts(mut s,event) }
+        },
         "agents.saveLocal" | "agents.saveBase" => { s.draft = .None; s.message = "Saved."; send(mut s,"agents.read") },
         "skills.setEnabled" => {
             let local = s.toggle_machine == "" || s.toggle_machine == s.conn.view.session.machine_id

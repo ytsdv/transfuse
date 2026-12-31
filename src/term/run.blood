@@ -11,17 +11,29 @@ fails { std.os.Errno, std.sys.IoError, transfuse.Problem } {
     }
 }
 
+fn reconnect_due(s: App) -> bool { s.conn.wire.fd < 0 && s.now >= s.reconnect }
+
+fn schedule_reconnect(mut s: App) {
+    s.reconnect = s.now + std.num.max(1i64,s.backoff)
+    s.backoff = std.num.min(s.backoff*2,10i64)
+}
+
 fn tick(mut s: App) needs { transfuse.Transport, std.sys.Clock, std.sys.Stdio } {
+    s.now = transfuse.now()
     if s.copy != "" {
         s.message = if (try std.sys.Stdio.write_out(terminal.clip_seq(s.copy))) is .Ok(_) { "Sent to terminal clipboard." } else { "Cannot copy." }
         s.copy = ""
     }
-    s.now = transfuse.now()
     if s.conn.wire.fd < 0 {
-        if s.now > s.reconnect { return }
-        if (try s.conn.connect(s.root)) is .Err(_) { return }
-        if s.message == "Disconnected" || s.message == "Working..." { s.message = "" }
+        if !reconnect_due(s) { return }
+        if (try s.conn.connect(s.root)) is .Err(_) {
+            s.conn.close()
+            schedule_reconnect(mut s)
+            return
+        }
+        if s.message == "Disconnected" || s.message == "Working..." || s.message == "The sync service is not running." { s.message = "" }
         s.reconnect = 0
+        s.backoff = 1
     }
     try {
         for event in s.conn.poll()? { on_reply(mut s,event) }
@@ -29,6 +41,7 @@ fn tick(mut s: App) needs { transfuse.Transport, std.sys.Clock, std.sys.Stdio } 
         transfuse.Problem { message, .. } => {
             s.conn.close()
             s.message = message
+            schedule_reconnect(mut s)
             s.field = ""
             s.modal = ""
             s.attempt = ""
@@ -65,29 +78,40 @@ fn current_env_map() -> Option<std.sys.EnvMap> needs { std.sys.Env } {
     try std.sys.EnvMap.from_in(case_mode, pairs)
 }
 
-pub fn run(root: str) needs { std.sys.Stdio, transfuse.Transport, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Fs, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup }
+pub fn run(root: str) needs { std.sys.Stdio, transfuse.Transport, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Random, std.sys.Fs, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.os.ExitCleanup }
 fails { transfuse.Problem, std.os.Errno } {
     let s = App { root: root.clone(), name: transfuse.machine_name(),
-        conn: transfuse.client.Connection { prefix: transfuse.secret()? }, reconnect: transfuse.now()+2 }
+        conn: transfuse.client.Connection { prefix: transfuse.secret()? }, reconnect: 0 }
     let last_err = (std.sys.Fs.read_text("$root/update-last-error") ?? "").trim()
     if last_err != "" {
         s.message = "Update failed: $last_err"
         if (try std.sys.Fs.remove("$root/update-last-error")) is .Err(_) {}
     }
     defer s.conn.close()
-    let inbox = std.sync.Channel.new<u8>(8)
+    let inbox = std.sync.Channel.new<Msg>(8)
     defer inbox.release()
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
-    let config = tui.RunConfig { title: "transfuse", tick_ms: 100, mouse: false }
+    let config = tui.RunConfig { title: "transfuse", tick_ms: 0, mouse: true }
     loop {
         let caps = terminal.caps_from_env()
         s.ascii = caps.glyphs is .Ascii
-        let rt = tui.Runtime.new<u8>(80,24,.Dark,caps,config)
-        let status = tui.run(mut rt,mut s,config,wake,inbox,
-            { mut app, mut v => tick(mut app); draw(mut app,mut v) },
-            { mut _app, move _msg => .Redraw },
-            { mut app, ev, bytes => on_key(mut app,ev,bytes) })
+        tick(mut s)
+        let rt = tui.Runtime.new<Msg>(80,24,.Dark,caps,config)
+        let waker = wake.waker()
+        let status = scope {
+            let ticker = fork {
+                loop {
+                    if (try std.tasks.sleep(std.time.millis(100i64))) is .Err(_) { break }
+                    if inbox.try_send(Msg { kind: MSG_TICK }) is .Ok(_) { let _ = waker.wake() }
+                }
+            }
+            defer std.tasks.Task.cancel(move ticker)
+            tui.run(mut rt,mut s,config,wake,inbox,
+                { mut app, mut v => draw(mut app,mut v) },
+                { mut app, move msg => on_msg(mut app,msg) },
+                { mut app, ev, bytes => on_key(mut app,ev,bytes) })
+        }
         if status != 0 { fail transfuse.bad("Terminal error") }
         if s.handoff == "" || s.handoff == "quit" {
             if s.conn.view.app_update.install_on_quit && s.conn.view.app_update.state == "staged" && !transfuse.auto_update_disabled_env() {
@@ -166,11 +190,9 @@ fails { transfuse.Problem, std.os.Errno } {
             }
         } else {
             let path = "$root/edit-${transfuse.secret()?}.md"
-            let edited: Option<str> = try transfuse.edit(path,editor_text(s))
-            if edited is .Some(text) {
-                submit(mut s,text)
-                if (try std.sys.Fs.remove(path)) is .Err(_) { s.message = "Cannot remove $path" }
-            } else { s.message = "Editor failed. Check EDITOR and $path." }
+            let edited: Option<str> = try transfuse.edit(root,path,editor_text(s))
+            if edited is .Some(text) { submit(mut s,text) }
+            else { s.message = "Editor failed. Check $root/editor, VISUAL or EDITOR." }
         }
         s.handoff = ""
     }
