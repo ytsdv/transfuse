@@ -421,9 +421,10 @@ EOF
     rpm_licenses=$(rpm -qp --list --licensefiles "$stem.rpm")
     grep -Fxq "/usr/$copyright" <<< "$rpm_licenses" || die "rpm missing license file: /usr/$copyright"
   fi
-  local license
+  local license marked
+  marked=$(rpm -qp --licensefiles "$stem.rpm")
   for license in "$repo_root"/licenses/*; do
-    grep -Fxq "/usr/$licenses/$(basename "$license")" <<< "$rpm_files" || die "rpm missing license file: $license"
+    grep -Fxq "/usr/$licenses/$(basename "$license")" <<< "$marked" || die "rpm missing license file: $license"
   done
   built+=("$stem.rpm")
 }
