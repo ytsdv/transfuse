@@ -589,7 +589,7 @@ fn watch_config() -> watch.Config {
         coalesce_ms: 100, gitignore: false }
 }
 
-fn watch_docs(c: Client, mut watcher: watch.Watch, mut parents: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+fn watch_docs(c: Client, mut watcher: watch.Watch, mut parents: Vec<str>) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
     let docs: Vec<str> = ["${c.root}/AGENTS.local.md"]
     for a in c.agents {
         if a.id == "claude" && !parents.contains(a.detect_dir) && (std.sys.Fs.exists(a.detect_dir) ?? false) {

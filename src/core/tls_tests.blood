@@ -38,6 +38,7 @@ test "tls.awslc loads system roots and validates TLS 1.3 certs and hostnames" {
             shared_sys,
             [],
             [],
+            [],
             [0u8; 32],
             std.sys.Clock.wall(),
         )?
@@ -95,7 +96,7 @@ test "tls.awslc loads system roots and validates TLS 1.3 certs and hostnames" {
         let expired_now = test_tls_ts(1_800_259_200i64)
 
         // Accepted: trusted CA, matching SAN, within validity window + round-trip app data.
-        let ok_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "sync.example.test" }, shared_trusted, [], [], [0u8; 32], valid_now)?
+        let ok_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "sync.example.test" }, shared_trusted, [], [], [], [0u8; 32], valid_now)?
         defer tls.Tls.close(move ok_cli)
         let ok_srv = tls.Tls.accept(server, [0u8; 32])?
         defer tls.Tls.close(move ok_srv)
@@ -109,7 +110,7 @@ test "tls.awslc loads system roots and validates TLS 1.3 certs and hostnames" {
         assert std.bytes.to_str(plain.view_of())? == "ping"
 
         // Rejected: wrong hostname fails with CertError.NameMismatch.
-        let host_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "wrong.example.test" }, shared_trusted, [], [], [0u8; 32], valid_now)?
+        let host_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "wrong.example.test" }, shared_trusted, [], [], [], [0u8; 32], valid_now)?
         defer tls.Tls.close(move host_cli)
         let host_srv = tls.Tls.accept(server, [0u8; 32])?
         defer tls.Tls.close(move host_srv)
@@ -117,7 +118,7 @@ test "tls.awslc loads system roots and validates TLS 1.3 certs and hostnames" {
         assert host_res is .Err(.Cert { fault: .NameMismatch, .. })
 
         // Rejected: expired certificate fails with CertError.Expired.
-        let exp_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "sync.example.test" }, shared_trusted, [], [], [0u8; 32], expired_now)?
+        let exp_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "sync.example.test" }, shared_trusted, [], [], [], [0u8; 32], expired_now)?
         defer tls.Tls.close(move exp_cli)
         let exp_srv = tls.Tls.accept(server, [0u8; 32])?
         defer tls.Tls.close(move exp_srv)
@@ -125,7 +126,7 @@ test "tls.awslc loads system roots and validates TLS 1.3 certs and hostnames" {
         assert exp_res is .Err(.Cert { fault: .Expired, .. })
 
         // Rejected: untrusted CA fails with CertError.UnknownIssuer.
-        let ca_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "sync.example.test" }, shared_untrusted, [], [], [0u8; 32], valid_now)?
+        let ca_cli = tls.Tls.open_client(tls.ServerName.Dns { name: "sync.example.test" }, shared_untrusted, [], [], [], [0u8; 32], valid_now)?
         defer tls.Tls.close(move ca_cli)
         let ca_srv = tls.Tls.accept(server, [0u8; 32])?
         defer tls.Tls.close(move ca_srv)

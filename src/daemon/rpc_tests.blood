@@ -267,7 +267,7 @@ test "upstream updates publish directly from any peer" {
 }
 
 test "watchers skip session trees and attach newly detected instruction directories once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let home = std.test.TempDir.new()?
         defer home.close_quiet()
         let d = daemon_fixture(home.path())

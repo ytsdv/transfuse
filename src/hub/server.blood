@@ -145,7 +145,7 @@ fails { std.sys.IoError, http.RouteConflict, Problem } {
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     let fd = listener.borrow().raw_fd()
-    let sockets = http.SocketTransport { listener: fd }
+    let sockets = http.SocketTransport { listener: listener.borrow() }
     let reactor = http.Reactor.open(http.Config { max_body: 16777216 }, fd, 256)?
     defer reactor.close_sockets(sockets)
     let subs = std.sync.Shared.new_mutex<Vec<Subscription>>([])
