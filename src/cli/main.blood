@@ -67,8 +67,7 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
         let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
         if home == "" { fail bad("Missing home directory") }
         let root = "$home/.config/transfuse"
-        std.sys.Fs.make_dir_all("$home/.config")?
-        if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 448)? }
+        ensure_private_dir(root, 448)?
         transfuse.term.run(root)?
         return
     }
@@ -79,8 +78,7 @@ fails { sql.Error, Problem, std.os.Errno, std.sys.IoError, http.RouteConflict } 
     let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
     if home == "" { fail bad("Missing home directory") }
     let root = "$home/.config/transfuse"
-    std.sys.Fs.make_dir_all("$home/.config")?
-    if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 448)? }
+    ensure_private_dir(root, 448)?
     if cmd == "upgrade" {
         cli_upgrade(home, root, args)?
         return

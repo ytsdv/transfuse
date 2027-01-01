@@ -1317,6 +1317,27 @@ def tls_cert_rejection(root):
     assert "UNKNOWN_CA" in err_upper or "BAD_CERTIFICATE" in err_upper, f"Expected cert-validation TLS alert, got: {observed}"
 
 
+def concurrent_startup(root):
+    # Multiple processes initializing a fresh $HOME/.config/transfuse at once must not race with EEXIST.
+    for trial in range(15):
+        home = root / f"race-{trial}"
+        home.mkdir()
+        env = environment(home)
+        procs = [
+            subprocess.Popen([exe, "daemon", "status"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for _ in range(12)
+        ]
+        for p in procs:
+            out, err = p.communicate(timeout=15)
+            assert p.returncode == 0, f"trial {trial}: rc={p.returncode} stderr={err!r} stdout={out!r}"
+            parsed = json.loads(out)
+            assert parsed.get("running") is False, parsed
+        cfg = home / ".config" / "transfuse"
+        assert cfg.is_dir()
+        if os.name != "nt":
+            assert (cfg.stat().st_mode & 0o777) == 0o700
+
+
 exe = str(Path(sys.argv[1]).resolve())
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
@@ -1332,6 +1353,7 @@ with tempfile.TemporaryDirectory() as temp:
         exercise(root, code)
         app_updates(root)
         tls_cert_rejection(root)
+        concurrent_startup(root)
         print("HTTP, SSE, CLI and App Updates test passed")
     finally:
         hub.terminate()

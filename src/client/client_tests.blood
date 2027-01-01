@@ -70,3 +70,92 @@ test "machine name sanitization enforces hub byte and control bounds" {
     let safe = transfuse.sanitize_machine_name(multi)
     assert safe.len() == 63
 }
+
+test "ensure_private_dir creates private dirs, is idempotent, and rejects files and symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+
+        // Fresh nested private directory.
+        let target = "$base/nested/.config/transfuse"
+        transfuse.ensure_private_dir(target, 448)?
+        let st = std.sys.Fs.lstat(target)?
+        assert st.kind is .Dir
+        if !(std.os.target() is .Windows) {
+            assert st.mode & 511 == 448
+        }
+
+        // Idempotent when directory already exists (including with trailing separator).
+        transfuse.ensure_private_dir(target, 448)?
+        transfuse.ensure_private_dir("$target/", 448)?
+        assert std.sys.Fs.lstat(target)?.kind is .Dir
+
+        // Fails with Exists when a regular file occupies the target path.
+        let file_path = "$base/blocking-file"
+        std.sys.Fs.write(file_path, std.bytes.of_str("nope"))?
+        let file_err: Option<std.sys.IoKind> = try {
+            transfuse.ensure_private_dir(file_path, 448)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind),
+        }
+        assert file_err == .Some(.Exists)
+
+        // Fails with Exists on POSIX when a symlink (to a dir or dangling) occupies the target path,
+        // even when a trailing slash is supplied.
+        if !(std.os.target() is .Windows) {
+            let real_dir = "$base/real-dir"
+            std.sys.Fs.create_dir_mode(real_dir, 448)?
+            let link_to_dir = "$base/link-to-dir"
+            std.sys.Fs.symlink(real_dir, link_to_dir)?
+            let link_err: Option<std.sys.IoKind> = try {
+                transfuse.ensure_private_dir(link_to_dir, 448)?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(kind),
+            }
+            assert link_err == .Some(.Exists)
+
+            let slash_link_err: Option<std.sys.IoKind> = try {
+                transfuse.ensure_private_dir("$link_to_dir/", 448)?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(kind),
+            }
+            assert slash_link_err == .Some(.Exists)
+
+            let dangling = "$base/dangling-link"
+            std.sys.Fs.symlink("$base/does-not-exist", dangling)?
+            let dangling_err: Option<std.sys.IoKind> = try {
+                transfuse.ensure_private_dir(dangling, 448)?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(kind),
+            }
+            assert dangling_err == .Some(.Exists)
+        }
+    }
+}
+
+test "ensure_private_dir handles concurrent creation races across threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let workers: Vec<u64> = []
+        for i in 0..8u64 { workers.push(i) }
+        for round in 0..25u64 {
+            let target = "$base/round-$round/.config/transfuse"
+            let results = std.tasks.par_map(workers, |_: u64| -> bool {
+                (try transfuse.ensure_private_dir(target, 448)) is .Ok(_)
+            })
+            for ok in results { assert ok }
+            let st = std.sys.Fs.lstat(target)?
+            assert st.kind is .Dir
+            if !(std.os.target() is .Windows) {
+                assert st.mode & 511 == 448
+            }
+        }
+    }
+}
