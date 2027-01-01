@@ -34,7 +34,7 @@ See [DESIGN.md](./DESIGN.md) for the full technical specification (sync hub, Doc
 
 ## Phase 3
 
-The headless `transfuse` package uses Blood 0.0.29. The workspace pins the
+The headless `transfuse` package uses Blood 0.0.30. The workspace pins the
 toolchain and the lockfile pins its first-party dependencies. The modules in
 `src/core` handle local state, files and sync. The modules in `src/hub` handle
 HTTP, SSE and the hub database. The entry point is in `src/cli`.
@@ -46,7 +46,7 @@ still marks its pre-1.0 cryptography and TLS bindings as unaudited.
 
 ### Build and run the desktop app
 
-Install Blood 0.0.29 and Git. On macOS, install the Xcode command line tools.
+Install Blood 0.0.30 and Git. On macOS, install the Xcode command line tools.
 On Ubuntu 24.04, run `sudo sh .github/linux-ui.sh` from the repository root.
 The script installs Clang 19, Wayland, XCB, xkbcommon, FreeType, HarfBuzz,
 Fontconfig, Vulkan and wgpu-native 29.0.1.1. It checks the wgpu download
@@ -104,13 +104,13 @@ source changed, compare the versions first. **Edit result** uses the same
 editor for conflict decisions. The app removes draft files on normal exit.
 See [the desktop design](UI_DESIGN.md#4-views).
 
-On Windows, Blood 0.0.29 embeds the multi-resolution Count Sync icon
+On Windows, Blood 0.0.30 embeds the multi-resolution Count Sync icon
 ([`assets/icon.ico`](assets/icon.ico) for `transfuse.exe` and
 [`gui/assets/icon.ico`](gui/assets/icon.ico) for `transfuse-gui.exe`, covering
 16–256 px) and `VERSIONINFO` metadata directly from `package.blood` and
 `gui/package.blood`; `pkg/ui`'s Win32 shell automatically loads embedded
 resource ID `1` as the window icon across DPIs. On macOS and Linux, Blood UI
-0.0.29 has no cross-platform runtime window or app icon API, so use these files
+0.0.30 has no cross-platform runtime window or app icon API, so use these files
 in a macOS app bundle or Linux `.desktop` launcher:
 [`icon.svg`](assets/icon.svg) or [`icon-1024.png`](assets/icon-1024.png) for 48
 pixels and up, `icon-32` and `icon-16` for smaller sizes, and
