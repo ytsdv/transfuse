@@ -354,3 +354,39 @@ test "macOS app bundle detection, Info.plist version sync and launchd associatio
         assert !flat_sf.body.contains("AssociatedBundleIdentifiers")
     }
 }
+
+test "ensure_updates_dir is concurrent-safe and rejects non-directory targets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let workers: Vec<u64> = []
+        for i in 0..8u64 { workers.push(i) }
+        for round in 0..15u64 {
+            let root = "$base/u-$round/.config/transfuse"
+            let results = std.tasks.par_map(workers, |_: u64| -> bool {
+                (try ensure_updates_dir(root)) is .Ok(_)
+            })
+            for ok in results { assert ok }
+            let root_st = std.sys.Fs.lstat(root)?
+            let upd_st = std.sys.Fs.lstat(updates_dir(root))?
+            assert root_st.kind is .Dir && upd_st.kind is .Dir
+            if !(std.os.target() is .Windows) {
+                assert root_st.mode & 511 == 448
+                assert upd_st.mode & 511 == 448
+            }
+        }
+
+        // File in place of updates dir fails cleanly.
+        let bad_root = "$base/bad-updates"
+        ensure_private_dir(bad_root, 448)?
+        std.sys.Fs.write(updates_dir(bad_root), std.bytes.of_str("file"))?
+        let err_kind: Option<std.sys.IoKind> = try {
+            ensure_updates_dir(bad_root)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind),
+        }
+        assert err_kind == .Some(.Exists)
+    }
+}

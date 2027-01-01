@@ -200,8 +200,7 @@ fn env_autoupdate_disabled() -> bool needs { std.sys.Env } {
 fn run(root: str) -> u8
 needs { ui.WindowHost, transfuse.Transport, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc }
 fails { std.os.Errno, std.sys.IoError } {
-    std.sys.Fs.make_dir_all(transfuse.path_parent(root) ?? ".")?
-    if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root,448)? }
+    transfuse.ensure_private_dir(root, 448)?
     let s = App { root: root.clone(), started: std.sys.Clock.now(), clock: std.sys.Clock.now(),
         gui_pid: std.sys.Process.pid().to_i64(),
         name: transfuse.default_machine_name(),

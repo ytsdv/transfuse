@@ -621,11 +621,8 @@ fails { Problem, std.sys.IoError } {
 fn updates_dir(root: str) -> str { "$root/updates" }
 
 fn ensure_updates_dir(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = updates_dir(root)
-    if !std.sys.Fs.exists(dir)? {
-        std.sys.Fs.make_dir_all(root)?
-        std.sys.Fs.create_dir_mode(dir, 448)?
-    }
+    ensure_private_dir(root, 448)?
+    ensure_private_dir(updates_dir(root), 448)?
 }
 
 fn load_staged_meta(root: str) -> Option<(str, StagedMeta)> needs { std.sys.Fs } {

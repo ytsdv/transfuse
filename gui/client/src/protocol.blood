@@ -194,6 +194,44 @@ pub fn path_join(dir: str, leaf: str) -> str {
     if dir.contains("\\") { "$dir\\$leaf" } else { "$dir/$leaf" }
 }
 
+fn trim_trailing_seps(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let end = bytes.len()
+    while end > 1 && is_path_sep(bytes[end - 1]) {
+        if end == 3 && bytes[1] == 58u8 { break }
+        if end == 7 && bytes[0] == 92u8 && bytes[1] == 92u8 && bytes[2] == 63u8 && bytes[3] == 92u8 && bytes[5] == 58u8 { break }
+        end -= 1
+    }
+    std.bytes.to_str(bytes[0..end]) ?? raw.clone()
+}
+
+pub fn ensure_private_dir(path: str, mode: u32 = 448) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = trim_trailing_seps(path)
+    if path_parent(target) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    try {
+        std.sys.Fs.create_dir_mode(target, mode)?
+    } catch {
+        std.sys.IoError { kind: .Exists, path: err_path } => {
+            if !(std.sys.Fs.lstat(target)?.kind is .Dir) {
+                fail std.sys.IoError { kind: .Exists, path: err_path }
+            }
+        },
+        std.sys.IoError { kind: .Denied, path: err_path } => {
+            let existing: Option<std.sys.Stat> = try std.sys.Fs.lstat(target)
+            let ok = match existing {
+                .Some(st) => st.kind is .Dir,
+                .None => false,
+            }
+            if !ok {
+                fail std.sys.IoError { kind: .Denied, path: err_path }
+            }
+        },
+        _ => ?,
+    }
+}
+
 pub struct PendingOp { pub id: str, pub entity: str }
 
 pub struct Peer {
