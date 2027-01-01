@@ -589,6 +589,14 @@ fn watch_config() -> watch.Config {
         coalesce_ms: 100, gitignore: false }
 }
 
+fn plugin_event_forces_scan(path: str, plugin_dir: str) -> bool {
+    if !path.contains(plugin_dir) { return false }
+    if path.ends_with(plugin_dir) || path.ends_with("/installed_plugins.json") || path.ends_with("\\installed_plugins.json") {
+        return false
+    }
+    true
+}
+
 fn watch_docs(c: Client, mut watcher: watch.Watch, mut parents: Vec<str>) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
     let docs: Vec<str> = ["${c.root}/AGENTS.local.md"]
     for a in c.agents {
@@ -831,7 +839,10 @@ fails { sql.Error, std.sys.IoError, std.os.Errno, Problem } {
             let changed = false
             for event in events {
                 for path in docs { if event.path.ends_with(path) { changed = true } }
-                if event.path.contains(plugin_dir) { next_scan = 0; scan_plugins = true }
+                if event.path.contains(plugin_dir) {
+                    next_scan = 0
+                    if plugin_event_forces_scan(event.path, plugin_dir) { scan_plugins = true }
+                }
                 if event.path.contains(canonical) || event.path.contains(skills_dir) { next_scan = 0 }
             }
             if changed && machine != "" && !d.revoked {

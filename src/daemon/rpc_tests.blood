@@ -525,3 +525,14 @@ test "repeated offline toggles after failed in-flight sync coalesce newest row w
         assert sql"SELECT enabled FROM toggles WHERE skill_id='demo'".scalar<i64>()? == 0
     }
 }
+
+test "plugin watcher events defer to stat check for installed_plugins.json" {
+    let dir = "/home/user/.claude/plugins"
+    assert !plugin_event_forces_scan("/home/user/.claude/plugins", dir)
+    assert !plugin_event_forces_scan("/private/home/user/.claude/plugins", dir)
+    assert !plugin_event_forces_scan("/home/user/.claude/plugins/installed_plugins.json", dir)
+    assert !plugin_event_forces_scan("/home/user/.claude/plugins\\installed_plugins.json", dir)
+    assert plugin_event_forces_scan("/home/user/.claude/plugins/known_marketplaces.json", dir)
+    assert plugin_event_forces_scan("/home/user/.claude/plugins/cache/demo", dir)
+    assert !plugin_event_forces_scan("/home/user/.agents/skills/unrelated", dir)
+}
